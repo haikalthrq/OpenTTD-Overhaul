@@ -3,6 +3,10 @@
   <head>
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#25303b">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/png" href="icons/openttd-128.png">
     <title>OpenTTD</title>
     <style>
       body {
@@ -107,6 +111,371 @@
         /* OpenTTD draws the cursor itself */
         cursor: none !important;
       }
+
+      .sr-only {
+        border: 0;
+        clip: rect(0, 0, 0, 0);
+        clip-path: inset(50%);
+        height: 1px;
+        margin: -1px;
+        overflow: hidden;
+        padding: 0;
+        position: absolute;
+        white-space: nowrap;
+        width: 1px;
+      }
+
+      #save-hud {
+        align-items: center;
+        background: rgba(24, 28, 36, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 999px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+        color: #f0f4fa;
+        cursor: default;
+        display: inline-flex;
+        font-size: 12px;
+        gap: 8px;
+        padding: 4px 6px 4px 10px;
+        pointer-events: auto;
+        position: fixed;
+        right: 10px;
+        top: 10px;
+        z-index: 5;
+      }
+
+      #save-hud-dot {
+        background: #9aa5b5;
+        border-radius: 50%;
+        display: inline-block;
+        flex-shrink: 0;
+        height: 8px;
+        width: 8px;
+      }
+      #save-hud-dot[data-state="loading"] { background: #e8b04b; }
+      #save-hud-dot[data-state="ready"] { background: #9aa5b5; }
+      #save-hud-dot[data-state="saving"] { background: #5da9f6; }
+      #save-hud-dot[data-state="saved"] { background: #4cc38a; }
+      #save-hud-dot[data-state="locked"] { background: #f5a623; }
+      #save-hud-dot[data-state="error"],
+      #save-hud-dot[data-state="load_failed"] { background: #ff6b6b; }
+
+      #save-hud-label {
+        font-weight: 600;
+        line-height: 1;
+        white-space: nowrap;
+      }
+
+      .offline-hud-badge {
+        background: #2f3b4d;
+        border: 1px solid #596b86;
+        border-radius: 999px;
+        color: #d6e2f0;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        padding: 2px 7px;
+        white-space: nowrap;
+      }
+      .offline-hud-badge[data-state="ready"] {
+        background: #1f3d32;
+        border-color: #4cc38a;
+        color: #a7f3d0;
+      }
+      .offline-hud-badge[data-state="offline-ready"] {
+        background: #133246;
+        border-color: #38bdf8;
+        color: #bae6fd;
+      }
+      .offline-hud-badge[data-state="offline-ready"]::before {
+        background: #38bdf8;
+        border-radius: 50%;
+        content: '';
+        display: inline-block;
+        height: 6px;
+        margin-right: 5px;
+        vertical-align: middle;
+        width: 6px;
+      }
+      .offline-hud-badge[data-state="offline"] {
+        background: #4d2e1f;
+        border-color: #f59e0b;
+        color: #fde68a;
+      }
+      .offline-hud-badge[data-state="offline"]::before {
+        background: #f59e0b;
+        border-radius: 50%;
+        content: '';
+        display: inline-block;
+        height: 6px;
+        margin-right: 5px;
+        vertical-align: middle;
+        width: 6px;
+      }
+
+      .button-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+
+      #saves-open-btn {
+        background: #334055;
+        border: 1px solid #596b86;
+        border-radius: 999px;
+        color: #f5f8fc;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 3px 10px;
+      }
+      #saves-open-btn:hover { background: #41516b; }
+      #saves-open-btn:focus-visible { outline: 2px solid #7ec0ff; outline-offset: 2px; }
+
+      dialog#saves-dialog {
+        background: #1f242d;
+        border: 1px solid #4d586b;
+        border-radius: 8px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+        color: #edf1f7;
+        cursor: default;
+        max-height: calc(100vh - 32px);
+        max-width: 720px;
+        overflow: auto;
+        padding: 0;
+        width: min(720px, calc(100vw - 32px));
+      }
+
+      dialog#saves-dialog[open] {
+        display: flex;
+        flex-direction: column;
+      }
+
+      dialog:modal {
+        overscroll-behavior: contain;
+      }
+
+      dialog::backdrop {
+        background: rgba(8, 10, 14, 0.62);
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+
+      .dialog-header {
+        align-items: center;
+        background: #272e3a;
+        border-bottom: 1px solid #3f4a5c;
+        display: flex;
+        justify-content: space-between;
+        padding: 12px 16px;
+      }
+
+      .dialog-header h1 {
+        font-size: 18px;
+        margin: 0;
+      }
+
+      .dialog-body {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        overflow-y: auto;
+        padding: 16px;
+        scrollbar-color: #6b7d93 #18212b;
+        scrollbar-gutter: stable;
+        scrollbar-width: thin;
+      }
+
+      .dialog-section {
+        background: #252b36;
+        border: 1px solid #3b4556;
+        border-radius: 6px;
+        padding: 12px;
+      }
+
+      .dialog-section h2 {
+        font-size: 14px;
+        margin: 0 0 8px 0;
+      }
+
+      .section-header-row {
+        align-items: center;
+        display: flex;
+        gap: 8px;
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+      .section-header-row h2 { margin: 0; }
+
+      .kv-grid {
+        display: grid;
+        gap: 6px 12px;
+        grid-template-columns: max-content 1fr;
+        margin: 0 0 10px 0;
+      }
+      .kv-grid dt { color: #b7c2d4; }
+      .kv-grid dd { margin: 0; font-weight: 600; }
+
+      .notice-box {
+        background: #2f2a1d;
+        border: 1px solid #8a7335;
+        border-radius: 4px;
+        color: #f6e3a1;
+        font-size: 12px;
+        margin-top: 8px;
+        padding: 8px 10px;
+      }
+      .notice-box.notice-danger {
+        background: #3a1f22;
+        border-color: #a9444e;
+        color: #ffd0d4;
+      }
+      .notice-box button {
+        margin-top: 8px;
+      }
+
+      .btn-primary,
+      .btn-secondary {
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        padding: 6px 12px;
+      }
+      .btn-primary {
+        background: #2f6fb3;
+        border: 1px solid #4d8fd6;
+        color: #ffffff;
+      }
+      .btn-primary:hover:not(:disabled) { background: #3b7fc7; }
+      .btn-secondary {
+        background: #343d4c;
+        border: 1px solid #58657c;
+        color: #edf1f7;
+      }
+      .btn-secondary:hover:not(:disabled) { background: #414d60; }
+      .btn-small { font-size: 12px; padding: 4px 8px; }
+      .btn-primary:disabled,
+      .btn-secondary:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+      dialog#saves-dialog button:focus-visible,
+      dialog#saves-dialog input:focus-visible,
+      dialog#saves-dialog a:focus-visible {
+        outline: 2px solid #7ec0ff;
+        outline-offset: 2px;
+      }
+      .dialog-footer a {
+        color: #7cc4fa;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .dialog-footer a:hover {
+        color: #bae0ff;
+      }
+
+      .saves-list {
+        background: #141920;
+        border: 1px solid #354152;
+        border-radius: 6px;
+        box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.35);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        list-style: none;
+        margin: 0;
+        max-height: 220px;
+        overflow-y: auto;
+        padding: 8px;
+        scrollbar-color: #6b7d93 #18212b;
+        scrollbar-gutter: stable;
+        scrollbar-width: thin;
+      }
+      .saves-list::-webkit-scrollbar,
+      .dialog-body::-webkit-scrollbar {
+        width: 10px;
+      }
+      .saves-list::-webkit-scrollbar-track,
+      .dialog-body::-webkit-scrollbar-track {
+        background: #18212b;
+        border-radius: 6px;
+      }
+      .saves-list::-webkit-scrollbar-thumb,
+      .dialog-body::-webkit-scrollbar-thumb {
+        background: #6b7d93;
+        border: 2px solid #18212b;
+        border-radius: 6px;
+      }
+      .saves-list::-webkit-scrollbar-thumb:hover,
+      .dialog-body::-webkit-scrollbar-thumb:hover {
+        background: #8498b0;
+      }
+      .saves-scroll-hint {
+        margin: 6px 0 0 0;
+      }
+      .save-row {
+        align-items: center;
+        background: #1d222b;
+        border: 1px solid #353f4f;
+        border-radius: 4px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: space-between;
+        padding: 8px 10px;
+      }
+      .save-row-main { min-width: 0; flex: 1 1 220px; }
+      .save-row-title { align-items: center; display: flex; flex-wrap: wrap; gap: 6px; }
+      .save-name { font-weight: 600; word-break: break-all; }
+      .save-row-meta { color: #b7c2d4; font-size: 12px; margin-top: 2px; }
+      .save-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+      .saves-empty { color: #b7c2d4; font-size: 13px; padding: 6px 0; }
+
+      .badge {
+        border-radius: 3px;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 1px 6px;
+        text-transform: lowercase;
+      }
+      .badge-folder { background: #313b4c; color: #cfd9e8; }
+      .badge-codec { background: #264a3e; color: #a7f3d0; }
+      .badge-codec[data-codec="lzo"] { background: #59262a; color: #fecaca; }
+      .badge-codec[data-codec="unknown"] { background: #4a3d20; color: #fde68a; }
+
+      .form-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-bottom: 10px;
+      }
+      .form-row label { color: #d6deeb; font-size: 13px; }
+      .feedback { font-size: 12px; margin: 8px 0 0 0; }
+      .feedback[data-kind="ok"] { color: #86efac; }
+      .feedback[data-kind="warn"] { color: #fde68a; }
+      .feedback[data-kind="error"] { color: #fca5a5; }
+      .feedback[data-kind="pending"] { color: #93c5fd; }
+
+      .warning-list {
+        color: #fde68a;
+        font-size: 12px;
+        margin: 8px 0 0 18px;
+        padding: 0;
+      }
+      .warning-item { margin-bottom: 4px; }
+
+      .dialog-footer {
+        background: #222833;
+        border-top: 1px solid #3f4a5c;
+        box-shadow: 0 -6px 14px rgba(0, 0, 0, 0.35);
+        color: #b7c2d4;
+        font-size: 12px;
+        padding: 10px 16px;
+        position: relative;
+        z-index: 1;
+      }
     </style>
   </head>
   <body>
@@ -127,6 +496,102 @@
     <div class="syncfs-error-bar">
       <div id="syncfs-error" role="alert"></div>
     </div>
+    <div id="save-hud" data-state="loading">
+      <span id="save-hud-dot" data-state="loading" aria-hidden="true"></span>
+      <span id="save-hud-label">Loading&hellip;</span>
+      <span id="offline-hud-badge" class="offline-hud-badge" data-state="unknown" hidden></span>
+      <button type="button" id="saves-open-btn">Saves</button>
+    </div>
+    <div id="sr-status" class="sr-only" aria-live="polite"></div>
+    <dialog id="saves-dialog" aria-labelledby="saves-dialog-title" closedby="any">
+      <div id="dialog-sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      <div class="dialog-header">
+        <h1 id="saves-dialog-title">Local Saves &amp; Storage</h1>
+        <button type="button" id="saves-close-btn" class="btn-secondary btn-small" autofocus>Close</button>
+      </div>
+      <div class="dialog-body">
+        <section class="dialog-section" aria-labelledby="section-storage-heading">
+          <h2 id="section-storage-heading">Storage &amp; Lock Status</h2>
+          <dl class="kv-grid">
+            <dt>Save status</dt>
+            <dd id="storage-state-text">Loading&hellip;</dd>
+            <dt>Last synced (this session)</dt>
+            <dd id="storage-last-saved">Never</dd>
+            <dt>Build ID</dt>
+            <dd id="storage-build-id">dev</dd>
+            <dt>Browser usage</dt>
+            <dd id="storage-usage-text">Unavailable</dd>
+            <dt>Persistent storage</dt>
+            <dd id="storage-persisted-text">Checking&hellip;</dd>
+          </dl>
+          <button type="button" id="btn-request-persist" class="btn-secondary">Enable Persistent Storage</button>
+          <p id="persist-feedback" class="feedback" hidden></p>
+          <div class="notice-box" id="eviction-warning">
+            Saves are stored locally in this browser&rsquo;s IndexedDB. Even with persistent storage enabled, browsers can clear site data under disk pressure, in private/incognito sessions, or if the origin changes. Export important saves regularly.
+          </div>
+          <div class="notice-box notice-danger" id="tab-lock-banner" hidden>
+            <div id="tab-lock-text">Another browser tab holds the save writer lock. This tab is in read-only mode so saves cannot overwrite each other.</div>
+            <button type="button" id="btn-reload-lock" class="btn-primary btn-small">Reload to Claim Save Lock</button>
+          </div>
+          <div class="notice-box notice-danger" id="load-failed-banner" hidden>
+            Failed to load existing browser storage. Saving is disabled to protect your existing IndexedDB saves. Export any available data or check browser storage permissions, then reload.
+          </div>
+        </section>
+
+        <section class="dialog-section" aria-labelledby="section-saves-heading">
+          <div class="section-header-row">
+            <h2 id="section-saves-heading">Local Savegames</h2>
+            <div>
+              <span id="saves-count" class="save-row-meta"></span>
+              <button type="button" id="btn-refresh-saves" class="btn-secondary btn-small">Refresh</button>
+            </div>
+          </div>
+          <ul id="saves-list" class="saves-list"></ul>
+          <p id="saves-scroll-hint" class="save-row-meta saves-scroll-hint" hidden></p>
+          <p id="saves-list-feedback" class="feedback" hidden></p>
+        </section>
+
+        <section class="dialog-section" aria-labelledby="section-import-heading">
+          <h2 id="section-import-heading">Import Savegame into New Slot</h2>
+          <p id="import-blocked-note" class="feedback" data-kind="error" hidden></p>
+          <div class="form-row">
+            <label for="import-sav-input">Savegame file (<code>.sav</code>; zstd, lzma, zlib, or uncompressed &mdash; max 128 MiB)</label>
+            <input type="file" id="import-sav-input" accept=".sav">
+          </div>
+          <div class="form-row">
+            <label for="import-meta-input">Optional metadata file (<code>.meta.json</code> / <code>.json</code>)</label>
+            <input type="file" id="import-meta-input" accept=".json,.meta.json">
+          </div>
+          <button type="button" id="btn-import-save" class="btn-primary">Import into New Slot</button>
+          <p id="import-status" class="feedback" hidden></p>
+          <ul id="import-warnings" class="warning-list" hidden></ul>
+        </section>
+
+        <section class="dialog-section" aria-labelledby="section-offline-heading">
+          <h2 id="section-offline-heading">Offline Status</h2>
+          <dl class="kv-grid">
+            <dt>Network</dt>
+            <dd id="offline-network-text">Online</dd>
+            <dt>Service worker</dt>
+            <dd id="offline-sw-text">Checking&hellip;</dd>
+            <dt>Engine cache</dt>
+            <dd id="offline-engine-text">Not verified</dd>
+            <dt>Base graphics</dt>
+            <dd id="offline-baseset-text">Checking&hellip;</dd>
+          </dl>
+          <p id="offline-status-text" class="save-row-meta">Offline readiness has not been verified yet.</p>
+          <div class="button-row">
+            <button type="button" id="btn-warm-offline" class="btn-primary">Prepare Offline Cache</button>
+            <button type="button" id="btn-clear-cache" class="btn-secondary">Clear Engine &amp; Content Cache</button>
+          </div>
+          <p class="save-row-meta">Clears cached engine &amp; OpenGFX files only. Your local <code>.sav</code> savegames are never deleted.</p>
+          <p id="offline-feedback" class="feedback" hidden></p>
+        </section>
+      </div>
+      <div class="dialog-footer">
+        OpenTTD &amp; JGR&rsquo;s Patch Pack &mdash; independent community fork licensed under the GNU General Public License v2 (GPLv2). Base graphics: OpenGFX 7.1 (GPLv2). <a id="source-code-link" href="https://github.com/haikalthrq/OpenTTD-Overhaul" target="_blank" rel="noopener noreferrer">Source Code (GPLv2)</a> &middot; <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener noreferrer">Third-Party Notices</a>.
+      </div>
+    </dialog>
     <div>
       <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
     </div>
@@ -264,6 +729,7 @@
         Module.onAbort();
       };
     </script>
+    <script src="web_shell.js"></script>
     {{{ SCRIPT }}}
   </body>
 </html>

@@ -28,7 +28,7 @@ var openttdGatewayConfig = (function() {
     var IPV4_OCTETS_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
     var HOST_PORT_REGEX = /^([0-9A-Za-z.-]+):([0-9]{1,5})$/;
     var IPV6_PORT_REGEX = /^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$/;
-    var NUMERIC_DOT_REGEX = /^\d+(?:\.\d+)*$/;
+    var IPV4_LIKE_LABEL_REGEX = /^(?:0[xX][0-9A-Fa-f]*|\d+)$/;
     var CONTROL_OR_SPACE_REGEX = /[\u0000-\u001f\u007f\s]/;
 
     var baseConfig =
@@ -182,7 +182,15 @@ var openttdGatewayConfig = (function() {
         if (host.charAt(0) === '-' || host.charAt(host.length - 1) === '-' || host.charAt(0) === '.' || host.charAt(host.length - 1) === '.' || host.indexOf('..') !== -1) {
             return null;
         }
-        if (NUMERIC_DOT_REGEX.test(host)) {
+        var labels = host.split('.');
+        var allIpv4Like = true;
+        for (var i = 0; i < labels.length; i++) {
+            if (!IPV4_LIKE_LABEL_REGEX.test(labels[i])) {
+                allIpv4Like = false;
+                break;
+            }
+        }
+        if (allIpv4Like) {
             if (!parseStrictIpv4Octets(host)) return null;
         }
         return {
@@ -318,11 +326,155 @@ Module.preRun.push(function() {
     FS.mkdir(personal_dir);
     FS.mount(IDBFS, {}, personal_dir);
 
+    var LOCK_NAME = 'openttd-overhaul-save-writer';
+    var BROADCAST_CHANNEL_NAME = 'openttd-overhaul-storage';
+    var HYDRATION_TIMEOUT_MS = 15000;
+    var LOCK_TIMEOUT_MS = 10000;
+    var PINNED_OPENGFX_SHA256 = '87b287d4e9cad5f04e4f7c78ab6016a50f7a19c3b4c4bd8cc00aa273b15d60be';
+    var PINNED_OPENGFX_SIZE = 5335040;
+    var MAX_OBG_BYTES = 1024 * 1024;
+    var MAX_TAR_HEADERS = 4096;
+    var GRAPHICS_FILE_KEYS = ['base', 'logos', 'arctic', 'tropical', 'toyland', 'extra'];
+    var SAVE_DIR = personal_dir + '/save';
+    var AUTOSAVE_DIR = SAVE_DIR + '/autosave';
+    var CONFIG_PATH = personal_dir + '/openttd.cfg';
+    var MIN_IMPORT_BYTES = 8;
+    var MAX_IMPORT_BYTES = 128 * 1024 * 1024;
+    var MAX_CREATE_RETRIES = 16;
+    var MAGIC_TO_CODEC = {
+        OTTS: 'zstd',
+        OTTX: 'lzma',
+        OTTZ: 'zlib',
+        OTTN: 'none',
+        OTTD: 'lzo',
+    };
+    var IMPORTABLE_CODECS = {
+        zstd: true,
+        lzma: true,
+        zlib: true,
+        none: true,
+    };
+
     window.openttd_fs_load_failed = false;
+    window.openttd_fs_tab_locked = false;
+    window.openttd_syncfs_shown_warning = false;
+
     var syncfsInitialInFlight = true;
     var syncfsWriteInFlight = false;
     var syncfsPendingCallbacks = [];
     var syncfsLoadError = null;
+    var syncfsLockError = null;
+    var initialSyncReadyWaiters = [];
+
+    var lockPending = false;
+    var lockHeld = false;
+    var lockReleasing = false;
+    var lockReleased = false;
+    var lockNeedReleaseBroadcast = false;
+    var lockOwnerReleased = false;
+    var releaseWebLock = null;
+    var lockChannel = null;
+    var lockReadyWaiters = [];
+    var lockReason = null;
+    var lockTimeoutTimer = null;
+    var initialSyncStarted = false;
+    var confirmedPersistentBasesetFingerprint = null;
+    var importQueue = Promise.resolve();
+    var tabId = (function() {
+        if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+            return crypto.randomUUID();
+        }
+        return String(Date.now()) + '-' + String(Math.random()).slice(2);
+    })();
+
+    var statusState = 'loading';
+    var statusPhase = 'load';
+    var statusError = null;
+    var lastSavedAt = null;
+    var storagePersisted = null;
+    var storageUsageBytes = null;
+    var storageQuotaBytes = null;
+
+    function getBuildId() {
+        if (typeof window !== 'undefined' && window && typeof window.OPENTTD_BUILD_ID === 'string' && window.OPENTTD_BUILD_ID.trim() !== '') {
+            return window.OPENTTD_BUILD_ID.trim();
+        }
+        return 'dev';
+    }
+
+    function getStatusSnapshot() {
+        return {
+            state: statusState,
+            phase: statusPhase,
+            lastSavedAt: lastSavedAt,
+            error: statusError,
+            persisted: storagePersisted,
+            usageBytes: storageUsageBytes,
+            quotaBytes: storageQuotaBytes,
+            tabLocked: Boolean(window.openttd_fs_tab_locked),
+            loadFailed: Boolean(window.openttd_fs_load_failed),
+            lockOwnerReleased: lockOwnerReleased,
+            lockReason: window.openttd_fs_tab_locked ? lockReason : null,
+        };
+    }
+
+    function emitStatus(nextState, nextPhase, nextError) {
+        if (nextState !== undefined) statusState = nextState;
+        if (nextPhase !== undefined) statusPhase = nextPhase;
+        if (nextError !== undefined) statusError = nextError;
+        if (typeof Module.onSyncFsStatus === 'function') {
+            try {
+                Module.onSyncFsStatus(getStatusSnapshot());
+            } catch (_statusErr) {
+                /* Do not let status hooks break storage operations. */
+            }
+        }
+    }
+
+    function refreshStorageEstimate() {
+        if (typeof navigator === 'undefined' || !navigator || !navigator.storage || typeof navigator.storage.estimate !== 'function') {
+            return Promise.resolve(null);
+        }
+        var p;
+        try {
+            p = Promise.resolve(navigator.storage.estimate());
+        } catch (_err) {
+            return Promise.resolve(null);
+        }
+        return p.then(function(est) {
+            if (est && typeof est === 'object') {
+                if (typeof est.usage === 'number' && Number.isFinite(est.usage)) {
+                    storageUsageBytes = est.usage;
+                }
+                if (typeof est.quota === 'number' && Number.isFinite(est.quota)) {
+                    storageQuotaBytes = est.quota;
+                }
+            }
+            return est || null;
+        }).catch(function() {
+            return null;
+        });
+    }
+
+    function refreshStorageInfo() {
+        var persistedPromise;
+        if (typeof navigator !== 'undefined' && navigator && navigator.storage && typeof navigator.storage.persisted === 'function') {
+            try {
+                persistedPromise = Promise.resolve(navigator.storage.persisted()).then(function(val) {
+                    storagePersisted = Boolean(val);
+                }).catch(function() {
+                    /* Leave persisted unchanged on failure. */
+                });
+            } catch (_err) {
+                persistedPromise = Promise.resolve();
+            }
+        } else {
+            persistedPromise = Promise.resolve();
+        }
+        return Promise.all([persistedPromise, refreshStorageEstimate()]).then(function() {
+            emitStatus();
+        });
+    }
 
     function reportSyncFsError(err, phase) {
         if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
@@ -350,33 +502,193 @@ Module.preRun.push(function() {
         }
     }
 
+    function safeErrorMessage(err) {
+        if (err && typeof err.message === 'string' && err.message) return err.message;
+        if (typeof err === 'string') return err;
+        try {
+            return String(err);
+        } catch (_strErr) {
+            return 'Unknown error';
+        }
+    }
+
+    function safePrimitiveLabel(val) {
+        if (typeof val === 'string') return val;
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+        return '[non-primitive]';
+    }
+
+    function isEnoentError(err) {
+        return Boolean(err && (err.code === 'ENOENT' || err.errno === 44));
+    }
+
+    function isEexistError(err) {
+        return Boolean(err && (err.code === 'EEXIST' || err.errno === 20));
+    }
+
+    function hasWriteOwnership() {
+        return lockHeld === true &&
+            !lockReleasing &&
+            !lockReleased &&
+            !window.openttd_fs_load_failed &&
+            !window.openttd_fs_tab_locked;
+    }
+
+    function makeLoadFailedError() {
+        return syncfsLoadError || new Error('Initial browser storage load failed; writes are disabled to protect existing saves.');
+    }
+
+    function makeTabLockedError() {
+        return syncfsLockError || new Error('Another browser tab holds the save writer lock; saving is disabled in read-only mode.');
+    }
+
+    function resolveInitialSyncWaiters() {
+        if (initialSyncReadyWaiters.length === 0) return;
+        var waiters = initialSyncReadyWaiters;
+        initialSyncReadyWaiters = [];
+        for (var i = 0; i < waiters.length; i++) {
+            waiters[i]();
+        }
+    }
+
+    function waitForInitialSyncReady() {
+        if (!syncfsInitialInFlight) return Promise.resolve();
+        return new Promise(function(resolve) {
+            initialSyncReadyWaiters.push(resolve);
+        });
+    }
+
+    function resolveLockWaiters() {
+        if (lockTimeoutTimer !== null && !lockPending) {
+            clearTimeout(lockTimeoutTimer);
+            lockTimeoutTimer = null;
+        }
+        if (lockReadyWaiters.length === 0) return;
+        var waiters = lockReadyWaiters;
+        lockReadyWaiters = [];
+        for (var i = 0; i < waiters.length; i++) {
+            waiters[i]();
+        }
+    }
+
+    function waitForLockReady() {
+        if (!lockPending) return Promise.resolve();
+        return new Promise(function(resolve) {
+            lockReadyWaiters.push(resolve);
+        });
+    }
+
+    function waitForImportReady() {
+        return Promise.all([waitForInitialSyncReady(), waitForLockReady()]);
+    }
+
+    function postLockMessage(msg) {
+        if (!lockChannel) return;
+        try {
+            lockChannel.postMessage(msg);
+        } catch (_postErr) {
+            /* Ignore closed/unavailable channel errors. */
+        }
+    }
+
+    function finalizeWebLockRelease() {
+        if (lockNeedReleaseBroadcast && !lockReleased) {
+            lockReleased = true;
+            lockNeedReleaseBroadcast = false;
+            postLockMessage({ type: 'lock-released', tabId: tabId });
+        }
+        lockReleasing = false;
+        if (typeof releaseWebLock === 'function') {
+            var fn = releaseWebLock;
+            releaseWebLock = null;
+            fn();
+        }
+    }
+
     function startWriteFlush(callbacks) {
+        if (window.openttd_fs_load_failed) {
+            var loadErr = makeLoadFailedError();
+            emitStatus('load_failed', 'load', loadErr);
+            reportSyncFsError(loadErr, 'load');
+            invokeCallbacks(callbacks, loadErr);
+            return;
+        }
+        if (!hasWriteOwnership()) {
+            var lockErr = makeTabLockedError();
+            emitStatus('locked', 'lock', lockErr);
+            reportSyncFsError(lockErr, 'lock');
+            invokeCallbacks(callbacks, lockErr);
+            return;
+        }
+
         syncfsWriteInFlight = true;
+        /* IDBFS enumerates the local tree when the flush starts, so only that state is confirmed. */
+        var basesetInThisFlush = getIdbfsBasesetFingerprint();
+        emitStatus('saving', 'save', null);
         var finished = false;
         function onWriteDone(err) {
             if (finished) return;
             finished = true;
             if (err) {
+                if (!window.openttd_fs_load_failed && !window.openttd_fs_tab_locked && !lockReleasing) {
+                    emitStatus('error', 'save', err);
+                } else {
+                    emitStatus();
+                }
                 reportSyncFsError(err, 'save');
-            } else if (!window.openttd_syncfs_shown_warning) {
-                /* On first successful persist, warn the user about the volatile
-                 * behaviour of persistent storage. */
-                window.openttd_syncfs_shown_warning = true;
-                if (typeof Module.onWarningFs === 'function') {
-                    try {
-                        Module.onWarningFs();
-                    } catch (_warnErr) {
-                        /* Ignore UI warning hook errors. */
+            } else {
+                confirmedPersistentBasesetFingerprint = basesetInThisFlush;
+                lastSavedAt = new Date().toISOString();
+                if (!window.openttd_fs_load_failed && !window.openttd_fs_tab_locked && !lockReleasing) {
+                    emitStatus('saved', 'save', null);
+                } else {
+                    emitStatus();
+                }
+                refreshStorageEstimate().then(function() {
+                    emitStatus();
+                });
+                if (!window.openttd_syncfs_shown_warning) {
+                    /* On first successful persist, warn the user about the volatile
+                     * behaviour of persistent storage. */
+                    window.openttd_syncfs_shown_warning = true;
+                    if (typeof Module.onWarningFs === 'function') {
+                        try {
+                            Module.onWarningFs();
+                        } catch (_warnErr) {
+                            /* Ignore UI warning hook errors. */
+                        }
                     }
                 }
             }
 
+            /* Invoke callbacks synchronously BEFORE starting any queued follow-up flush
+             * so failed import rollbacks unlink before the next FS.syncfs(false) runs. */
             invokeCallbacks(callbacks, err);
+
+            if (lockReleasing) {
+                var drained = syncfsPendingCallbacks;
+                syncfsPendingCallbacks = [];
+                syncfsWriteInFlight = false;
+                if (drained.length > 0) {
+                    var releaseErr = window.openttd_fs_load_failed ? makeLoadFailedError() : makeTabLockedError();
+                    invokeCallbacks(drained, releaseErr);
+                }
+                finalizeWebLockRelease();
+                return;
+            }
 
             if (syncfsPendingCallbacks.length > 0) {
                 var nextBatch = syncfsPendingCallbacks;
                 syncfsPendingCallbacks = [];
-                startWriteFlush(nextBatch);
+                if (hasWriteOwnership()) {
+                    startWriteFlush(nextBatch);
+                } else {
+                    syncfsWriteInFlight = false;
+                    var blockErr = window.openttd_fs_load_failed ? makeLoadFailedError() : makeTabLockedError();
+                    emitStatus(window.openttd_fs_load_failed ? 'load_failed' : 'locked', window.openttd_fs_load_failed ? 'load' : 'lock', blockErr);
+                    reportSyncFsError(blockErr, window.openttd_fs_load_failed ? 'load' : 'lock');
+                    invokeCallbacks(nextBatch, blockErr);
+                }
             } else {
                 syncfsWriteInFlight = false;
             }
@@ -389,53 +701,1669 @@ Module.preRun.push(function() {
         }
     }
 
-    Module.addRunDependency('syncfs');
-    var initialDone = false;
-    function onInitialSyncDone(err) {
-        if (initialDone) return;
-        initialDone = true;
-        syncfsInitialInFlight = false;
-        if (err) {
-            window.openttd_fs_load_failed = true;
-            syncfsLoadError = err;
-            reportSyncFsError(err, 'load');
-        }
-        Module.removeRunDependency('syncfs');
-
+    function maybeFlushAfterReady() {
+        if (syncfsInitialInFlight || lockPending) return;
         if (syncfsPendingCallbacks.length > 0) {
             var queued = syncfsPendingCallbacks;
             syncfsPendingCallbacks = [];
             if (window.openttd_fs_load_failed) {
-                invokeCallbacks(queued, syncfsLoadError);
+                invokeCallbacks(queued, makeLoadFailedError());
+            } else if (!hasWriteOwnership()) {
+                var lockErr = makeTabLockedError();
+                reportSyncFsError(lockErr, 'lock');
+                invokeCallbacks(queued, lockErr);
             } else {
                 startWriteFlush(queued);
             }
         }
     }
-    try {
-        FS.syncfs(true, onInitialSyncDone);
-    } catch (initErr) {
-        onInitialSyncDone(initErr);
+
+    function markTabLocked(reason, code) {
+        lockPending = false;
+        lockHeld = false;
+        lockReason = code || 'other_tab';
+        window.openttd_fs_tab_locked = true;
+        syncfsLockError = new Error(reason || 'Another browser tab holds the save writer lock; saving is disabled in read-only mode.');
+        if (!window.openttd_fs_load_failed) {
+            emitStatus('locked', 'lock', syncfsLockError);
+        } else {
+            emitStatus();
+        }
+        resolveLockWaiters();
+        maybeFlushAfterReady();
     }
 
-    window.openttd_syncfs_shown_warning = false;
-    window.openttd_syncfs = function(callback) {
-        if (window.openttd_fs_load_failed) {
-            if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
-                console.error('[openttd-fs] Skipping FS.syncfs write because initial IDBFS load failed.');
+    function markLockAcquired() {
+        if (lockReleasing || lockReleased || window.openttd_fs_load_failed || window.openttd_fs_tab_locked) {
+            lockPending = false;
+            lockHeld = false;
+            resolveLockWaiters();
+            return false;
+        }
+        lockPending = false;
+        lockHeld = true;
+        lockReason = null;
+        lockReleased = false;
+        lockReleasing = false;
+        lockNeedReleaseBroadcast = false;
+        window.openttd_fs_tab_locked = false;
+        syncfsLockError = null;
+        if (!syncfsInitialInFlight && !window.openttd_fs_load_failed) {
+            emitStatus('ready', 'load', null);
+        }
+        resolveLockWaiters();
+        maybeFlushAfterReady();
+        return true;
+    }
+
+    function releaseLockOnLoadFailure() {
+        var hadOwnership = lockHeld || typeof releaseWebLock === 'function';
+        lockPending = false;
+        lockHeld = false;
+        lockReleasing = false;
+        if (hadOwnership && !lockReleased) {
+            lockReleased = true;
+            lockNeedReleaseBroadcast = false;
+            postLockMessage({ type: 'lock-released', tabId: tabId });
+        }
+        if (typeof releaseWebLock === 'function') {
+            var fn = releaseWebLock;
+            releaseWebLock = null;
+            fn();
+        }
+        resolveLockWaiters();
+    }
+
+    function releaseLock(reason, code) {
+        var hadOwnership = lockHeld || typeof releaseWebLock === 'function';
+        var wasPending = lockPending;
+        lockPending = false;
+        lockHeld = false;
+        lockReleasing = true;
+        lockReason = code || 'released';
+        window.openttd_fs_tab_locked = true;
+        if (!syncfsLockError) {
+            syncfsLockError = new Error(reason || 'Save writer lock was released; saving is disabled in read-only mode.');
+        }
+        if (hadOwnership && !lockReleased) {
+            lockNeedReleaseBroadcast = true;
+        } else if (wasPending && !hadOwnership) {
+            lockReleased = true;
+        }
+        if (!window.openttd_fs_load_failed) {
+            emitStatus('locked', 'lock', syncfsLockError);
+        } else {
+            emitStatus();
+        }
+        resolveLockWaiters();
+        if (syncfsPendingCallbacks.length > 0) {
+            var pending = syncfsPendingCallbacks;
+            syncfsPendingCallbacks = [];
+            var pendingErr = window.openttd_fs_load_failed ? makeLoadFailedError() : makeTabLockedError();
+            invokeCallbacks(pending, pendingErr);
+        }
+        if (!syncfsWriteInFlight) {
+            finalizeWebLockRelease();
+        }
+    }
+
+    function initBroadcastChannel() {
+        if (typeof BroadcastChannel !== 'function') return false;
+        try {
+            lockChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+        } catch (_err) {
+            lockChannel = null;
+            return false;
+        }
+        lockChannel.onmessage = function(ev) {
+            var msg = ev && ev.data;
+            if (!msg || typeof msg !== 'object' || msg.tabId === tabId) return;
+            if (msg.type === 'lock-released') {
+                if (window.openttd_fs_tab_locked && lockReason === 'other_tab') {
+                    lockOwnerReleased = true;
+                    emitStatus();
+                }
             }
-            if (typeof callback === 'function') {
-                callback(syncfsLoadError);
+        };
+        return true;
+    }
+
+    function getLockTimeoutMs() {
+        var override = window.OPENTTD_LOCK_TIMEOUT_MS;
+        return (typeof override === 'number' && Number.isFinite(override) && override > 0) ? override : LOCK_TIMEOUT_MS;
+    }
+
+    function initWriterLock() {
+        initBroadcastChannel();
+
+        if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', function() {
+                releaseLock('Page was hidden and released its save writer lock; reload to claim save lock.', 'released');
+            });
+            window.addEventListener('pageshow', function(ev) {
+                if (ev && ev.persisted && !hasWriteOwnership()) {
+                    markTabLocked('Tab was restored from cache after releasing its save lock; reload to claim save lock.', 'bfcache');
+                }
+            });
+        }
+
+        if (typeof navigator !== 'undefined' && navigator && navigator.locks && typeof navigator.locks.request === 'function') {
+            lockPending = true;
+            var callbackInvoked = false;
+            try {
+                var lockPromise = navigator.locks.request(LOCK_NAME, { ifAvailable: true }, function(lock) {
+                    callbackInvoked = true;
+                    if (!lock) {
+                        if (!lockReleased && !lockReleasing && !window.openttd_fs_load_failed) {
+                            markTabLocked();
+                        } else {
+                            lockPending = false;
+                            resolveLockWaiters();
+                            maybeFlushAfterReady();
+                        }
+                        return undefined;
+                    }
+                    /* A grant arriving after the initial population started without ownership must
+                     * never make that (possibly stale) snapshot writable. */
+                    if (initialSyncStarted || !lockPending || lockReleasing || lockReleased || window.openttd_fs_load_failed || window.openttd_fs_tab_locked) {
+                        lockPending = false;
+                        resolveLockWaiters();
+                        return undefined;
+                    }
+                    return new Promise(function(resolve) {
+                        releaseWebLock = resolve;
+                        if (!markLockAcquired()) {
+                            releaseWebLock = null;
+                            resolve();
+                        }
+                    });
+                });
+                if (lockPromise && typeof lockPromise.catch === 'function') {
+                    lockPromise.catch(function(err) {
+                        if (!callbackInvoked && lockPending) {
+                            if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+                                console.error('[openttd-fs] Web Locks API rejected; failing closed into read-only mode:', err);
+                            }
+                            markTabLocked('Exclusive save writer lock (Web Locks API) failed; saving is disabled in read-only mode to protect existing saves.', 'locks_unavailable');
+                        }
+                    });
+                }
+            } catch (err) {
+                if (!callbackInvoked && lockPending) {
+                    if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+                        console.error('[openttd-fs] Web Locks API threw; failing closed into read-only mode:', err);
+                    }
+                    markTabLocked('Exclusive save writer lock (Web Locks API) is unavailable; saving is disabled in read-only mode to protect existing saves.', 'locks_unavailable');
+                }
+            }
+            if (lockPending) {
+                /* Never let a hung lock probe stall startup: proceed read-only. */
+                lockTimeoutTimer = setTimeout(function() {
+                    lockTimeoutTimer = null;
+                    if (lockPending) {
+                        markTabLocked('Exclusive save writer lock did not respond; saving is disabled in read-only mode to protect existing saves.', 'locks_unavailable');
+                    }
+                }, getLockTimeoutMs());
             }
             return;
         }
-        if (syncfsInitialInFlight || syncfsWriteInFlight) {
+
+        if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+            console.error('[openttd-fs] Web Locks API unavailable; failing closed into read-only mode.');
+        }
+        markTabLocked('Exclusive save writer lock (Web Locks API) is unavailable in this browser context; saving is disabled in read-only mode to protect existing saves.', 'locks_unavailable');
+    }
+
+    var BASESET_MEMFS_DIR = '/baseset';
+    var BASESET_MEMFS_PATH = BASESET_MEMFS_DIR + '/opengfx-7.1.tar';
+    var BASESET_IDBFS_DIRS = [
+        personal_dir + '/baseset',
+        content_download_dir + '/baseset',
+    ];
+    var BASESET_DEFAULT_URL = './baseset/opengfx-7.1.tar';
+    var BUILD_MANIFEST_URL = './build-manifest.json';
+
+    function readFileRange(filePath, position, length) {
+        if (length <= 0) return new Uint8Array(0);
+        if (typeof FS.open === 'function' && typeof FS.read === 'function' && typeof FS.close === 'function') {
+            var fd = null;
+            try {
+                fd = FS.open(filePath, 'r');
+                var buf = new Uint8Array(length);
+                var bytesRead = FS.read(fd, buf, 0, length, position || 0);
+                return bytesRead > 0 ? buf.subarray(0, bytesRead) : new Uint8Array(0);
+            } catch (_openErr) {
+                return null;
+            } finally {
+                if (fd !== null && fd !== undefined) {
+                    try {
+                        FS.close(fd);
+                    } catch (_closeErr) {
+                        /* Ignore close errors after read. */
+                    }
+                }
+            }
+        }
+        try {
+            var all = FS.readFile(filePath);
+            var arr = toUint8Array(all);
+            if (!arr) return null;
+            var start = position || 0;
+            if (start >= arr.byteLength) return new Uint8Array(0);
+            return arr.subarray(start, Math.min(start + length, arr.byteLength));
+        } catch (_readErr) {
+            return null;
+        }
+    }
+
+    function parseOctalField(bytes, start, length) {
+        var str = '';
+        for (var i = start; i < start + length; i++) {
+            var b = bytes[i];
+            if (b === 0) break;
+            if (b === 32) {
+                if (str.length > 0) break;
+                continue;
+            }
+            if (b < 48 || b > 55) return null;
+            str += String.fromCharCode(b);
+        }
+        if (!str) return 0;
+        var val = parseInt(str, 8);
+        if (!Number.isFinite(val) || val < 0) return null;
+        return val;
+    }
+
+    function readAsciiZ(bytes, start, length) {
+        var end = start + length;
+        var out = '';
+        for (var i = start; i < end; i++) {
+            var b = bytes[i];
+            if (b === 0) break;
+            out += String.fromCharCode(b);
+        }
+        return out;
+    }
+
+    function isAllZeroBlock(bytes) {
+        for (var i = 0; i < bytes.byteLength; i++) {
+            if (bytes[i] !== 0) return false;
+        }
+        return true;
+    }
+
+    /* Native tar lookup lowercases names (SimplifyFileName, ASCII only). */
+    function lowerAscii(value) {
+        return value.replace(/[A-Z]+/g, function(run) { return run.toLowerCase(); });
+    }
+
+    /* Mirrors BaseSet::FillSetDetails (src/base_media_func.h): returns the six .grf names a
+     * complete graphics descriptor references, or null when the descriptor is incomplete. */
+    function parseObgGrfNames(bytes) {
+        if (!bytes || bytes.byteLength === 0) return null;
+        for (var i = 0; i < bytes.byteLength; i++) {
+            if (bytes[i] === 0) return null;
+        }
+        var text;
+        if (typeof TextDecoder === 'function') {
+            try {
+                text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            } catch (_decErr) {
+                return null;
+            }
+        } else {
+            text = '';
+            for (var j = 0; j < bytes.byteLength; j++) text += String.fromCharCode(bytes[j]);
+        }
+
+        var groups = Object.create(null);
+        var group = null;
+        var lines = text.split(/\r?\n/);
+        for (var l = 0; l < lines.length; l++) {
+            var line = lines[l].trim();
+            if (!line || line.charAt(0) === ';' || line.charAt(0) === '#') continue;
+            if (line.charAt(0) === '[') {
+                var groupName = line.slice(1, line.indexOf(']'));
+                group = groups[groupName] || (groups[groupName] = Object.create(null));
+                continue;
+            }
+            var eq = line.indexOf('=');
+            if (group === null || eq <= 0) continue;
+            group[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+        }
+
+        var metadata = groups.metadata;
+        var files = groups.files;
+        var md5s = groups.md5s;
+        if (!metadata || !files || !md5s) return null;
+        if (!metadata.name || !metadata.description) return null;
+        if (!metadata.shortname || metadata.shortname.length !== 4) return null;
+        if (!/^\d+(\.\d+)*$/.test(metadata.version || '')) return null;
+
+        var grfNames = [];
+        var identities = [];
+        for (var k = 0; k < GRAPHICS_FILE_KEYS.length; k++) {
+            var fileName = files[GRAPHICS_FILE_KEYS[k]];
+            if (!fileName || !/\.grf$/i.test(fileName) || /[\\/]/.test(fileName)) return null;
+            if (!/^[0-9a-fA-F]{32}$/.test(md5s[fileName] || '')) return null;
+            var identity = lowerAscii(fileName);
+            if (identities.indexOf(identity) !== -1) return null;
+            identities.push(identity);
+            grfNames.push(fileName);
+        }
+        return grfNames;
+    }
+
+    /* The .obg plus its six .grf paths when the descriptor is complete, otherwise null. */
+    function completeObgFileSet(dirPath, obgName, obgSize) {
+        if (typeof obgSize === 'number' && obgSize > MAX_OBG_BYTES) return null;
+        var length = typeof obgSize === 'number' ? obgSize : MAX_OBG_BYTES;
+        var grfNames = parseObgGrfNames(readFileRange(dirPath + '/' + obgName, 0, length));
+        if (!grfNames) return null;
+        var paths = grfNames.map(function(grfName) {
+            return dirPath + '/' + grfName;
+        });
+        if (!paths.every(isRegularNonEmptyFile)) return null;
+        return [dirPath + '/' + obgName].concat(paths);
+    }
+
+    function hasValidTarChecksum(header) {
+        var expected = parseOctalField(header, 148, 8);
+        var sum = 0;
+        for (var i = 0; i < 512; i++) {
+            sum += (i >= 148 && i < 156) ? 32 : header[i];
+        }
+        return expected === sum;
+    }
+
+    function isValidBasesetTarFile(filePath, knownSize) {
+        var fileSize = (typeof knownSize === 'number' && Number.isFinite(knownSize)) ? knownSize : null;
+        if (fileSize !== null && fileSize < 512) return false;
+        var offset = 0;
+        var entrySizes = Object.create(null);
+        var descriptors = [];
+        for (var h = 0; h < MAX_TAR_HEADERS; h++) {
+            if (fileSize !== null && offset + 512 > fileSize) break;
+            var header = readFileRange(filePath, offset, 512);
+            if (!header || header.byteLength < 512 || isAllZeroBlock(header)) break;
+            var magic = readAsciiZ(header, 257, 6);
+            if (magic !== 'ustar' && magic !== 'ustar ') return false;
+            if (!hasValidTarChecksum(header)) return false;
+            var size = parseOctalField(header, 124, 12);
+            if (size === null) return false;
+            if (fileSize !== null && offset + 512 + size > fileSize) return false;
+            var name = readAsciiZ(header, 0, 100);
+            var prefix = magic === 'ustar' ? readAsciiZ(header, 345, 155) : '';
+            var fullName = lowerAscii((prefix ? (prefix + '/' + name) : name).replace(/^(\.\/)+/, ''));
+            var typeFlag = header[156];
+            if (typeFlag === 0 || typeFlag === 48) {
+                if (fullName in entrySizes) return false;
+                entrySizes[fullName] = size;
+                if (/\.obg$/i.test(fullName) && size > 0 && size <= MAX_OBG_BYTES) {
+                    descriptors.push({ name: fullName, offset: offset + 512, size: size });
+                }
+            }
+            offset += 512 + Math.ceil(size / 512) * 512;
+        }
+        return descriptors.some(function(obg) {
+            var dir = obg.name.slice(0, obg.name.lastIndexOf('/') + 1);
+            var grfNames = parseObgGrfNames(readFileRange(filePath, obg.offset, obg.size));
+            return Boolean(grfNames) && grfNames.every(function(grfName) {
+                return entrySizes[dir + lowerAscii(grfName)] > 0;
+            });
+        });
+    }
+
+    function isRegularNonEmptyFile(targetPath) {
+        if (typeof FS.stat !== 'function' && typeof FS.lstat !== 'function') {
+            return false;
+        }
+        var st;
+        try {
+            st = statNoFollow(targetPath);
+        } catch (_err) {
+            return false;
+        }
+        if (isLinkStat(st) || !isFileStat(st)) return false;
+        if (typeof st.size === 'number' && st.size <= 0) return false;
+        return true;
+    }
+
+    /* Adds every file belonging to a valid baseset below dirPath to found (path -> true). */
+    function collectBasesetFiles(dirPath, depth, found) {
+        if (depth > 4 || typeof FS.readdir !== 'function') return;
+        var entries;
+        try {
+            entries = FS.readdir(dirPath);
+        } catch (_err) {
+            return;
+        }
+        if (!Array.isArray(entries)) return;
+        for (var i = 0; i < entries.length; i++) {
+            var name = entries[i];
+            if (name === '.' || name === '..') continue;
+            var fullPath = dirPath + '/' + name;
+            var st;
+            try {
+                st = statNoFollow(fullPath);
+            } catch (_statErr) {
+                continue;
+            }
+            if (isLinkStat(st)) continue;
+            if (isFileStat(st)) {
+                if (typeof st.size === 'number' && st.size <= 0) continue;
+                if (/\.obg$/i.test(name)) {
+                    (completeObgFileSet(dirPath, name, st.size) || []).forEach(function(member) {
+                        found[member] = true;
+                    });
+                }
+                if (/\.tar$/i.test(name) && isValidBasesetTarFile(fullPath, st.size)) {
+                    found[fullPath] = true;
+                }
+            } else if (isDirStat(st)) {
+                collectBasesetFiles(fullPath, depth + 1, found);
+            }
+        }
+    }
+
+    function listIdbfsBasesetFiles() {
+        var found = Object.create(null);
+        for (var i = 0; i < BASESET_IDBFS_DIRS.length; i++) {
+            var dirCheck = assertNoSymlinkDirs(BASESET_IDBFS_DIRS[i]);
+            if (!dirCheck.ok || dirCheck.missing) continue;
+            collectBasesetFiles(BASESET_IDBFS_DIRS[i], 0, found);
+        }
+        return Object.keys(found).sort();
+    }
+
+    /* Two independent 32-bit rolling hashes over every byte. The FNV-1a step is bijective,
+     * so any single-byte change alters the result. */
+    function fullFileHash(filePath, size) {
+        var bytes = readFileRange(filePath, 0, size);
+        if (!bytes || bytes.byteLength !== size) return null;
+        var h1 = 0x811c9dc5;
+        var h2 = 0x9e3779b9;
+        for (var i = 0; i < bytes.byteLength; i++) {
+            h1 = Math.imul(h1 ^ bytes[i], 0x01000193);
+            h2 = Math.imul((h2 << 5 | h2 >>> 27) ^ bytes[i], 0x85ebca6b);
+        }
+        return (h1 >>> 0).toString(16) + '-' + (h2 >>> 0).toString(16);
+    }
+
+    /* Identity of the validated IDBFS baseset inventory, or null when there is none. */
+    function getIdbfsBasesetFingerprint() {
+        var paths = listIdbfsBasesetFiles();
+        if (paths.length === 0) return null;
+        var inventory = [];
+        for (var i = 0; i < paths.length; i++) {
+            var st;
+            try {
+                st = statNoFollow(paths[i]);
+            } catch (_err) {
+                return null;
+            }
+            var contentHash = fullFileHash(paths[i], st.size);
+            if (contentHash === null) return null;
+            inventory.push({
+                path: paths[i],
+                size: st.size,
+                mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Number(st.mtime) || 0,
+                contentHash: contentHash,
+            });
+        }
+        return JSON.stringify(inventory);
+    }
+
+    function hasMemfsBaseset() {
+        return isRegularNonEmptyFile(BASESET_MEMFS_PATH);
+    }
+
+    function hasIdbfsBaseset() {
+        return listIdbfsBasesetFiles().length > 0;
+    }
+
+    function validateBasesetPath(rawPath) {
+        if (typeof rawPath !== 'string' || rawPath.length === 0) return null;
+        if (/[\u0000-\u001f\u007f\s\\?#]/.test(rawPath)) return null;
+        if (rawPath.charAt(0) === '/' || rawPath.charAt(rawPath.length - 1) === '/') return null;
+        if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawPath)) return null;
+        var parts = rawPath.split('/');
+        if (parts.length < 2 || parts[0] !== 'baseset') return null;
+        for (var i = 0; i < parts.length; i++) {
+            var seg = parts[i];
+            if (!seg || seg === '.' || seg === '..') return null;
+            if (/%2e|%2f|%5c/i.test(seg)) return null;
+        }
+        var normalized = parts.join('/');
+        if (typeof location !== 'undefined' && location && typeof location.href === 'string' && typeof URL === 'function') {
+            try {
+                var baseUrl = new URL(location.href);
+                var resolved = new URL('./' + normalized, baseUrl);
+                if (resolved.origin !== baseUrl.origin) return null;
+                if (resolved.pathname.indexOf('/baseset/') === -1) return null;
+            } catch (_urlErr) {
+                return null;
+            }
+        }
+        return './' + normalized;
+    }
+
+    function isHtmlResponse(res) {
+        if (!res || !res.headers || typeof res.headers.get !== 'function') return false;
+        var ct = res.headers.get('content-type');
+        return typeof ct === 'string' && /text\/html/i.test(ct);
+    }
+
+    /* Accept only a direct, same-URL 200 response. */
+    function isTrustedHydrationResponse(res, requestUrl) {
+        if (!res || res.status !== 200 || res.redirected || res.type === 'opaque' || isHtmlResponse(res)) {
+            return false;
+        }
+        try {
+            return res.url === new URL(requestUrl, location.href).href;
+        } catch (_err) {
+            return false;
+        }
+    }
+
+    function warnBaseset(msg, err) {
+        if (typeof console !== 'undefined' && console && typeof console.warn === 'function') {
+            if (err !== undefined) {
+                console.warn('[openttd-baseset] ' + msg, err);
+            } else {
+                console.warn('[openttd-baseset] ' + msg);
+            }
+        }
+    }
+
+    function errorBaseset(msg, err) {
+        if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+            if (err !== undefined) {
+                console.error('[openttd-baseset] ' + msg, err);
+            } else {
+                console.error('[openttd-baseset] ' + msg);
+            }
+        }
+    }
+
+    var basesetDepRemoved = false;
+    function finishBasesetHydration() {
+        if (basesetDepRemoved) return;
+        basesetDepRemoved = true;
+        if (typeof Module.removeRunDependency === 'function') {
+            Module.removeRunDependency('baseset-hydrate');
+        }
+    }
+
+    function getHydrationTimeoutMs() {
+        if (typeof window !== 'undefined' && window &&
+            typeof window.OPENTTD_HYDRATION_TIMEOUT_MS === 'number' &&
+            Number.isFinite(window.OPENTTD_HYDRATION_TIMEOUT_MS) &&
+            window.OPENTTD_HYDRATION_TIMEOUT_MS > 0) {
+            return window.OPENTTD_HYDRATION_TIMEOUT_MS;
+        }
+        return HYDRATION_TIMEOUT_MS;
+    }
+
+    function hydrateBasesetAfterInitialSync() {
+        if (typeof fetch !== 'function') {
+            finishBasesetHydration();
+            return;
+        }
+        var manifestLoaded = false;
+        var manifestBaseset = null;
+        var buildIdUpdated = false;
+        var timedOut = false;
+        var timeoutMs = getHydrationTimeoutMs();
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        var fetchOpts = { redirect: 'error', credentials: 'same-origin' };
+        if (controller) fetchOpts.signal = controller.signal;
+        var timeoutTimer = null;
+
+        var timeoutPromise = new Promise(function(_resolve, reject) {
+            timeoutTimer = setTimeout(function() {
+                timedOut = true;
+                if (controller) {
+                    try {
+                        controller.abort();
+                    } catch (_abortErr) {
+                        /* Ignore abort errors. */
+                    }
+                }
+                reject(new Error('Baseset hydration timed out after ' + timeoutMs + ' ms.'));
+            }, timeoutMs);
+        });
+
+        var hydrationWork = Promise.resolve().then(function() {
+            return fetch(BUILD_MANIFEST_URL, fetchOpts).then(function(res) {
+                if (!isTrustedHydrationResponse(res, BUILD_MANIFEST_URL) || typeof res.json !== 'function') {
+                    return null;
+                }
+                return res.json();
+            }).catch(function() {
+                return null;
+            });
+        }).then(function(manifest) {
+            if (timedOut) return null;
+            if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
+                manifestLoaded = true;
+                if (typeof manifest.build_id === 'string' && manifest.build_id.trim() !== '') {
+                    var hasPresetBuildId =
+                        typeof window !== 'undefined' &&
+                        window &&
+                        typeof window.OPENTTD_BUILD_ID === 'string' &&
+                        window.OPENTTD_BUILD_ID.trim() !== '';
+                    if (!hasPresetBuildId && typeof window !== 'undefined' && window) {
+                        window.OPENTTD_BUILD_ID = manifest.build_id.trim();
+                        buildIdUpdated = true;
+                    }
+                }
+                if (manifest.baseset && typeof manifest.baseset === 'object' && !Array.isArray(manifest.baseset)) {
+                    manifestBaseset = manifest.baseset;
+                }
+            }
+
+            if (hasMemfsBaseset()) {
+                return null;
+            }
+
+            var targetUrl = null;
+            var expectedSha256 = null;
+            var expectedSize = null;
+
+            if (manifestBaseset) {
+                targetUrl = validateBasesetPath(manifestBaseset.path);
+                if (!targetUrl) {
+                    errorBaseset('Rejected invalid baseset path in build-manifest.json.');
+                    return null;
+                }
+                expectedSha256 = typeof manifestBaseset.sha256 === 'string' ? manifestBaseset.sha256.trim().toLowerCase() : '';
+                expectedSize = manifestBaseset.size_bytes;
+                if (!/^[0-9a-f]{64}$/.test(expectedSha256) || !Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+                    errorBaseset('Baseset entry in build-manifest.json lacks a valid size_bytes and 64-hex sha256; refusing to hydrate.');
+                    return null;
+                }
+            } else if (!manifestLoaded && !hasIdbfsBaseset()) {
+                targetUrl = BASESET_DEFAULT_URL;
+                expectedSha256 = PINNED_OPENGFX_SHA256;
+                expectedSize = PINNED_OPENGFX_SIZE;
+            } else {
+                return null;
+            }
+
+            return fetch(targetUrl, fetchOpts).then(function(res) {
+                if (timedOut) return null;
+                if (!isTrustedHydrationResponse(res, targetUrl) || typeof res.arrayBuffer !== 'function') {
+                    return null;
+                }
+                return res.arrayBuffer();
+            }).then(function(buf) {
+                if (timedOut || !buf) return null;
+                var bytes = new Uint8Array(buf);
+                if (bytes.byteLength === 0) return null;
+                if (bytes.byteLength !== expectedSize) {
+                    errorBaseset('Baseset size mismatch (expected ' + expectedSize + ', got ' + bytes.byteLength + '); refusing to write.');
+                    return null;
+                }
+
+                return computeSha256Hex(bytes).then(function(actualSha256) {
+                    if (timedOut) return null;
+                    if (!actualSha256) {
+                        errorBaseset('Baseset SHA-256 verification unavailable (Web Crypto missing or digest failed); refusing to write unverified archive.');
+                        return null;
+                    }
+                    if (actualSha256.toLowerCase() !== expectedSha256) {
+                        errorBaseset('Baseset SHA-256 mismatch (expected ' + expectedSha256 + ', got ' + actualSha256 + '); refusing to write.');
+                        return null;
+                    }
+                    try {
+                        ensureDir(BASESET_MEMFS_DIR);
+                        FS.writeFile(BASESET_MEMFS_PATH, bytes);
+                    } catch (writeErr) {
+                        warnBaseset('Failed to write hydrated baseset to MEMFS:', writeErr);
+                    }
+                    return null;
+                });
+            }).catch(function(fetchErr) {
+                if (!timedOut) {
+                    warnBaseset('Baseset hydration fetch unavailable:', fetchErr);
+                }
+                return null;
+            });
+        }).catch(function(err) {
+            if (!timedOut) {
+                warnBaseset('Baseset hydration skipped due to error:', err);
+            }
+            return null;
+        });
+
+        function cleanupHydration() {
+            if (timeoutTimer !== null) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+            }
+            if (buildIdUpdated) {
+                emitStatus();
+            }
+            finishBasesetHydration();
+        }
+
+        Promise.race([hydrationWork, timeoutPromise]).catch(function(err) {
+            warnBaseset('Baseset hydration aborted:', err);
+        }).then(cleanupHydration, cleanupHydration);
+    }
+
+    emitStatus('loading', 'load', null);
+    Module.addRunDependency('syncfs');
+    if (typeof Module.addRunDependency === 'function') {
+        Module.addRunDependency('baseset-hydrate');
+    }
+    refreshStorageInfo();
+    var initialDone = false;
+    function onInitialSyncDone(err) {
+        if (initialDone) return;
+        initialDone = true;
+        syncfsInitialInFlight = false;
+        confirmedPersistentBasesetFingerprint = err ? null : getIdbfsBasesetFingerprint();
+        if (err) {
+            window.openttd_fs_load_failed = true;
+            syncfsLoadError = err;
+            releaseLockOnLoadFailure();
+            emitStatus('load_failed', 'load', err);
+            reportSyncFsError(err, 'load');
+        } else if (window.openttd_fs_tab_locked) {
+            emitStatus('locked', 'lock', makeTabLockedError());
+        } else if (!lockPending && hasWriteOwnership()) {
+            emitStatus('ready', 'load', null);
+        }
+        resolveInitialSyncWaiters();
+        Module.removeRunDependency('syncfs');
+        maybeFlushAfterReady();
+        hydrateBasesetAfterInitialSync();
+    }
+    function startInitialSync() {
+        if (initialSyncStarted) return;
+        initialSyncStarted = true;
+        try {
+            FS.syncfs(true, onInitialSyncDone);
+        } catch (initErr) {
+            onInitialSyncDone(initErr);
+        }
+    }
+
+    window.openttd_syncfs = function(callback) {
+        if (window.openttd_fs_load_failed) {
+            var loadErr = makeLoadFailedError();
+            if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+                console.error('[openttd-fs] Skipping FS.syncfs write because initial IDBFS load failed.');
+            }
+            emitStatus('load_failed', 'load', loadErr);
+            reportSyncFsError(loadErr, 'load');
+            if (typeof callback === 'function') {
+                callback(loadErr);
+            }
+            return;
+        }
+        if (window.openttd_fs_tab_locked || lockReleasing || lockReleased) {
+            var lockErr = makeTabLockedError();
+            if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+                console.error('[openttd-fs] Skipping FS.syncfs write because this tab does not hold the save writer lock.');
+            }
+            emitStatus('locked', 'lock', lockErr);
+            reportSyncFsError(lockErr, 'lock');
+            if (typeof callback === 'function') {
+                callback(lockErr);
+            }
+            return;
+        }
+        if (syncfsInitialInFlight || lockPending || syncfsWriteInFlight) {
             syncfsPendingCallbacks.push(callback);
+            return;
+        }
+        if (!hasWriteOwnership()) {
+            var ownerErr = makeTabLockedError();
+            if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+                console.error('[openttd-fs] Skipping FS.syncfs write without confirmed writer lock ownership.');
+            }
+            emitStatus('locked', 'lock', ownerErr);
+            reportSyncFsError(ownerErr, 'lock');
+            if (typeof callback === 'function') {
+                callback(ownerErr);
+            }
             return;
         }
         /* Copy the virtual FS to the persistent storage. */
         startWriteFlush([callback]);
     };
+
+    function detectMagicAndCodec(bytes) {
+        if (!bytes || bytes.length < 4) {
+            return { magic: '', codec: 'unknown' };
+        }
+        var magic =
+            String.fromCharCode(bytes[0]) +
+            String.fromCharCode(bytes[1]) +
+            String.fromCharCode(bytes[2]) +
+            String.fromCharCode(bytes[3]);
+        var codec = Object.prototype.hasOwnProperty.call(MAGIC_TO_CODEC, magic)
+            ? MAGIC_TO_CODEC[magic]
+            : 'unknown';
+        return { magic: magic, codec: codec };
+    }
+
+    function readFirstFourBytes(filePath) {
+        return readFileRange(filePath, 0, 4);
+    }
+
+    function isUint8ArrayLike(val) {
+        return Boolean(val) && Object.prototype.toString.call(val) === '[object Uint8Array]';
+    }
+
+    function toUint8Array(val) {
+        if (isUint8ArrayLike(val)) return val;
+        if (val instanceof ArrayBuffer) return new Uint8Array(val);
+        if (Array.isArray(val)) return new Uint8Array(val);
+        return null;
+    }
+
+    function isLinkStat(st) {
+        return Boolean(st && typeof FS.isLink === 'function' && FS.isLink(st.mode));
+    }
+
+    function isFileStat(st) {
+        if (!st) return false;
+        if (typeof FS.isFile === 'function') return FS.isFile(st.mode);
+        return !isLinkStat(st);
+    }
+
+    function isDirStat(st) {
+        if (!st || isLinkStat(st)) return false;
+        if (typeof FS.isDir === 'function') return FS.isDir(st.mode);
+        if (typeof FS.isFile === 'function') return !FS.isFile(st.mode);
+        return true;
+    }
+
+    function statNoFollow(targetPath) {
+        if (typeof FS.lstat === 'function') {
+            return FS.lstat(targetPath);
+        }
+        return FS.stat(targetPath);
+    }
+
+    function assertNoSymlinkDirs(dirPath) {
+        if (typeof FS.lstat !== 'function' && typeof FS.stat !== 'function') {
+            return { ok: true, missing: true };
+        }
+        var parts = dirPath.split('/').filter(Boolean);
+        var personalParts = personal_dir.split('/').filter(Boolean);
+        var cur = '';
+        for (var i = 0; i < parts.length; i++) {
+            cur += '/' + parts[i];
+            if (i + 1 < personalParts.length) continue;
+            var st;
+            try {
+                st = statNoFollow(cur);
+            } catch (statErr) {
+                if (isEnoentError(statErr)) {
+                    return { ok: true, missing: true };
+                }
+                return { ok: false, error: statErr };
+            }
+            if (isLinkStat(st)) {
+                return { ok: false, error: new Error('Symlinked directory is not allowed: ' + cur) };
+            }
+            if (!isDirStat(st)) {
+                return { ok: false, error: new Error('Expected directory but found non-directory: ' + cur) };
+            }
+        }
+        return { ok: true, missing: false };
+    }
+
+    function parseNewGrfsFromConfig() {
+        var text = null;
+        try {
+            var raw = FS.readFile(CONFIG_PATH, { encoding: 'utf8' });
+            if (typeof raw === 'string') {
+                text = raw;
+            } else {
+                var arr = toUint8Array(raw);
+                if (arr && typeof TextDecoder === 'function') {
+                    text = new TextDecoder('utf-8').decode(arr);
+                } else if (arr) {
+                    var chars = [];
+                    for (var k = 0; k < arr.byteLength; k++) chars.push(String.fromCharCode(arr[k]));
+                    text = chars.join('');
+                }
+            }
+        } catch (_err) {
+            return [];
+        }
+        if (typeof text !== 'string' || text.length === 0) return [];
+
+        var lines = text.split(/\r?\n/);
+        var entries = [];
+        var inNewGrf = false;
+        for (var i = 0; i < lines.length; i++) {
+            var trimmed = lines[i].trim();
+            if (!trimmed || trimmed.charAt(0) === '#' || trimmed.charAt(0) === ';') {
+                continue;
+            }
+            if (trimmed.charAt(0) === '[') {
+                if (inNewGrf) {
+                    /* Match IniFile::GetGroup("newgrf"): only inspect the first [newgrf] section. */
+                    break;
+                }
+                if (trimmed === '[newgrf]') {
+                    inNewGrf = true;
+                }
+                continue;
+            }
+            if (inNewGrf) {
+                entries.push(trimmed);
+            }
+        }
+        return entries;
+    }
+
+    function computeSha256Hex(bytes) {
+        var subtle = (typeof crypto !== 'undefined' && crypto && crypto.subtle && typeof crypto.subtle.digest === 'function')
+            ? crypto.subtle
+            : null;
+        if (!subtle) return Promise.resolve(null);
+        try {
+            var digestInput = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+                ? bytes
+                : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            return Promise.resolve(subtle.digest('SHA-256', digestInput)).then(function(digest) {
+                var view = new Uint8Array(digest);
+                var hex = '';
+                for (var i = 0; i < view.length; i++) {
+                    var h = view[i].toString(16);
+                    hex += h.length === 1 ? '0' + h : h;
+                }
+                return hex;
+            }).catch(function() {
+                return null;
+            });
+        } catch (_err) {
+            return Promise.resolve(null);
+        }
+    }
+
+    function validateExportSavePath(savePath) {
+        if (typeof savePath !== 'string' || savePath.length === 0) {
+            return { ok: false, error: 'Save path must be a non-empty string.' };
+        }
+        if (/[\u0000-\u001f\u007f]/.test(savePath) || savePath.indexOf('\\') !== -1) {
+            return { ok: false, error: 'Save path contains invalid characters.' };
+        }
+        if (savePath.charAt(0) !== '/') {
+            return { ok: false, error: 'Save path must be absolute and inside ' + SAVE_DIR + '/' };
+        }
+        var rawParts = savePath.split('/');
+        var parts = [];
+        for (var i = 0; i < rawParts.length; i++) {
+            var seg = rawParts[i];
+            if (seg === '' || seg === '.') continue;
+            if (seg === '..') {
+                return { ok: false, error: 'Save path must not contain ".." segments.' };
+            }
+            parts.push(seg);
+        }
+        var canonical = '/' + parts.join('/');
+        var savePrefix = SAVE_DIR + '/';
+        if (canonical.indexOf(savePrefix) !== 0) {
+            return { ok: false, error: 'Save path must be inside ' + savePrefix };
+        }
+        if (!/\.sav$/i.test(canonical)) {
+            return { ok: false, error: 'Save path must reference a .sav file.' };
+        }
+
+        /* Verify no symlink traversal anywhere from personal_dir down to target file. */
+        var prefixParts = personal_dir.split('/').filter(Boolean);
+        var checkPath = '';
+        var fileSize = null;
+        for (var j = 0; j < parts.length; j++) {
+            checkPath += '/' + parts[j];
+            if (j + 1 < prefixParts.length) continue;
+            var st;
+            try {
+                st = statNoFollow(checkPath);
+            } catch (_statErr) {
+                return { ok: false, error: 'Save file does not exist: ' + canonical };
+            }
+            if (isLinkStat(st)) {
+                return { ok: false, error: 'Symlinks are not allowed in save paths.' };
+            }
+            if (j < parts.length - 1) {
+                if (!isDirStat(st)) {
+                    return { ok: false, error: 'Save path parent component is not a directory.' };
+                }
+            } else {
+                if (!isFileStat(st)) {
+                    return { ok: false, error: 'Save path is not a regular file.' };
+                }
+                if (typeof st.size === 'number' && Number.isFinite(st.size)) {
+                    fileSize = st.size;
+                }
+            }
+        }
+
+        return { ok: true, path: canonical, filename: parts[parts.length - 1], sizeBytes: fileSize };
+    }
+
+    function sanitizeImportFilename(fileName) {
+        if (typeof fileName !== 'string') {
+            return { ok: false, error: 'Filename must be a string.' };
+        }
+        if (fileName.indexOf('\u0000') !== -1) {
+            return { ok: false, error: 'Filename contains invalid null byte.' };
+        }
+        var trimmed = fileName.trim();
+        var slashParts = trimmed.split(/[\\/]/);
+        var base = slashParts[slashParts.length - 1];
+        base = base.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        if (!base || base === '.' || base === '..') {
+            return { ok: false, error: 'Invalid save filename.' };
+        }
+        if (/\.sav$/i.test(base)) {
+            base = base.slice(0, -4);
+        }
+        base = base.replace(/[^A-Za-z0-9._ -]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+        if (!base || base === '.' || base === '..') {
+            return { ok: false, error: 'Invalid save filename after sanitization.' };
+        }
+        if (base.length > 120) {
+            base = base.slice(0, 120).replace(/[.\s]+$/g, '');
+        }
+        if (!base || base === '.' || base === '..') {
+            return { ok: false, error: 'Invalid save filename after sanitization.' };
+        }
+        return { ok: true, base: base };
+    }
+
+    function ensureDir(dirPath) {
+        var parts = dirPath.split('/').filter(Boolean);
+        var cur = '';
+        for (var i = 0; i < parts.length; i++) {
+            cur += '/' + parts[i];
+            var st = null;
+            var missing = false;
+            try {
+                st = statNoFollow(cur);
+            } catch (statErr) {
+                if (isEnoentError(statErr)) {
+                    missing = true;
+                } else {
+                    throw statErr;
+                }
+            }
+            if (!missing) {
+                if (isLinkStat(st)) {
+                    throw new Error('Symlinked directory is not allowed: ' + cur);
+                }
+                if (!isDirStat(st)) {
+                    throw new Error('Path component is not a directory: ' + cur);
+                }
+                continue;
+            }
+            try {
+                FS.mkdir(cur);
+            } catch (mkdirErr) {
+                if (!isEexistError(mkdirErr)) {
+                    throw mkdirErr;
+                }
+                var st2 = statNoFollow(cur);
+                if (isLinkStat(st2)) {
+                    throw new Error('Symlinked directory is not allowed: ' + cur);
+                }
+                if (!isDirStat(st2)) {
+                    throw new Error('Path component is not a directory: ' + cur);
+                }
+            }
+        }
+    }
+
+    function ensureSaveDir() {
+        var check = assertNoSymlinkDirs(SAVE_DIR);
+        if (!check.ok) {
+            throw check.error;
+        }
+        ensureDir(SAVE_DIR);
+        var postCheck = assertNoSymlinkDirs(SAVE_DIR);
+        if (!postCheck.ok) {
+            throw postCheck.error;
+        }
+    }
+
+    function formatBytesCompact(n) {
+        if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return 'unknown';
+        if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MiB';
+        if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+        return Math.round(n) + ' B';
+    }
+
+    function runSyncFsPromise(onSyncComplete) {
+        return new Promise(function(resolve) {
+            window.openttd_syncfs(function(err) {
+                var normalizedErr = err || null;
+                if (typeof onSyncComplete === 'function') {
+                    try {
+                        onSyncComplete(normalizedErr);
+                    } catch (_syncHookErr) {
+                        /* Keep draining completion promise. */
+                    }
+                }
+                resolve(normalizedErr);
+            });
+        });
+    }
+
+    function validateOptionalMeta(optionalMeta, computedSha256, detectedCodec) {
+        var warnings = [];
+        if (optionalMeta === undefined || optionalMeta === null || optionalMeta === '') {
+            return warnings;
+        }
+        var meta = optionalMeta;
+        if (typeof optionalMeta === 'string') {
+            try {
+                meta = JSON.parse(optionalMeta);
+            } catch (_parseErr) {
+                warnings.push('Could not parse optional metadata JSON; imported save without metadata checks.');
+                return warnings;
+            }
+        }
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+            warnings.push('Optional metadata is not a JSON object; skipped metadata checks.');
+            return warnings;
+        }
+        if (meta.schema !== undefined && meta.schema !== 1) {
+            warnings.push('Metadata schema version (' + safePrimitiveLabel(meta.schema) + ') differs from supported schema 1.');
+        }
+        var currentBuildId = getBuildId();
+        if (typeof meta.build_id === 'string' && meta.build_id && meta.build_id !== currentBuildId) {
+            warnings.push('Save build_id ("' + meta.build_id + '") differs from current build ("' + currentBuildId + '").');
+        }
+        if (typeof meta.codec === 'string' && meta.codec && meta.codec !== detectedCodec) {
+            warnings.push('Metadata codec ("' + meta.codec + '") differs from detected codec ("' + detectedCodec + '").');
+        }
+        if (typeof meta.sha256 === 'string' && meta.sha256) {
+            if (computedSha256) {
+                if (meta.sha256.toLowerCase() !== computedSha256.toLowerCase()) {
+                    warnings.push('SHA-256 checksum mismatch between save bytes and metadata JSON.');
+                }
+            } else {
+                warnings.push('Could not verify metadata SHA-256 checksum (Web Crypto unavailable).');
+            }
+        }
+        if (Array.isArray(meta.newgrfs) && meta.newgrfs.length > 0) {
+            warnings.push('Metadata lists ' + meta.newgrfs.length + ' NewGRF(s); verify matching NewGRF files are installed before loading.');
+        }
+        return warnings;
+    }
+
+    function scanSaveFolder(dirPath, folderLabel, outList) {
+        var dirCheck = assertNoSymlinkDirs(dirPath);
+        if (!dirCheck.ok || dirCheck.missing) return;
+        var entries;
+        try {
+            entries = FS.readdir(dirPath);
+        } catch (_err) {
+            return;
+        }
+        if (!Array.isArray(entries)) return;
+        for (var i = 0; i < entries.length; i++) {
+            var name = entries[i];
+            if (name === '.' || name === '..' || !/\.sav$/i.test(name)) continue;
+            var fullPath = dirPath + '/' + name;
+            var st;
+            try {
+                st = statNoFollow(fullPath);
+            } catch (_statErr) {
+                continue;
+            }
+            if (isLinkStat(st) || !isFileStat(st)) continue;
+            var header = readFirstFourBytes(fullPath);
+            var magicInfo = detectMagicAndCodec(header);
+            var mtimeMs = 0;
+            if (st && st.mtime !== undefined && st.mtime !== null) {
+                mtimeMs = st.mtime instanceof Date ? st.mtime.getTime() : Number(st.mtime) || 0;
+            }
+            var sizeBytes = (st && typeof st.size === 'number' && Number.isFinite(st.size)) ? st.size : 0;
+            outList.push({
+                name: name,
+                path: fullPath,
+                folder: folderLabel,
+                sizeBytes: sizeBytes,
+                magic: magicInfo.magic,
+                codec: magicInfo.codec,
+                mtime: mtimeMs,
+            });
+        }
+    }
+
+    function allocateNewSlot(baseName, startIndex) {
+        var existingLower = {};
+        try {
+            var entries = FS.readdir(SAVE_DIR);
+            if (Array.isArray(entries)) {
+                for (var i = 0; i < entries.length; i++) {
+                    existingLower[String(entries[i]).toLowerCase()] = true;
+                }
+            }
+        } catch (err) {
+            if (!isEnoentError(err)) {
+                return { ok: false, error: 'Failed to read save directory: ' + safeErrorMessage(err) };
+            }
+        }
+
+        function checkCandidate(name) {
+            if (existingLower[name.toLowerCase()]) {
+                return { available: false };
+            }
+            try {
+                statNoFollow(SAVE_DIR + '/' + name);
+                return { available: false };
+            } catch (statErr) {
+                if (isEnoentError(statErr)) {
+                    return { available: true };
+                }
+                return { available: false, error: 'Failed to check save slot "' + name + '": ' + safeErrorMessage(statErr) };
+            }
+        }
+
+        var n = (typeof startIndex === 'number' && startIndex >= 0) ? startIndex : 0;
+        if (n === 0) {
+            var initial = baseName + '.sav';
+            var initialCheck = checkCandidate(initial);
+            if (initialCheck.error) return { ok: false, error: initialCheck.error };
+            if (initialCheck.available) return { ok: true, filename: initial, nextIndex: 1 };
+            n = 1;
+        }
+        for (; n <= 100000; n++) {
+            var candidate = baseName + '_imported_' + n + '.sav';
+            var check = checkCandidate(candidate);
+            if (check.error) return { ok: false, error: check.error };
+            if (check.available) return { ok: true, filename: candidate, nextIndex: n + 1 };
+        }
+        return { ok: false, error: 'Could not allocate an unused save slot after 100000 attempts.' };
+    }
+
+    /* Emscripten FS.open POSIX flags (FS_modeStringToFlags does not accept 'wx'):
+     * O_WRONLY (1) | O_CREAT (64) | O_EXCL (128) | O_NOFOLLOW (131072) = 131265. */
+    var EMSCRIPTEN_OPEN_EXCL_CREATE = 1 | 64 | 128 | 131072;
+
+    function writeFileExclusive(targetPath, bytes) {
+        if (typeof FS.open === 'function' && typeof FS.write === 'function' && typeof FS.close === 'function') {
+            var fd = null;
+            var created = false;
+            var createdIno = null;
+            var offset = 0;
+            var writeErr = null;
+            var closeErr = null;
+            try {
+                fd = FS.open(targetPath, EMSCRIPTEN_OPEN_EXCL_CREATE, 438);
+                created = true;
+                createdIno = captureInode(fd, targetPath);
+                while (offset < bytes.byteLength) {
+                    var written = FS.write(fd, bytes, offset, bytes.byteLength - offset, offset);
+                    if (typeof written !== 'number' || written <= 0) {
+                        throw new Error('Short or stalled write while creating imported save.');
+                    }
+                    offset += written;
+                }
+            } catch (err) {
+                writeErr = err;
+            } finally {
+                if (fd !== null && fd !== undefined) {
+                    try {
+                        FS.close(fd);
+                    } catch (cErr) {
+                        closeErr = cErr;
+                    }
+                }
+            }
+            if (writeErr || closeErr) {
+                var finalErr = writeErr || closeErr;
+                return {
+                    ok: false,
+                    created: created,
+                    eexist: !created && isEexistError(finalErr),
+                    error: finalErr,
+                    /* A partial file is ours only while it holds exactly what was written. */
+                    rollbackNote: created
+                        ? safeRollbackImportedFile(targetPath, createdIno, bytes.subarray(0, offset))
+                        : '',
+                };
+            }
+            return { ok: true, created: true, eexist: false, error: null, ino: createdIno };
+        }
+
+        try {
+            statNoFollow(targetPath);
+            return {
+                ok: false,
+                created: false,
+                eexist: true,
+                error: new Error('Target save slot already exists: ' + targetPath),
+            };
+        } catch (statErr) {
+            if (!isEnoentError(statErr)) {
+                return { ok: false, created: false, eexist: false, error: statErr };
+            }
+        }
+        try {
+            FS.writeFile(targetPath, bytes);
+            return { ok: true, created: true, eexist: false, error: null, ino: captureInode(null, targetPath) };
+        } catch (fallbackErr) {
+            return { ok: false, created: false, eexist: isEexistError(fallbackErr), error: fallbackErr };
+        }
+    }
+
+    /* Inode of the file just created, preferably taken from the still-open descriptor. */
+    function captureInode(fd, targetPath) {
+        var isIno = function(value) {
+            return Number.isInteger(value) && value > 0;
+        };
+        if (fd && fd.node && isIno(fd.node.id)) return fd.node.id;
+        try {
+            if (fd !== null && typeof FS.fstat === 'function') {
+                var fst = FS.fstat(typeof fd === 'object' ? fd.fd : fd);
+                if (fst && isIno(fst.ino)) return fst.ino;
+            }
+            var st = statNoFollow(targetPath);
+            return (st && isIno(st.ino)) ? st.ino : null;
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    /* Unlink a failed import only while the path still holds that exact file and bytes.
+     * Returns '' on success, otherwise a note for the user. */
+    function safeRollbackImportedFile(targetPath, expectedIno, bytes) {
+        if (expectedIno === null) {
+            return ' (rollback skipped: file identity could not be verified, so ' + targetPath + ' was not deleted)';
+        }
+        var preserved = ' (a newer replacement file at that path was preserved)';
+        try {
+            var st = statNoFollow(targetPath);
+            if (isLinkStat(st) || !isFileStat(st)) return preserved;
+            if (st.ino !== expectedIno) return preserved;
+            if (st.size !== bytes.byteLength) return preserved;
+            var current = toUint8Array(FS.readFile(targetPath));
+            if (!current || current.byteLength !== bytes.byteLength) return preserved;
+            for (var i = 0; i < bytes.byteLength; i++) {
+                if (current[i] !== bytes[i]) return preserved;
+            }
+            FS.unlink(targetPath);
+            return '';
+        } catch (err) {
+            if (isEnoentError(err)) return '';
+            return ' (rollback unlink failed: ' + safeErrorMessage(err) + ')';
+        }
+    }
+
+    window.openttdStorage = {
+        getStatus: function() {
+            var snap = getStatusSnapshot();
+            snap.buildId = getBuildId();
+            return snap;
+        },
+
+        hasPersistentBaseset: function() {
+            var current = getIdbfsBasesetFingerprint();
+            return current !== null && current === confirmedPersistentBasesetFingerprint;
+        },
+
+        hasLocalBaseset: function() {
+            return hasMemfsBaseset() || hasIdbfsBaseset();
+        },
+
+        requestPersistence: function() {
+            var persistPromise;
+            if (typeof navigator !== 'undefined' && navigator && navigator.storage && typeof navigator.storage.persist === 'function') {
+                try {
+                    persistPromise = Promise.resolve(navigator.storage.persist()).then(function(granted) {
+                        storagePersisted = Boolean(granted);
+                    }).catch(function() {
+                        /* Keep existing persisted state on rejection. */
+                    });
+                } catch (_err) {
+                    persistPromise = Promise.resolve();
+                }
+            } else {
+                persistPromise = Promise.resolve();
+            }
+            return persistPromise.then(function() {
+                return refreshStorageEstimate();
+            }).then(function() {
+                emitStatus();
+                return window.openttdStorage.getStatus();
+            });
+        },
+
+        listSaves: function() {
+            var saves = [];
+            scanSaveFolder(SAVE_DIR, 'save', saves);
+            scanSaveFolder(AUTOSAVE_DIR, 'autosave', saves);
+            saves.sort(function(a, b) {
+                if (b.mtime !== a.mtime) return b.mtime - a.mtime;
+                return a.path < b.path ? -1 : (a.path > b.path ? 1 : 0);
+            });
+            return saves;
+        },
+
+        exportSave: function(savePath) {
+            var check = validateExportSavePath(savePath);
+            if (!check.ok) {
+                return Promise.reject(new Error(check.error));
+            }
+            if (typeof check.sizeBytes === 'number' && check.sizeBytes > MAX_IMPORT_BYTES) {
+                return Promise.reject(new Error('Save file exceeds the 128 MiB browser export limit.'));
+            }
+            var bytes;
+            try {
+                var raw = FS.readFile(check.path);
+                bytes = toUint8Array(raw);
+                if (!bytes) {
+                    return Promise.reject(new Error('Failed to read save bytes.'));
+                }
+            } catch (readErr) {
+                return Promise.reject(readErr);
+            }
+            var magicInfo = detectMagicAndCodec(bytes);
+            var newgrfs = parseNewGrfsFromConfig();
+            return computeSha256Hex(bytes).then(function(sha256) {
+                return {
+                    filename: check.filename,
+                    bytes: bytes,
+                    metadata: {
+                        schema: 1,
+                        filename: check.filename,
+                        exported_at: new Date().toISOString(),
+                        build_id: getBuildId(),
+                        codec: magicInfo.codec,
+                        magic: magicInfo.magic,
+                        size_bytes: bytes.byteLength,
+                        sha256: sha256,
+                        newgrfs: newgrfs,
+                        newgrfs_source: 'openttd.cfg',
+                    },
+                };
+            });
+        },
+
+        importSave: function(fileName, callerBytes, optionalMeta) {
+            /* Validate and snapshot synchronously: later caller mutations (including resizing
+             * the backing ArrayBuffer) must not change what is validated or written. */
+            var reject = function(message) {
+                return Promise.resolve({ ok: false, error: message });
+            };
+            if (!isUint8ArrayLike(callerBytes)) {
+                return reject('Save data must be a Uint8Array.');
+            }
+            var length = callerBytes.byteLength;
+            if (length === 0) {
+                return reject('Save file is empty.');
+            }
+            if (length < MIN_IMPORT_BYTES) {
+                return reject('Save file is too small to be a valid OpenTTD savegame (minimum 8 bytes).');
+            }
+            if (length > MAX_IMPORT_BYTES) {
+                return reject('Save file exceeds the 128 MiB browser import limit.');
+            }
+            var bytes;
+            try {
+                bytes = new Uint8Array(length);
+                bytes.set(callerBytes);
+            } catch (copyErr) {
+                return reject('Failed to copy save data: ' + safeErrorMessage(copyErr));
+            }
+            var task = importQueue.then(function() {
+                return waitForImportReady().then(function() {
+                    if (window.openttd_fs_load_failed) {
+                        return { ok: false, error: 'Cannot import save: initial browser storage load failed (saving is disabled).' };
+                    }
+                    if (syncfsInitialInFlight) {
+                        return { ok: false, error: 'Cannot import save: initial browser storage population is still in progress.' };
+                    }
+                    if (!hasWriteOwnership()) {
+                        return { ok: false, error: 'Cannot import save: this tab does not hold the exclusive save writer lock (read-only mode).' };
+                    }
+                    var magicInfo = detectMagicAndCodec(bytes);
+                    if (magicInfo.codec === 'lzo') {
+                        return { ok: false, error: 'LZO-compressed saves (OTTD) are not supported in browser WASM. Re-save with zstd, lzma, zlib, or uncompressed format.' };
+                    }
+                    if (!Object.prototype.hasOwnProperty.call(IMPORTABLE_CODECS, magicInfo.codec)) {
+                        return { ok: false, error: 'Invalid OpenTTD savegame magic header (expected OTTS, OTTX, OTTZ, or OTTN).' };
+                    }
+                    var nameCheck = sanitizeImportFilename(fileName);
+                    if (!nameCheck.ok) {
+                        return { ok: false, error: nameCheck.error };
+                    }
+
+                    return Promise.all([
+                        refreshStorageEstimate(),
+                        computeSha256Hex(bytes),
+                    ]).then(function(results) {
+                        var est = results[0];
+                        var sha256 = results[1];
+                        if (
+                            est &&
+                            typeof est.quota === 'number' && Number.isFinite(est.quota) && est.quota >= 0 &&
+                            typeof est.usage === 'number' && Number.isFinite(est.usage) && est.usage >= 0
+                        ) {
+                            var requiredBytes = bytes.byteLength * 1.25 + 1048576;
+                            var remainingBytes = Math.max(0, est.quota - est.usage);
+                            if (remainingBytes < requiredBytes) {
+                                return {
+                                    ok: false,
+                                    error: 'Insufficient browser storage quota for this save (need ~' +
+                                        formatBytesCompact(requiredBytes) + ' free, ' +
+                                        formatBytesCompact(remainingBytes) + ' available).',
+                                };
+                            }
+                        }
+
+                        if (window.openttd_fs_load_failed) {
+                            return { ok: false, error: 'Cannot import save: initial browser storage load failed (saving is disabled).' };
+                        }
+                        if (syncfsInitialInFlight) {
+                            return { ok: false, error: 'Cannot import save: initial browser storage population is still in progress.' };
+                        }
+                        if (!hasWriteOwnership()) {
+                            return { ok: false, error: 'Cannot import save: this tab does not hold the exclusive save writer lock (read-only mode).' };
+                        }
+
+                        var warnings = validateOptionalMeta(optionalMeta, sha256, magicInfo.codec);
+                        try {
+                            ensureSaveDir();
+                            var autosaveCheck = assertNoSymlinkDirs(AUTOSAVE_DIR);
+                            if (!autosaveCheck.ok) {
+                                throw autosaveCheck.error;
+                            }
+                        } catch (dirErr) {
+                            return { ok: false, error: 'Failed to prepare save directory: ' + safeErrorMessage(dirErr) };
+                        }
+
+                        var slotName = null;
+                        var targetPath = null;
+                        var createdByThisImport = false;
+                        var nextSlotIdx = 0;
+                        var lastWriteErr = null;
+                        var createdIno = null;
+                        for (var attempt = 0; attempt < MAX_CREATE_RETRIES; attempt++) {
+                            var slotResult = allocateNewSlot(nameCheck.base, nextSlotIdx);
+                            if (!slotResult.ok) {
+                                return { ok: false, error: slotResult.error };
+                            }
+                            slotName = slotResult.filename;
+                            nextSlotIdx = slotResult.nextIndex;
+                            targetPath = SAVE_DIR + '/' + slotName;
+                            var writeRes = writeFileExclusive(targetPath, bytes);
+                            if (writeRes.ok) {
+                                createdByThisImport = true;
+                                createdIno = writeRes.ino;
+                                break;
+                            }
+                            if (writeRes.created) {
+                                return {
+                                    ok: false,
+                                    error: 'Failed to write imported save to memory filesystem: ' + safeErrorMessage(writeRes.error) + writeRes.rollbackNote,
+                                };
+                            }
+                            lastWriteErr = writeRes.error;
+                            if (!writeRes.eexist) {
+                                return {
+                                    ok: false,
+                                    error: 'Failed to create imported save slot: ' + safeErrorMessage(writeRes.error),
+                                };
+                            }
+                        }
+                        if (!createdByThisImport) {
+                            return {
+                                ok: false,
+                                error: 'Failed to allocate an exclusive save slot: ' + safeErrorMessage(lastWriteErr || new Error('too many collisions')),
+                            };
+                        }
+
+                        var rollbackNote = '';
+                        return runSyncFsPromise(function(err) {
+                            if (err && createdByThisImport) {
+                                rollbackNote = safeRollbackImportedFile(targetPath, createdIno, bytes);
+                            }
+                        }).then(function(syncErr) {
+                            if (syncErr) {
+                                return {
+                                    ok: false,
+                                    error: 'Failed to persist imported save to browser storage: ' + safeErrorMessage(syncErr) + rollbackNote,
+                                };
+                            }
+                            return {
+                                ok: true,
+                                filename: slotName,
+                                path: targetPath,
+                                codec: magicInfo.codec,
+                                magic: magicInfo.magic,
+                                sizeBytes: bytes.byteLength,
+                                sha256: sha256,
+                                warnings: warnings,
+                            };
+                        });
+                    });
+                });
+            });
+            importQueue = task.then(function() {}, function() {});
+            return task;
+        },
+    };
+
+    initWriterLock();
+    if (lockPending) {
+        waitForLockReady().then(startInitialSync);
+    } else {
+        startInitialSync();
+    }
 
     window.openttd_exit = function() {
         window.openttd_syncfs(Module.onExit);

@@ -1,0 +1,811 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const SHELL_HTML_PATH = path.join(REPO_ROOT, 'os/emscripten/shell.html');
+const SHELL_HTML_SOURCE = fs.readFileSync(SHELL_HTML_PATH, 'utf8');
+const WEB_SHELL_PATH = path.join(REPO_ROOT, 'os/emscripten/web_shell.js');
+const WEB_SHELL_SOURCE = fs.readFileSync(WEB_SHELL_PATH, 'utf8');
+const CMAKE_PATH = path.join(REPO_ROOT, 'CMakeLists.txt');
+const CMAKE_SOURCE = fs.readFileSync(CMAKE_PATH, 'utf8');
+
+class MockElement {
+    constructor(tag, id = '') {
+        this.tagName = tag.toUpperCase();
+        this.id = id;
+        this.className = '';
+        this.textContent = '';
+        this.innerHTML = '';
+        this.type = '';
+        this.disabled = false;
+        this.hidden = false;
+        this.open = false;
+        this.returnValue = '';
+        this.value = '';
+        this.files = [];
+        this.style = { display: '' };
+        this.dataset = {};
+        this.children = [];
+        this.parentNode = null;
+        this.listeners = new Map();
+        this.focused = false;
+        this.clicked = false;
+        this._rect = { left: 100, right: 500, top: 100, bottom: 400 };
+    }
+    get firstChild() {
+        return this.children.length > 0 ? this.children[0] : null;
+    }
+    appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+    }
+    removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx !== -1) {
+            this.children.splice(idx, 1);
+            child.parentNode = null;
+        }
+        return child;
+    }
+    addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+        const event = { target: this, ...ev };
+        const list = this.listeners.get(type) || [];
+        for (const fn of list) fn(event);
+    }
+    showModal() {
+        this.open = true;
+    }
+    close() {
+        this.open = false;
+        this.dispatch('close');
+    }
+    focus() {
+        this.focused = true;
+    }
+    click() {
+        this.clicked = true;
+    }
+    getBoundingClientRect() {
+        return this._rect;
+    }
+}
+
+function loadWebShell({
+    hasClosedBy = true,
+    hasAriaNotify = false,
+    storageApi = null,
+    prevOnSyncFsError = null,
+    prevOnSyncFsStatus = null,
+    onReload = null,
+    serviceWorkerImpl = undefined,
+    onLine = true,
+    protocol = 'https:',
+    fetchImpl = undefined,
+} = {}) {
+    const elements = new Map();
+    const register = (tag, id) => {
+        const el = new MockElement(tag, id);
+        elements.set(id, el);
+        return el;
+    };
+
+    const body = new MockElement('body');
+    const createdDownloads = [];
+    const revokedUrls = [];
+    const notifications = [];
+
+    const ids = [
+        ['div', 'save-hud'],
+        ['span', 'save-hud-dot'],
+        ['span', 'save-hud-label'],
+        ['button', 'saves-open-btn'],
+        ['div', 'sr-status'],
+        ['dialog', 'saves-dialog'],
+        ['div', 'dialog-sr-status'],
+        ['button', 'saves-close-btn'],
+        ['dd', 'storage-state-text'],
+        ['dd', 'storage-last-saved'],
+        ['dd', 'storage-build-id'],
+        ['dd', 'storage-usage-text'],
+        ['dd', 'storage-persisted-text'],
+        ['button', 'btn-request-persist'],
+        ['p', 'persist-feedback'],
+        ['div', 'tab-lock-banner'],
+        ['div', 'tab-lock-text'],
+        ['button', 'btn-reload-lock'],
+        ['div', 'load-failed-banner'],
+        ['span', 'saves-count'],
+        ['button', 'btn-refresh-saves'],
+        ['ul', 'saves-list'],
+        ['p', 'saves-scroll-hint'],
+        ['p', 'saves-list-feedback'],
+        ['p', 'import-blocked-note'],
+        ['input', 'import-sav-input'],
+        ['input', 'import-meta-input'],
+        ['button', 'btn-import-save'],
+        ['p', 'import-status'],
+        ['ul', 'import-warnings'],
+        ['span', 'offline-hud-badge'],
+        ['dd', 'offline-network-text'],
+        ['dd', 'offline-sw-text'],
+        ['dd', 'offline-engine-text'],
+        ['dd', 'offline-baseset-text'],
+        ['p', 'offline-status-text'],
+        ['button', 'btn-warm-offline'],
+        ['button', 'btn-clear-cache'],
+        ['p', 'offline-feedback'],
+        ['div', 'syncfs-error'],
+        ['canvas', 'canvas'],
+        ['a', 'source-code-link'],
+    ];
+    for (const [tag, id] of ids) register(tag, id);
+
+    const HTMLDialogElement = function() {};
+    HTMLDialogElement.prototype = hasClosedBy ? { closedBy: 'any' } : {};
+
+    const document = {
+        body,
+        getElementById: (id) => elements.get(id) || null,
+        createElement: (tag) => {
+            const el = new MockElement(tag);
+            if (tag === 'a') createdDownloads.push(el);
+            return el;
+        },
+    };
+    if (hasAriaNotify) {
+        document.ariaNotify = (msg) => notifications.push(msg);
+    }
+
+    const Module = {};
+    if (prevOnSyncFsError) Module.onSyncFsError = prevOnSyncFsError;
+    if (prevOnSyncFsStatus) Module.onSyncFsStatus = prevOnSyncFsStatus;
+
+    const windowListeners = new Map();
+    const navigator = { onLine };
+    if (serviceWorkerImpl !== undefined) {
+        navigator.serviceWorker = serviceWorkerImpl;
+    }
+
+    class MockMessageChannel {
+        constructor() {
+            const p1 = { onmessage: null, postMessage: (msg) => { if (p2.onmessage) p2.onmessage({ data: msg }); } };
+            const p2 = { onmessage: null, postMessage: (msg) => { if (p1.onmessage) p1.onmessage({ data: msg }); } };
+            this.port1 = p1;
+            this.port2 = p2;
+        }
+    }
+
+    const sandbox = {
+        Module,
+        document,
+        navigator,
+        HTMLDialogElement,
+        MessageChannel: MockMessageChannel,
+        Blob,
+        URL: {
+            createObjectURL: (blob) => {
+                const url = `blob:mock-${createdDownloads.length}-${blob.size}`;
+                return url;
+            },
+            revokeObjectURL: (url) => revokedUrls.push(url),
+        },
+        location: {
+            protocol,
+            reload: () => {
+                if (onReload) onReload();
+            },
+        },
+        addEventListener(type, fn) {
+            if (!windowListeners.has(type)) windowListeners.set(type, []);
+            windowListeners.get(type).push(fn);
+        },
+        setTimeout: (fn, ms) => {
+            if (ms === undefined || ms <= 1000) {
+                fn();
+                return 1;
+            }
+            return setTimeout(fn, ms);
+        },
+        clearTimeout: (id) => {
+            if (id !== 1) clearTimeout(id);
+        },
+        console: { log() {}, warn() {}, error() {} },
+    };
+    if (storageApi) sandbox.openttdStorage = storageApi;
+    if (fetchImpl) {
+        sandbox.fetch = fetchImpl;
+        sandbox.URL = Object.assign(class extends URL {}, sandbox.URL);
+    }
+    sandbox.window = sandbox;
+
+    vm.runInContext(WEB_SHELL_SOURCE, vm.createContext(sandbox), { filename: WEB_SHELL_PATH });
+
+    return {
+        window: sandbox,
+        navigator,
+        Module,
+        elements,
+        notifications,
+        createdDownloads,
+        revokedUrls,
+        get: (id) => elements.get(id),
+        dispatchWindow: (type) => {
+            for (const fn of windowListeners.get(type) || []) fn({});
+        },
+    };
+}
+
+describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () => {
+    test('loads web_shell.js after inline Module and before {{{ SCRIPT }}}, and copies it in CMake', () => {
+        const moduleScriptIdx = SHELL_HTML_SOURCE.indexOf("<script type='text/javascript'>");
+        const webShellIdx = SHELL_HTML_SOURCE.indexOf('<script src="web_shell.js"></script>');
+        const emscriptenIdx = SHELL_HTML_SOURCE.indexOf('{{{ SCRIPT }}}');
+        assert.ok(moduleScriptIdx !== -1);
+        assert.ok(webShellIdx > moduleScriptIdx);
+        assert.ok(emscriptenIdx > webShellIdx);
+
+        assert.match(CMAKE_SOURCE, /os\/emscripten\/web_shell\.js/);
+        assert.match(CMAKE_SOURCE, /add_custom_target\(openttd_web_shell/);
+        assert.match(CMAKE_SOURCE, /add_dependencies\(openttd openttd_web_shell\)/);
+    });
+
+    test('follows native modal dialog and Modern Web accessibility/CSS requirements', () => {
+        assert.match(
+            SHELL_HTML_SOURCE,
+            /<dialog[^>]*id="saves-dialog"[^>]*aria-labelledby="saves-dialog-title"[^>]*closedby="any"/
+        );
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /role="dialog"/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /aria-modal=/);
+        assert.match(SHELL_HTML_SOURCE, /<h1 id="saves-dialog-title">Local Saves &amp; Storage<\/h1>/);
+        assert.match(SHELL_HTML_SOURCE, /<button[^>]*id="saves-close-btn"[^>]*autofocus/);
+        assert.match(SHELL_HTML_SOURCE, /<div id="sr-status"[^>]*aria-live="polite"/);
+        assert.match(SHELL_HTML_SOURCE, /<div id="dialog-sr-status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+        assert.ok(
+            SHELL_HTML_SOURCE.indexOf('id="dialog-sr-status"') > SHELL_HTML_SOURCE.indexOf('<dialog id="saves-dialog"') &&
+            SHELL_HTML_SOURCE.indexOf('id="dialog-sr-status"') < SHELL_HTML_SOURCE.indexOf('</dialog>')
+        );
+        assert.match(SHELL_HTML_SOURCE, /Last synced \(this session\)/);
+        assert.match(SHELL_HTML_SOURCE, /GPLv2/);
+        assert.match(SHELL_HTML_SOURCE, /Offline Status/);
+
+        // Visual polish scroll affordances (V-M01, V-L01).
+        assert.match(SHELL_HTML_SOURCE, /\.saves-list\s*\{[^}]*scrollbar-gutter:\s*stable/);
+        assert.match(SHELL_HTML_SOURCE, /\.saves-list\s*\{[^}]*scrollbar-width:\s*thin/);
+        assert.match(SHELL_HTML_SOURCE, /\.saves-list\s*\{[^}]*scrollbar-color:\s*#6b7d93\s+#18212b/);
+        assert.match(SHELL_HTML_SOURCE, /\.dialog-body\s*\{[^}]*scrollbar-gutter:\s*stable/);
+        assert.match(SHELL_HTML_SOURCE, /\.dialog-footer\s*\{[^}]*box-shadow:\s*0 -6px 14px rgba\(0,\s*0,\s*0,\s*0\.35\)/);
+        assert.match(SHELL_HTML_SOURCE, /id="saves-scroll-hint"/);
+
+        // Mandatory dialog CSS invariants.
+        assert.match(SHELL_HTML_SOURCE, /dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain/);
+        assert.match(SHELL_HTML_SOURCE, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden[^}]*overscroll-behavior:\s*contain/);
+        assert.match(SHELL_HTML_SOURCE, /dialog#saves-dialog\[open\]\s*\{[^}]*display:\s*flex/);
+        // Must not set overflow: hidden or position: fixed on html/body.
+        const bodyRule = /body\s*\{([^}]*)\}/.exec(SHELL_HTML_SOURCE);
+        assert.ok(bodyRule);
+        assert.doesNotMatch(bodyRule[1], /overflow\s*:\s*hidden|position\s*:\s*fixed/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /html\s*\{[^}]*(overflow\s*:\s*hidden|position\s*:\s*fixed)/);
+    });
+});
+
+describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
+    test('isolates SDL2 window listeners without manual Esc/Tab traps and handles light-dismiss fallback properly', () => {
+        // When closedBy is supported, no pointerdown/pointerup fallback is attached.
+        const nativeEnv = loadWebShell({ hasClosedBy: true });
+        const nativeDlg = nativeEnv.get('saves-dialog');
+        assert.equal(nativeDlg.listeners.has('pointerdown'), false);
+        assert.equal(nativeDlg.listeners.has('pointerup'), false);
+
+        // Return value is reset on close.
+        nativeEnv.get('saves-open-btn').dispatch('click');
+        assert.equal(nativeDlg.open, true);
+
+        // All 6 events stop propagation on both #saves-dialog (when open) and #save-hud without preventDefault() (L5).
+        const hud = nativeEnv.get('save-hud');
+        for (const evtName of ['keydown', 'keyup', 'keypress', 'mousedown', 'mouseup', 'wheel']) {
+            let dlgStopped = false;
+            let dlgPrevented = false;
+            nativeDlg.dispatch(evtName, {
+                key: 'Escape',
+                stopPropagation() { dlgStopped = true; },
+                preventDefault() { dlgPrevented = true; },
+            });
+            assert.equal(dlgStopped, true, `dialog ${evtName}`);
+            assert.equal(dlgPrevented, false, `dialog ${evtName}`);
+
+            let hudStopped = false;
+            let hudPrevented = false;
+            hud.dispatch(evtName, {
+                stopPropagation() { hudStopped = true; },
+                preventDefault() { hudPrevented = true; },
+            });
+            assert.equal(hudStopped, true, `hud ${evtName}`);
+            assert.equal(hudPrevented, false, `hud ${evtName}`);
+        }
+        assert.equal(nativeDlg.open, true);
+
+        nativeDlg.returnValue = 'saved';
+        nativeDlg.close();
+        assert.equal(nativeDlg.returnValue, '');
+
+        // When dialog is closed, dialog events must not stop propagation.
+        let closedStopped = false;
+        nativeDlg.dispatch('keydown', { stopPropagation() { closedStopped = true; } });
+        assert.equal(closedStopped, false);
+
+        // When closedBy is absent, bounding-rect pointerdown/pointerup light-dismiss closes only outside clicks.
+        const fbEnv = loadWebShell({ hasClosedBy: false });
+        const fbDlg = fbEnv.get('saves-dialog');
+        assert.equal(fbDlg.listeners.has('pointerdown'), true);
+        assert.equal(fbDlg.listeners.has('pointerup'), true);
+
+        fbEnv.window.openttdWebShell.openDialog();
+        // Inside click stays open.
+        fbDlg.dispatch('pointerdown', { clientX: 200, clientY: 200 });
+        fbDlg.dispatch('pointerup', { clientX: 200, clientY: 200 });
+        assert.equal(fbDlg.open, true);
+        // Drag from inside to outside stays open.
+        fbDlg.dispatch('pointerdown', { clientX: 200, clientY: 200 });
+        fbDlg.dispatch('pointerup', { clientX: 10, clientY: 10 });
+        assert.equal(fbDlg.open, true);
+        // Click outside dialog rect closes it.
+        fbDlg.dispatch('pointerdown', { clientX: 10, clientY: 10 });
+        fbDlg.dispatch('pointerup', { clientX: 10, clientY: 10 });
+        assert.equal(fbDlg.open, false);
+    });
+
+    test('uses document.ariaNotify when available and routes fallback to #dialog-sr-status when modal open (L5)', () => {
+        const ariaEnv = loadWebShell({ hasAriaNotify: true });
+        ariaEnv.window.openttdWebShell.announce('Hello SR');
+        assert.deepEqual(ariaEnv.notifications, ['Hello SR']);
+        assert.equal(ariaEnv.get('sr-status').textContent, '');
+        assert.equal(ariaEnv.get('dialog-sr-status').textContent, '');
+
+        const fallbackEnv = loadWebShell({ hasAriaNotify: false });
+        fallbackEnv.window.openttdWebShell.announce('Fallback closed');
+        assert.equal(fallbackEnv.get('sr-status').textContent, 'Fallback closed');
+        assert.equal(fallbackEnv.get('dialog-sr-status').textContent, '');
+
+        fallbackEnv.window.openttdWebShell.openDialog();
+        fallbackEnv.window.openttdWebShell.announce('Fallback open');
+        assert.equal(fallbackEnv.get('dialog-sr-status').textContent, 'Fallback open');
+        assert.equal(fallbackEnv.get('sr-status').textContent, 'Fallback closed');
+    });
+
+    test('renders honest HUD states, tab lock banner, reload button, and lock phase error handling', () => {
+        let reloaded = false;
+        const chainedErrors = [];
+        const env = loadWebShell({
+            onReload: () => { reloaded = true; },
+            prevOnSyncFsError: (err, phase) => chainedErrors.push({ err, phase }),
+        });
+
+        // H3: While state === 'loading', all import controls start disabled.
+        assert.equal(env.get('btn-import-save').disabled, true);
+        assert.equal(env.get('import-sav-input').disabled, true);
+        assert.equal(env.get('import-meta-input').disabled, true);
+        assert.equal(env.get('import-blocked-note').hidden, false);
+
+        env.Module.onSyncFsStatus({
+            state: 'saved',
+            phase: 'save',
+            lastSavedAt: '2026-12-27T10:00:00.000Z',
+            persisted: true,
+            usageBytes: 2048,
+            quotaBytes: 10485760,
+            tabLocked: false,
+            loadFailed: false,
+            buildId: 'test-b1',
+        });
+        assert.equal(env.get('save-hud-label').textContent, 'Synced locally');
+        assert.equal(env.get('save-hud-dot').dataset.state, 'saved');
+        assert.equal(env.get('storage-build-id').textContent, 'test-b1');
+        assert.equal(env.get('btn-request-persist').disabled, true);
+        assert.equal(env.get('tab-lock-banner').hidden, true);
+        assert.equal(env.get('btn-import-save').disabled, false);
+        assert.equal(env.get('import-sav-input').disabled, false);
+        assert.equal(env.get('import-meta-input').disabled, false);
+
+        env.Module.onSyncFsStatus({
+            state: 'locked',
+            phase: 'lock',
+            tabLocked: true,
+            loadFailed: false,
+            lockOwnerReleased: false,
+            lockReason: 'other_tab',
+        });
+        assert.equal(env.get('save-hud-label').textContent, 'Read-only (other tab)');
+        assert.equal(env.get('tab-lock-banner').hidden, false);
+        assert.equal(env.get('btn-import-save').disabled, true);
+        assert.equal(env.get('import-sav-input').disabled, true);
+        assert.equal(env.get('import-meta-input').disabled, true);
+        assert.match(env.get('tab-lock-text').textContent, /read-only/i);
+
+        env.Module.onSyncFsStatus({
+            state: 'locked',
+            phase: 'lock',
+            tabLocked: true,
+            loadFailed: false,
+            lockOwnerReleased: true,
+        });
+        assert.match(env.get('tab-lock-text').textContent, /has closed/i);
+        env.get('btn-reload-lock').dispatch('click');
+        assert.equal(reloaded, true);
+
+        // Lock error updates #syncfs-error cleanly; save error delegates to previous hook.
+        env.Module.onSyncFsError(new Error('locked'), 'lock');
+        assert.equal(env.get('syncfs-error').dataset.phase, 'lock');
+        assert.match(env.get('syncfs-error').textContent, /Read-only tab/i);
+        assert.equal(chainedErrors.length, 0);
+
+        env.Module.onSyncFsError(new Error('disk'), 'save');
+        assert.equal(chainedErrors.length, 1);
+        assert.equal(chainedErrors[0].phase, 'save');
+    });
+
+    test('renders save list safely, exports .sav + .meta.json, imports new slot, and requests persistence', async () => {
+        const exportedCalls = [];
+        const importCalls = [];
+        let statusState = {
+            state: 'ready',
+            phase: 'load',
+            persisted: false,
+            usageBytes: 1024,
+            quotaBytes: 1048576,
+            tabLocked: false,
+            loadFailed: false,
+            buildId: 'c1-test',
+        };
+        const storageApi = {
+            getStatus: () => ({ ...statusState }),
+            requestPersistence: async () => {
+                statusState = { ...statusState, persisted: true };
+                return { ...statusState };
+            },
+            listSaves: () => [
+                {
+                    name: '<img src=x>.sav',
+                    path: '/home/web_user/.openttd/save/<img src=x>.sav',
+                    folder: 'save',
+                    sizeBytes: 2048,
+                    codec: 'zstd',
+                    mtime: Date.UTC(2026, 11, 27, 10, 0, 0),
+                },
+            ],
+            exportSave: async (p) => {
+                exportedCalls.push(p);
+                return {
+                    filename: 'safe.sav',
+                    bytes: new Uint8Array([79, 84, 84, 83]),
+                    metadata: { schema: 1, codec: 'zstd' },
+                };
+            },
+            importSave: async (name, bytes, meta) => {
+                importCalls.push({ name, bytes, meta });
+                return {
+                    ok: true,
+                    filename: 'cool_imported_1.sav',
+                    codec: 'lzma',
+                    sizeBytes: bytes.byteLength,
+                    warnings: ['Save build_id differs.'],
+                };
+            },
+        };
+
+        const env = loadWebShell({ storageApi });
+        const list = env.get('saves-list');
+        assert.equal(list.children.length, 1);
+        const row = list.children[0];
+        const nameSpan = row.children[0].children[0].children[0];
+        // Safe textContent (never innerHTML).
+        assert.equal(nameSpan.textContent, '<img src=x>.sav');
+        assert.equal(nameSpan.innerHTML, '');
+
+        // Export .sav and .meta.json buttons work.
+        const actions = row.children[1];
+        actions.children[0].dispatch('click');
+        await new Promise((r) => setTimeout(r, 10));
+        actions.children[1].dispatch('click');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(exportedCalls.length, 2);
+        assert.equal(env.createdDownloads.length, 2);
+        assert.equal(env.createdDownloads[0].download, 'safe.sav');
+        assert.equal(env.createdDownloads[1].download, 'safe.sav.meta.json');
+        assert.equal(env.revokedUrls.length, 2);
+
+        // Request persistence updates status and disables button.
+        await env.window.openttdWebShell.handleRequestPersist();
+        assert.equal(env.get('btn-request-persist').disabled, true);
+        assert.match(env.get('persist-feedback').textContent, /granted/i);
+
+        // Import into new slot displays filename & warnings.
+        env.get('import-sav-input').files = [{
+            name: 'cool.sav',
+            arrayBuffer: async () => new Uint8Array([79, 84, 84, 88]).buffer,
+        }];
+        env.get('import-meta-input').files = [{
+            name: 'cool.meta.json',
+            text: async () => '{"schema":1}',
+        }];
+        await env.window.openttdWebShell.handleImportClick();
+        assert.equal(importCalls.length, 1);
+        assert.equal(importCalls[0].name, 'cool.sav');
+        assert.equal(importCalls[0].meta, '{"schema":1}');
+        assert.match(env.get('import-status').textContent, /cool_imported_1\.sav/);
+        assert.equal(env.get('import-warnings').hidden, false);
+        assert.equal(env.get('import-warnings').children.length, 1);
+
+        // M4: Rejects empty .sav, >128 MiB .sav, and >1 MiB .meta.json BEFORE reading into memory.
+        let readCalls = 0;
+        env.get('import-sav-input').files = [{
+            name: 'empty.sav',
+            size: 0,
+            arrayBuffer: async () => { readCalls += 1; return new ArrayBuffer(0); },
+        }];
+        await env.window.openttdWebShell.handleImportClick();
+        assert.equal(readCalls, 0);
+        assert.match(env.get('import-status').textContent, /empty/i);
+
+        env.get('import-sav-input').files = [{
+            name: 'huge.sav',
+            size: 128 * 1024 * 1024 + 1,
+            arrayBuffer: async () => { readCalls += 1; return new ArrayBuffer(0); },
+        }];
+        await env.window.openttdWebShell.handleImportClick();
+        assert.equal(readCalls, 0);
+        assert.match(env.get('import-status').textContent, /128 MiB/);
+
+        env.get('import-sav-input').files = [{
+            name: 'ok.sav',
+            size: 16,
+            arrayBuffer: async () => { readCalls += 1; return new Uint8Array(16).buffer; },
+        }];
+        env.get('import-meta-input').files = [{
+            name: 'huge.meta.json',
+            size: 1024 * 1024 + 1,
+            text: async () => { readCalls += 1; return '{}'; },
+        }];
+        await env.window.openttdWebShell.handleImportClick();
+        assert.equal(readCalls, 0);
+        assert.match(env.get('import-status').textContent, /1 MiB/);
+
+        // V-M01: Scroll hint appears only when saves.length > 4.
+        assert.equal(env.get('saves-scroll-hint').hidden, true);
+        const manySaves = Array.from({ length: 5 }, (_, i) => ({
+            name: `s${i}.sav`,
+            path: `/home/web_user/.openttd/save/s${i}.sav`,
+            folder: 'save',
+            sizeBytes: 1024,
+            codec: 'zstd',
+            mtime: i,
+        }));
+        const envMany = loadWebShell({
+            storageApi: {
+                getStatus: () => ({ ...statusState }),
+                listSaves: () => manySaves,
+            },
+        });
+        assert.equal(envMany.get('saves-scroll-hint').hidden, false);
+        assert.match(envMany.get('saves-scroll-hint').textContent, /Scroll list to see all 5 saves/);
+
+        // Clicking canvas resumes focus only when dialog is closed.
+        const canvas = env.get('canvas');
+        env.window.openttdWebShell.openDialog();
+        canvas.dispatch('click');
+        assert.equal(canvas.focused, false);
+        env.window.openttdWebShell.closeDialog();
+        canvas.dispatch('click');
+        assert.equal(canvas.focused, true);
+    });
+});
+
+describe('PWA manifest, shell.html metadata, CMake staging, and honest offline UI (Phase C3)', () => {
+    test('manifest.webmanifest, shell.html head tags, footer, and CMakeLists.txt match C3 spec', () => {
+        const manifestPath = path.join(REPO_ROOT, 'os/emscripten/manifest.webmanifest');
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        assert.equal(manifest.name, 'OpenTTD Overhaul (JGRPP Web)');
+        assert.equal(manifest.short_name, 'OpenTTD Overhaul');
+        assert.equal(manifest.start_url, './openttd.html');
+        assert.equal(manifest.scope, './');
+        assert.equal(manifest.display, 'standalone');
+        assert.equal(manifest.background_color, '#1b2128');
+        assert.equal(manifest.theme_color, '#25303b');
+        assert.deepEqual(
+            manifest.icons.map((i) => [i.src, i.sizes, i.type]),
+            [
+                ['./icons/openttd-128.png', '128x128', 'image/png'],
+                ['./icons/openttd-256.png', '256x256', 'image/png'],
+                ['./icons/openttd-512.png', '512x512', 'image/png'],
+            ]
+        );
+        for (const sz of [128, 256, 512]) {
+            assert.equal(fs.existsSync(path.join(REPO_ROOT, `media/openttd.${sz}.png`)), true);
+        }
+
+        assert.match(SHELL_HTML_SOURCE, /<meta name="viewport" content="width=device-width, initial-scale=1">/);
+        assert.match(SHELL_HTML_SOURCE, /<meta name="theme-color" content="#25303b">/);
+        assert.match(SHELL_HTML_SOURCE, /<link rel="manifest" href="manifest\.webmanifest">/);
+        assert.match(SHELL_HTML_SOURCE, /<link rel="icon" type="image\/png" href="icons\/openttd-128\.png">/);
+        assert.match(SHELL_HTML_SOURCE, /Clears cached engine &amp; OpenGFX files only/);
+        assert.match(SHELL_HTML_SOURCE, /OpenGFX 7\.1 \(GPLv2\)/);
+        assert.match(SHELL_HTML_SOURCE, /<a id="source-code-link" href="https:\/\/github\.com\/haikalthrq\/OpenTTD-Overhaul" target="_blank" rel="noopener noreferrer">Source Code \(GPLv2\)<\/a>/);
+        assert.match(SHELL_HTML_SOURCE, /<a href="THIRD_PARTY_NOTICES\.txt" target="_blank" rel="noopener noreferrer">Third-Party Notices<\/a>/);
+
+        assert.match(CMAKE_SOURCE, /os\/emscripten\/sw\.js/);
+        assert.match(CMAKE_SOURCE, /os\/emscripten\/manifest\.webmanifest/);
+        assert.match(CMAKE_SOURCE, /os\/emscripten\/THIRD_PARTY_NOTICES\.txt/);
+        assert.match(CMAKE_SOURCE, /media\/openttd\.\$\{ICON_SIZE\}\.png/);
+        assert.match(CMAKE_SOURCE, /OPTION_EMSCRIPTEN_REQUIRE_ZSTD/);
+        assert.match(CMAKE_SOURCE, /LINK_DEPENDS[\s\S]*os\/emscripten\/pre\.js[\s\S]*os\/emscripten\/shell\.html/);
+    });
+
+    test('reports Offline Ready only when SW active + engine cached + baseset cached or local, and handles warm/clear/network', async () => {
+        const sentTypes = [];
+        let swState = {
+            ok: true,
+            swActive: true,
+            engineReady: true,
+            basesetReady: false,
+            missingCoreAssets: [],
+        };
+        let localBaseset = false;
+        let persistentBaseset = false;
+
+        const controller = {
+            postMessage(msg, ports) {
+                sentTypes.push(msg.type);
+                const reply = ports[0];
+                if (msg.type === 'GET_OFFLINE_STATUS') {
+                    reply.postMessage({ ...swState });
+                } else if (msg.type === 'WARM_CACHE') {
+                    swState = { ok: true, swActive: true, engineReady: true, basesetReady: true, missingCoreAssets: [] };
+                    reply.postMessage({ ...swState });
+                } else if (msg.type === 'CLEAR_CACHE') {
+                    swState = { ok: true, swActive: true, engineReady: false, basesetReady: false, missingCoreAssets: ['openttd.html'] };
+                    reply.postMessage({ ok: true, deletedCaches: ['openttd-engine-b1', 'openttd-baseset-opengfx-7.1'] });
+                }
+            },
+        };
+
+        const swMock = {
+            controller,
+            register: async () => ({ active: controller }),
+            addEventListener() {},
+        };
+
+        const env = loadWebShell({
+            serviceWorkerImpl: swMock,
+            storageApi: {
+                getStatus: () => ({ state: 'ready', buildId: 'c3-test' }),
+                hasLocalBaseset: () => localBaseset,
+                hasPersistentBaseset: () => persistentBaseset,
+            },
+        });
+        await new Promise((r) => setImmediate(r));
+
+        // SW active + engineReady, but NO baseset cached or persisted => NOT Offline Ready.
+        assert.equal(env.window.openttdWebShell.computeOfflineReady(swState).offlineReady, false);
+        assert.match(env.get('offline-status-text').textContent, /Not ready offline yet/i);
+        assert.equal(env.get('offline-hud-badge').hidden, true);
+
+        // M7: Volatile MEMFS alone (hasLocalBaseset=true, hasPersistentBaseset=false) MUST NOT count as Offline Ready!
+        localBaseset = true;
+        persistentBaseset = false;
+        await env.window.openttdWebShell.refreshOfflineStatus();
+        assert.equal(env.window.openttdWebShell.computeOfflineReady(swState).offlineReady, false);
+        assert.match(env.get('offline-baseset-text').textContent, /Session only/i);
+        assert.equal(env.get('offline-hud-badge').hidden, true);
+
+        // Persistent baseset in IDBFS satisfies requirement #3.
+        persistentBaseset = true;
+        await env.window.openttdWebShell.refreshOfflineStatus();
+        assert.equal(env.window.openttdWebShell.computeOfflineReady(swState).offlineReady, true);
+        assert.match(env.get('offline-status-text').textContent, /Offline Ready/i);
+        assert.equal(env.get('offline-hud-badge').hidden, false);
+        assert.equal(env.get('offline-hud-badge').textContent, 'Offline Ready');
+        assert.equal(env.get('offline-hud-badge').dataset.state, 'ready');
+
+        // V-L02: Network offline event shows distinct "Playing Offline" badge (sky-blue offline-ready vs amber offline).
+        env.navigator.onLine = false;
+        env.dispatchWindow('offline');
+        assert.equal(env.get('offline-network-text').textContent, 'Offline');
+        assert.equal(env.get('offline-hud-badge').textContent, 'Playing Offline');
+        assert.equal(env.get('offline-hud-badge').dataset.state, 'offline-ready');
+
+        // WARM_CACHE updates status & shows honest feedback.
+        localBaseset = false;
+        persistentBaseset = false;
+        await env.window.openttdWebShell.handleWarmCache();
+        assert.match(env.get('offline-feedback').textContent, /verified/i);
+        assert.equal(env.window.openttdWebShell.computeOfflineReady(swState).offlineReady, true);
+
+        // CLEAR_CACHE deletes managed caches, updates honest status, and reassures saves are intact.
+        await env.window.openttdWebShell.handleClearCache();
+        assert.match(env.get('offline-feedback').textContent, /Cleared 2 cache\(s\).*not deleted/i);
+        assert.match(env.get('offline-status-text').textContent, /Not ready offline yet/i);
+        assert.equal(env.get('offline-hud-badge').dataset.state, 'offline');
+        assert.equal(env.get('offline-hud-badge').textContent, 'Playing Offline');
+        assert.ok(sentTypes.includes('WARM_CACHE'));
+        assert.ok(sentTypes.includes('CLEAR_CACHE'));
+
+        // Partial engine cache is never reported as Offline Ready.
+        const partial = { swActive: true, engineReady: false, basesetReady: true, missingCoreAssets: ['openttd.wasm'] };
+        assert.equal(env.window.openttdWebShell.computeOfflineReady(partial).offlineReady, false);
+    });
+});
+
+describe('os/emscripten/web_shell.js Round 3 regression gates', () => {
+    test('L-R2-4: lock messaging names the actual reason and only blames another tab when true', () => {
+        const cases = [
+            ['locks_unavailable', 'Read-only (lock unavailable)', /Web Locks/],
+            ['bfcache', 'Read-only (reload needed)', /back\/forward cache/],
+            ['released', 'Read-only (lock released)', /released its save lock/],
+        ];
+        for (const [lockReason, label, detail] of cases) {
+            const env = loadWebShell({
+                storageApi: { getStatus: () => ({ state: 'locked', tabLocked: true, lockReason }) },
+            });
+            env.Module.onSyncFsStatus({ state: 'locked', phase: 'lock', tabLocked: true, lockReason });
+            env.Module.onSyncFsError(new Error('locked'), 'lock');
+            assert.equal(env.get('save-hud-label').textContent, label);
+            for (const id of ['tab-lock-text', 'syncfs-error', 'sr-status']) {
+                assert.match(env.get(id).textContent, detail, `${lockReason} ${id}`);
+                assert.doesNotMatch(env.get(id).textContent, /another browser tab/i, `${lockReason} ${id}`);
+            }
+        }
+    });
+
+    test('M-R2-9: footer source link binds to the manifest https archive only', async () => {
+        const commit = 'a'.repeat(40);
+        const url = `https://github.com/haikalthrq/OpenTTD-Overhaul/archive/${commit}.tar.gz`;
+        const load = async (source) => {
+            const env = loadWebShell({
+                fetchImpl: async () => ({ status: 200, json: async () => ({ corresponding_source: source }) }),
+            });
+            await new Promise((r) => setImmediate(r));
+            return env.get('source-code-link');
+        };
+        const bound = await load({ commit, url });
+        assert.equal(bound.href, url);
+        assert.match(bound.title, /aaaaaaaaaaaa/);
+        assert.match(bound.textContent, /GPLv2, aaaaaaaaaaaa/);
+
+        const repo = 'https://github.com/haikalthrq/OpenTTD-Overhaul';
+        for (const bad of [
+            'javascript:alert(1)',
+            `${repo}/archive/refs/tags/v1.tar.gz`,
+            `${repo}/releases/download/v1/source.tar.gz`,
+            `${repo}/releases/download/${commit}/setup.exe`,
+            `${repo}/archive/${'b'.repeat(40)}.tar.gz`,
+            `${url}#x`,
+            url.replace('https://', 'https://u:p@'),
+        ]) {
+            assert.equal((await load({ commit, url: bad })).href, undefined, bad);
+        }
+        assert.equal((await load({ url })).href, undefined, 'commit is required');
+        assert.match(SHELL_HTML_SOURCE, /<a id="source-code-link" /);
+    });
+});
+
+describe('os/emscripten/web_shell.js Round 5 regression gates', () => {
+    test('M-R4-4: footer link rejects commits embedded in longer mixed-case hex', async () => {
+        const commit = 'a'.repeat(40);
+        for (const token of [`${commit}A`, `F${commit}`]) {
+            const url = `https://example.com/${token}.tar.gz`;
+            const env = loadWebShell({
+                fetchImpl: async () => ({ status: 200, json: async () => ({ corresponding_source: { commit, url } }) }),
+            });
+            await new Promise((r) => setImmediate(r));
+            assert.equal(env.get('source-code-link').href, undefined, url);
+        }
+    });
+});

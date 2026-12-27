@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
@@ -11,22 +12,321 @@ const PRE_JS_SOURCE = fs.readFileSync(PRE_JS_PATH, 'utf8');
 const SHELL_HTML_PATH = path.join(REPO_ROOT, 'os/emscripten/shell.html');
 const SHELL_HTML_SOURCE = fs.readFileSync(SHELL_HTML_PATH, 'utf8');
 
+function createMockLockManager() {
+    const held = new Set();
+    return {
+        held,
+        request(name, opts, cb) {
+            if (opts && opts.ifAvailable && held.has(name)) {
+                try {
+                    return Promise.resolve(cb(null));
+                } catch (err) {
+                    return Promise.reject(err);
+                }
+            }
+            held.add(name);
+            let result;
+            try {
+                result = cb({ name, mode: (opts && opts.mode) || 'exclusive' });
+            } catch (err) {
+                held.delete(name);
+                return Promise.reject(err);
+            }
+            return Promise.resolve(result).finally(() => {
+                held.delete(name);
+            });
+        },
+    };
+}
+
+const GRF_KEYS = ['base', 'logos', 'arctic', 'tropical', 'toyland', 'extra'];
+const GRF_NAMES = GRF_KEYS.map((key) => `ogfx_${key}.grf`);
+
+function makeObgBytes(shortname = 'OGX1', name = 'OpenGFX Test') {
+    return new TextEncoder().encode([
+        '[metadata]', `name = ${name}`, `shortname = ${shortname}`, 'version = 7.1', 'description = test set',
+        '[files]', ...GRF_KEYS.map((key, i) => `${key} = ${GRF_NAMES[i]}`),
+        '[md5s]', ...GRF_NAMES.map((grf) => `${grf} = ${'0'.repeat(32)}`),
+        '',
+    ].join('\n'));
+}
+
+function makeGraphicsDir(dir, { omit = [], empty = [] } = {}) {
+    const files = { [`${dir}/opengfx.obg`]: { bytes: makeObgBytes() } };
+    for (const grf of GRF_NAMES) {
+        if (omit.includes(grf)) continue;
+        files[`${dir}/${grf}`] = { bytes: new Uint8Array(empty.includes(grf) ? 0 : 4).fill(1) };
+    }
+    return files;
+}
+
+function makeGraphicsTarEntries(dir, { omit = [] } = {}) {
+    return [
+        { name: `${dir}/opengfx.obg`, bytes: makeObgBytes() },
+        ...GRF_NAMES.filter((grf) => !omit.includes(grf)).map((grf) => ({ name: `${dir}/${grf}`, bytes: 'grf' })),
+    ];
+}
+
+function makeUstarTarBytes(entries) {
+    const blocks = [];
+    for (const entry of entries) {
+        const data = entry.bytes instanceof Uint8Array ? entry.bytes : new TextEncoder().encode(entry.bytes);
+        const header = new Uint8Array(512);
+        const enc = new TextEncoder();
+        const nameBytes = enc.encode(entry.name);
+        header.set(nameBytes.subarray(0, 100), 0);
+        // Octal size at offset 124..135.
+        const sizeStr = data.byteLength.toString(8).padStart(11, '0') + '\0';
+        header.set(enc.encode(sizeStr), 124);
+        header[156] = entry.typeFlag !== undefined ? entry.typeFlag : 48; // '0' regular file
+        const magic = entry.magic !== undefined ? entry.magic : 'ustar\0';
+        header.set(enc.encode(magic), 257);
+        if (entry.prefix) {
+            header.set(enc.encode(entry.prefix).subarray(0, 155), 345);
+        }
+        header.fill(32, 148, 156);
+        const checksum = header.reduce((acc, byte) => acc + byte, 0);
+        header.set(enc.encode(checksum.toString(8).padStart(6, '0') + '\0 '), 148);
+        blocks.push(header);
+        const paddedLen = Math.ceil(data.byteLength / 512) * 512;
+        if (paddedLen > 0) {
+            const payload = new Uint8Array(paddedLen);
+            payload.set(data, 0);
+            blocks.push(payload);
+        }
+    }
+    // End-of-archive zero blocks.
+    blocks.push(new Uint8Array(1024));
+    const total = blocks.reduce((acc, b) => acc + b.byteLength, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const b of blocks) {
+        out.set(b, offset);
+        offset += b.byteLength;
+    }
+    return out;
+}
+
+function createMockMemFs(initialFiles = {}, initialLinks = new Set()) {
+    const dirs = new Set(['/', '/home', '/home/web_user']);
+    const files = new Map();
+    const links = new Set(initialLinks);
+
+    function ensureParentDirs(p) {
+        const parts = p.split('/').filter(Boolean);
+        let cur = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+            cur += '/' + parts[i];
+            dirs.add(cur);
+        }
+    }
+
+    let nextInitialIno = 100;
+    for (const [p, entry] of Object.entries(initialFiles)) {
+        ensureParentDirs(p);
+        const data = typeof entry === 'string'
+            ? new TextEncoder().encode(entry)
+            : (entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes || entry));
+        files.set(p, {
+            ino: nextInitialIno++,
+            bytes: data,
+            mtime: entry && entry.mtime !== undefined ? entry.mtime : new Date('2026-12-27T10:00:00Z'),
+        });
+    }
+    for (const lp of links) {
+        ensureParentDirs(lp);
+    }
+
+    const MODE_FILE = 0o100644;
+    const MODE_DIR = 0o040755;
+    const MODE_LINK = 0o120777;
+    let nextIno = 1000;
+    function inodeOf(entry) {
+        if (entry.ino === undefined) entry.ino = nextIno++;
+        return entry.ino;
+    }
+
+    function enoent(p) {
+        const err = new Error('ENOENT: ' + p);
+        err.code = 'ENOENT';
+        err.errno = 44;
+        return err;
+    }
+
+    function eexist(p) {
+        const err = new Error('EEXIST: ' + p);
+        err.code = 'EEXIST';
+        err.errno = 20;
+        return err;
+    }
+
+    function makeStat(p) {
+        if (links.has(p)) {
+            return { mode: MODE_LINK, size: 0, mtime: new Date('2026-12-27T10:00:00Z') };
+        }
+        if (files.has(p)) {
+            const f = files.get(p);
+            return { mode: MODE_FILE, size: f.bytes.byteLength, mtime: f.mtime, ino: inodeOf(f) };
+        }
+        if (dirs.has(p)) {
+            return { mode: MODE_DIR, size: 0, mtime: new Date('2026-12-27T10:00:00Z') };
+        }
+        throw enoent(p);
+    }
+
+    const fds = new Map();
+    let nextFd = 10;
+
+    return {
+        dirs,
+        files,
+        links,
+        FS: {
+            mkdir(p) {
+                if (files.has(p)) {
+                    throw eexist(p);
+                }
+                dirs.add(p);
+            },
+            mount() {},
+            stat: makeStat,
+            lstat: makeStat,
+            isLink: (mode) => (mode & 0o170000) === 0o120000,
+            isFile: (mode) => (mode & 0o170000) === 0o100000,
+            isDir: (mode) => (mode & 0o170000) === 0o040000,
+            readdir(p) {
+                if (!dirs.has(p)) throw enoent(p);
+                const prefix = p === '/' ? '/' : p + '/';
+                const names = new Set();
+                for (const d of dirs) {
+                    if (d.startsWith(prefix) && d !== p) {
+                        const rest = d.slice(prefix.length);
+                        names.add(rest.split('/')[0]);
+                    }
+                }
+                for (const f of files.keys()) {
+                    if (f.startsWith(prefix)) {
+                        const rest = f.slice(prefix.length);
+                        names.add(rest.split('/')[0]);
+                    }
+                }
+                for (const l of links) {
+                    if (l.startsWith(prefix)) {
+                        const rest = l.slice(prefix.length);
+                        names.add(rest.split('/')[0]);
+                    }
+                }
+                return ['.', '..', ...names];
+            },
+            readFile(p, opts) {
+                if (!files.has(p)) throw enoent(p);
+                const bytes = files.get(p).bytes;
+                if (opts && opts.encoding === 'utf8') {
+                    return new TextDecoder('utf-8').decode(bytes);
+                }
+                return bytes.slice();
+            },
+            writeFile(p, data) {
+                ensureParentDirs(p);
+                const bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(data);
+                files.set(p, { bytes, mtime: new Date('2026-12-27T10:30:00Z'), ino: files.get(p)?.ino ?? nextIno++ });
+            },
+            unlink(p) {
+                if (!files.has(p)) throw enoent(p);
+                files.delete(p);
+            },
+            open(p, flags = 'r') {
+                // Mirror Emscripten FS_modeStringToFlags: string 'wx' is unsupported; numeric flags (O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW) are required.
+                if (typeof flags === 'string') {
+                    if (flags !== 'r' && flags !== 'r+' && flags !== 'w' && flags !== 'w+' && flags !== 'a' && flags !== 'a+') {
+                        throw new Error('Unknown file open mode: ' + flags);
+                    }
+                    if (!files.has(p)) throw enoent(p);
+                    const fd = nextFd++;
+                    fds.set(fd, { path: p, writable: false });
+                    return fd;
+                }
+                const isCreat = (flags & 64) !== 0;
+                const isExcl = (flags & 128) !== 0;
+                if (isCreat && isExcl) {
+                    if (files.has(p) || dirs.has(p) || links.has(p)) {
+                        throw eexist(p);
+                    }
+                    ensureParentDirs(p);
+                    files.set(p, { bytes: new Uint8Array(0), mtime: new Date('2026-12-27T10:30:00Z'), ino: nextIno++ });
+                    const fd = nextFd++;
+                    fds.set(fd, { path: p, writable: true });
+                    return fd;
+                }
+                if (!files.has(p)) throw enoent(p);
+                const fd = nextFd++;
+                fds.set(fd, { path: p, writable: false });
+                return fd;
+            },
+            read(fd, buffer, offset, length, position) {
+                const entry = fds.get(fd);
+                if (!entry || !files.has(entry.path)) throw new Error('EBADF');
+                const src = files.get(entry.path).bytes;
+                const start = position || 0;
+                const count = Math.max(0, Math.min(length, src.byteLength - start));
+                for (let i = 0; i < count; i++) {
+                    buffer[offset + i] = src[start + i];
+                }
+                return count;
+            },
+            write(fd, buffer, offset, length, position) {
+                const entry = fds.get(fd);
+                if (!entry || !entry.writable || !files.has(entry.path)) throw new Error('EBADF');
+                const existing = files.get(entry.path).bytes;
+                const start = position || 0;
+                const end = start + length;
+                const next = end > existing.byteLength ? new Uint8Array(end) : existing.slice();
+                if (end > existing.byteLength) next.set(existing, 0);
+                for (let i = 0; i < length; i++) {
+                    next[start + i] = buffer[offset + i];
+                }
+                files.set(entry.path, { bytes: next, mtime: new Date('2026-12-27T10:30:00Z'), ino: files.get(entry.path).ino });
+                return length;
+            },
+            close(fd) {
+                fds.delete(fd);
+            },
+        },
+    };
+}
+
+function makeFakeSave(magic, payload = 'payload-bytes') {
+    const body = new TextEncoder().encode(magic + payload);
+    return body;
+}
+
 function loadPreJs({
     protocol = 'http:',
     search = '',
     config = undefined,
+    buildId = undefined,
+    hydrationTimeoutMs = undefined,
+    lockTimeoutMs = undefined,
     onSyncFsError = undefined,
+    onSyncFsStatus = undefined,
     syncfsImpl = null,
     createPeerImpl = null,
     setTimeoutImpl = null,
+    clearTimeoutImpl = null,
     onReload = null,
     onBootstrapFailed = null,
     onBootstrapReload = null,
+    navigatorImpl = undefined,
+    BroadcastChannelImpl = undefined,
+    cryptoImpl = undefined,
+    fetchImpl = undefined,
+    memFs = null,
 } = {}) {
     const logs = { log: [], warn: [], error: [] };
     const addedServers = [];
     const runDeps = new Map();
     const syncfsCalls = [];
+    const windowListeners = new Map();
     let warningFsCount = 0;
     let inFlight = 0;
     let maxInFlight = 0;
@@ -74,6 +374,7 @@ function loadPreJs({
         },
     };
     if (onSyncFsError) Module.onSyncFsError = onSyncFsError;
+    if (onSyncFsStatus) Module.onSyncFsStatus = onSyncFsStatus;
 
     const createPeerArgs = [];
     const SOCKFS = {
@@ -93,13 +394,15 @@ function loadPreJs({
         },
     };
 
+    const fsObj = memFs ? { ...memFs.FS, syncfs: defaultSyncfs } : {
+        mkdir() {},
+        mount() {},
+        syncfs: defaultSyncfs,
+    };
+
     const sandbox = {
         Module,
-        FS: {
-            mkdir() {},
-            mount() {},
-            syncfs: defaultSyncfs,
-        },
+        FS: fsObj,
         IDBFS: {},
         SOCKFS,
         UTF8ToString: () => '',
@@ -107,9 +410,20 @@ function loadPreJs({
             addEventListener() {},
             removeEventListener() {},
         },
+        addEventListener(type, fn) {
+            if (!windowListeners.has(type)) windowListeners.set(type, []);
+            windowListeners.get(type).push(fn);
+        },
+        removeEventListener(type, fn) {
+            const arr = windowListeners.get(type);
+            if (!arr) return;
+            const idx = arr.indexOf(fn);
+            if (idx !== -1) arr.splice(idx, 1);
+        },
         location: {
             protocol,
             search,
+            href: `${protocol}//localhost/openttd.html${search}`,
             reload() {
                 if (onReload) onReload();
             },
@@ -121,10 +435,29 @@ function loadPreJs({
         },
         URL,
         URLSearchParams,
+        TextDecoder,
         setTimeout: setTimeoutImpl || setTimeout,
-        clearTimeout,
+        clearTimeout: clearTimeoutImpl || clearTimeout,
         open() {},
     };
+    if (navigatorImpl !== undefined) {
+        sandbox.navigator = navigatorImpl;
+    } else {
+        sandbox.navigator = { locks: createMockLockManager() };
+    }
+    if (BroadcastChannelImpl !== undefined) sandbox.BroadcastChannel = BroadcastChannelImpl;
+    if (cryptoImpl !== undefined) sandbox.crypto = cryptoImpl;
+    if (fetchImpl !== undefined) {
+        sandbox.fetch = async (url, opts) => {
+            const res = await fetchImpl(url, opts);
+            if (res && res.url === undefined) res.url = new URL(url, sandbox.location.href).href;
+            return res;
+        };
+    }
+    if (lockTimeoutMs !== undefined) sandbox.OPENTTD_LOCK_TIMEOUT_MS = lockTimeoutMs;
+    if (buildId !== undefined) sandbox.OPENTTD_BUILD_ID = buildId;
+    if (hydrationTimeoutMs !== undefined) sandbox.OPENTTD_HYDRATION_TIMEOUT_MS = hydrationTimeoutMs;
+    sandbox.AbortController = AbortController;
     sandbox.window = sandbox;
     if (config !== undefined) {
         sandbox.OPENTTD_CONFIG = config;
@@ -135,6 +468,11 @@ function loadPreJs({
 
     function runPreRun() {
         for (const fn of Module.preRun) fn();
+    }
+
+    function dispatchWindowEvent(type, ev = {}) {
+        const arr = windowListeners.get(type) || [];
+        for (const fn of arr) fn(ev);
     }
 
     return {
@@ -150,6 +488,8 @@ function loadPreJs({
         getMaxInFlight: () => maxInFlight,
         getInFlight: () => inFlight,
         runPreRun,
+        dispatchWindowEvent,
+        memFs,
     };
 }
 
@@ -299,7 +639,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             );
         }
 
-        // Invalid server disables gateway route & add_server (including non-canonical IPv4 leading zeros, L-R2-5).
+        // Invalid server disables gateway route & add_server (including non-canonical IPv4 spellings, L-R2-5 / L-R3-5).
         for (const badServer of [
             'bad!!',
             '127.0.0.1:0',
@@ -311,6 +651,17 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             '127.0.0.01:3979',
             '01.2.3.4:3979',
             '00.0.0.1:3979',
+            '0x7f.0.0.1:3979',
+            '0X7F.0.0.1:3979',
+            '0x7f000001:3979',
+            '127.0.0.0x1:3979',
+            '0x.0.0.1:3979',
+            '0177.0.0.1:3979',
+            '127.1:3979',
+            '127.0.1:3979',
+            '2130706433:3979',
+            '017700000001:3979',
+            '127.0.0.0.1:3979',
         ]) {
             const env = loadPreJs({
                 protocol: 'http:',
@@ -321,6 +672,23 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             env.runPreRun();
             env.window.openttd_server_list();
             assert.deepEqual(env.addedServers, [], badServer);
+        }
+
+        // Canonical IPv4, IPv6, and DNS hostnames remain accepted.
+        for (const goodServer of [
+            '0.0.0.0:3979',
+            '127.0.0.1:3979',
+            'play.example.com:4000',
+            '0x-node.example.com:3979',
+            '123.example.com:3979',
+            '[::1]:3979',
+        ]) {
+            const env = loadPreJs({
+                protocol: 'http:',
+                search: `?gateway=ws://127.0.0.1:18082/ws&server=${encodeURIComponent(goodServer)}&join=1`,
+            });
+            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl', '-n', goodServer], goodServer);
+            assert.equal(env.logs.warn.length, 0, goodServer);
         }
 
         // Invalid join & debug rejected; join=1 without gateway ignored.
@@ -692,5 +1060,1658 @@ describe('os/emscripten/shell.html persistent onSyncFsError handler (M3)', () =>
         // Download bootstrap failure retains connectivity guidance.
         sandbox.Module.onBootstrapFailed();
         assert.match(msgEl.innerHTML, /Internet connection/i);
+    });
+});
+
+describe('os/emscripten/pre.js cross-tab lock and status lifecycle (Phase C1)', () => {
+    function createBroadcastChannelBus() {
+        const channels = [];
+        class MockBroadcastChannel {
+            constructor(name) {
+                this.name = name;
+                this.onmessage = null;
+                this.sent = [];
+                channels.push(this);
+            }
+            postMessage(data) {
+                this.sent.push(data);
+                for (const ch of channels) {
+                    if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+                        ch.onmessage({ data });
+                    }
+                }
+            }
+            close() {}
+        }
+        return { channels, MockBroadcastChannel };
+    }
+
+    test('emits honest onSyncFsStatus transitions and never reports saved on failure', () => {
+        const statuses = [];
+        const env = loadPreJs({
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+        });
+        env.runPreRun();
+
+        assert.equal(statuses[0].state, 'loading');
+        assert.equal(statuses[0].phase, 'load');
+        assert.equal(statuses[0].tabLocked, false);
+        assert.equal(statuses[0].loadFailed, false);
+        assert.equal(statuses[0].lastSavedAt, null);
+        assert.ok('persisted' in statuses[0]);
+        assert.ok('usageBytes' in statuses[0]);
+        assert.ok('quotaBytes' in statuses[0]);
+
+        env.syncfsCalls[0].finish(null);
+        assert.equal(statuses.at(-1).state, 'ready');
+
+        env.window.openttd_syncfs(() => {});
+        assert.equal(statuses.at(-1).state, 'saving');
+        assert.equal(statuses.at(-1).lastSavedAt, null);
+
+        env.syncfsCalls[1].finish(new Error('quota hit'));
+        assert.equal(statuses.at(-1).state, 'error');
+        assert.equal(statuses.at(-1).lastSavedAt, null);
+        assert.ok(!statuses.some((s) => s.state === 'saved'));
+
+        env.window.openttd_syncfs(() => {});
+        assert.equal(statuses.at(-1).state, 'saving');
+        env.syncfsCalls[2].finish(null);
+        assert.equal(statuses.at(-1).state, 'saved');
+        assert.ok(typeof statuses.at(-1).lastSavedAt === 'string');
+    });
+
+    test('Web Locks exclusive owner allows writes, keeps lock on beforeunload, and broadcasts release on pagehide/unload', async () => {
+        const bus = createBroadcastChannelBus();
+        const statuses = [];
+        let lockOptions = null;
+        let lockName = null;
+        let lockPromiseResolved = false;
+
+        const env = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+            navigatorImpl: {
+                locks: {
+                    request(name, opts, cb) {
+                        lockName = name;
+                        lockOptions = opts;
+                        return Promise.resolve().then(() => {
+                            const held = cb({ name });
+                            return Promise.resolve(held).then(() => {
+                                lockPromiseResolved = true;
+                            });
+                        });
+                    },
+                },
+            },
+        });
+        env.runPreRun();
+        await new Promise((r) => setTimeout(r, 0));
+        env.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+
+        assert.equal(lockName, 'openttd-overhaul-save-writer');
+        assert.deepEqual({ ...lockOptions }, { ifAvailable: true });
+        assert.equal(env.window.openttd_fs_tab_locked, false);
+        assert.equal(statuses.at(-1).state, 'ready');
+        assert.equal(lockPromiseResolved, false);
+
+        // Cancelable beforeunload must NOT release the writer lock (H1).
+        env.dispatchWindowEvent('beforeunload');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(lockPromiseResolved, false);
+        assert.equal(env.window.openttd_fs_tab_locked, false);
+        assert.equal(bus.channels[0].sent.some((m) => m.type === 'lock-released'), false);
+
+        // Writes proceed normally.
+        let saveErr = 'unset';
+        env.window.openttd_syncfs((err) => { saveErr = err; });
+        assert.equal(env.syncfsCalls.length, 2);
+        env.syncfsCalls[1].finish(null);
+        assert.equal(saveErr, null);
+
+        // Release on pagehide notifies sibling channel, closes write admission synchronously, and releases Web Lock.
+        env.dispatchWindowEvent('pagehide');
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        let postHideErr = null;
+        env.window.openttd_syncfs((err) => { postHideErr = err; });
+        assert.match(postHideErr?.message || '', /lock|read-only/i);
+        assert.equal(env.syncfsCalls.length, 2);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(lockPromiseResolved, true);
+        assert.ok(bus.channels[0].sent.some((m) => m.type === 'lock-released'));
+
+        // unload also releases writer lock when pagehide did not fire.
+        const bus2 = createBroadcastChannelBus();
+        let unloadResolved = false;
+        const envUnload = loadPreJs({
+            BroadcastChannelImpl: bus2.MockBroadcastChannel,
+            navigatorImpl: {
+                locks: {
+                    request(name, _opts, cb) {
+                        return Promise.resolve().then(() => Promise.resolve(cb({ name })).then(() => {
+                            unloadResolved = true;
+                        }));
+                    },
+                },
+            },
+        });
+        envUnload.runPreRun();
+await new Promise((r) => setTimeout(r, 0));
+        envUnload.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+        envUnload.dispatchWindowEvent('pagehide');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(unloadResolved, true);
+        assert.equal(envUnload.window.openttd_fs_tab_locked, true);
+    });
+
+    test('H1: pagehide during in-flight write closes admission immediately, blocks follow-up flush, and waits to release Web Lock', async () => {
+        const bus = createBroadcastChannelBus();
+        let lockReleased = false;
+        const env = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: {
+                locks: {
+                    request(name, _opts, cb) {
+                        return Promise.resolve().then(() => Promise.resolve(cb({ name })).then(() => {
+                            lockReleased = true;
+                        }));
+                    },
+                },
+            },
+        });
+        env.runPreRun();
+        await new Promise((r) => setTimeout(r, 0));
+        env.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+
+        const results = [];
+        env.window.openttd_syncfs((err) => results.push(['w1', err]));
+        env.window.openttd_syncfs((err) => results.push(['w2', err]));
+        assert.equal(env.syncfsCalls.length, 2);
+
+        // pagehide fires while w1 is still in flight and w2 is queued.
+        env.dispatchWindowEvent('pagehide');
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        assert.equal(lockReleased, false); // Wait for in-flight write before freeing Web Lock!
+        assert.equal(results.length, 1);
+        assert.equal(results[0][0], 'w2');
+        assert.match(results[0][1]?.message || '', /lock|read-only/i);
+        assert.equal(bus.channels[0].sent.some((m) => m.type === 'lock-released'), false);
+
+        // New write after pagehide is rejected synchronously.
+        let afterErr = null;
+        env.window.openttd_syncfs((err) => { afterErr = err; });
+        assert.match(afterErr?.message || '', /lock|read-only/i);
+
+        // Finishing w1 must NOT start a follow-up flush and NOW releases the Web Lock + broadcasts lock-released.
+        env.syncfsCalls[1].finish(null);
+        assert.equal(env.syncfsCalls.length, 2);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(lockReleased, true);
+        assert.ok(bus.channels[0].sent.some((m) => m.type === 'lock-released'));
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+    });
+
+    test('Web Locks denied puts tab in read-only mode, blocks FS.syncfs(false), and detects owner release', async () => {
+        const bus = createBroadcastChannelBus();
+        const peer = new bus.MockBroadcastChannel('openttd-overhaul-storage');
+        const statuses = [];
+        const errors = [];
+
+        const env = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+            onSyncFsError: (err, phase) => errors.push({ err, phase }),
+            navigatorImpl: {
+                locks: {
+                    request(_name, _opts, cb) {
+                        return Promise.resolve().then(() => cb(null));
+                    },
+                },
+            },
+        });
+        env.runPreRun();
+
+        // Queue a write while lock acquisition is pending.
+        const queuedErrs = [];
+        env.window.openttd_syncfs((err) => queuedErrs.push(err));
+        await new Promise((r) => setTimeout(r, 0));
+        env.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        assert.equal(env.syncfsCalls.length, 1); // Only initial read, zero writes.
+        assert.equal(queuedErrs.length, 1);
+        assert.match(queuedErrs[0].message, /read-only|lock/i);
+        assert.equal(errors.at(-1).phase, 'lock');
+        assert.equal(statuses.at(-1).state, 'locked');
+        assert.equal(statuses.at(-1).tabLocked, true);
+        assert.equal(statuses.at(-1).lockOwnerReleased, false);
+
+        // Subsequent write attempt is immediately refused.
+        let refusedErr = null;
+        env.window.openttd_syncfs((err) => { refusedErr = err; });
+        assert.equal(env.syncfsCalls.length, 1);
+        assert.match(refusedErr.message, /read-only|lock/i);
+
+        // Sibling tab releases lock -> read-only tab surfaces lockOwnerReleased.
+        peer.postMessage({ type: 'lock-released', tabId: 'owner-tab' });
+        assert.equal(statuses.at(-1).state, 'locked');
+        assert.equal(statuses.at(-1).lockOwnerReleased, true);
+    });
+
+    test('H2: fails closed into read-only mode when navigator.locks is unavailable, rejects, or throws', async () => {
+        const bus = createBroadcastChannelBus();
+        const statuses = [];
+        const envMissing = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: {},
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+        });
+        envMissing.runPreRun();
+        envMissing.syncfsCalls[0].finish(null);
+
+        assert.equal(envMissing.window.openttd_fs_tab_locked, true);
+        assert.equal(statuses.at(-1).state, 'locked');
+        let err = null;
+        envMissing.window.openttd_syncfs((e) => { err = e; });
+        assert.equal(err?.name, 'Error');
+        assert.match(err.message, /unavailable|read-only|lock/i);
+        assert.equal(envMissing.syncfsCalls.length, 1);
+
+        // Rejecting navigator.locks.request also fails closed.
+        const envReject = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: {
+                locks: {
+                    request: () => Promise.reject(new Error('SecurityError')),
+                },
+            },
+        });
+        envReject.runPreRun();
+await new Promise((r) => setTimeout(r, 0));
+        envReject.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(envReject.window.openttd_fs_tab_locked, true);
+        let rejErr = null;
+        envReject.window.openttd_syncfs((e) => { rejErr = e; });
+        assert.match(rejErr?.message || '', /failed|read-only|lock/i);
+        assert.equal(envReject.syncfsCalls.length, 1);
+
+        // Throwing navigator.locks.request also fails closed.
+        const envThrow = loadPreJs({
+            navigatorImpl: {
+                locks: {
+                    request: () => { throw new Error('blocked'); },
+                },
+            },
+        });
+        envThrow.runPreRun();
+        envThrow.syncfsCalls[0].finish(null);
+        assert.equal(envThrow.window.openttd_fs_tab_locked, true);
+        let throwErr = null;
+        envThrow.window.openttd_syncfs((e) => { throwErr = e; });
+        assert.match(throwErr?.message || '', /unavailable|read-only|lock/i);
+        assert.equal(envThrow.syncfsCalls.length, 1);
+
+        // Two tabs sharing one LockManager enforce strict mutual exclusion.
+        const sharedLocks = createMockLockManager();
+        const busPair = createBroadcastChannelBus();
+        const tab1 = loadPreJs({
+            BroadcastChannelImpl: busPair.MockBroadcastChannel,
+            navigatorImpl: { locks: sharedLocks },
+        });
+        const tab2 = loadPreJs({
+            BroadcastChannelImpl: busPair.MockBroadcastChannel,
+            navigatorImpl: { locks: sharedLocks },
+        });
+        tab1.runPreRun();
+        tab1.syncfsCalls[0].finish(null);
+        tab2.runPreRun();
+        tab2.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(tab1.window.openttd_fs_tab_locked, false);
+        assert.equal(tab2.window.openttd_fs_tab_locked, true);
+        tab1.dispatchWindowEvent('pagehide');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(tab2.window.openttdStorage.getStatus().lockOwnerReleased, true);
+    });
+
+    test('bfcache pageshow restore after lock release keeps tab locked read-only (H1)', async () => {
+        const bus = createBroadcastChannelBus();
+        const env = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: {
+                locks: {
+                    request(_name, _opts, cb) {
+                        return Promise.resolve().then(() => new Promise((resolve) => {
+                            const held = cb({ name: 'lock' });
+                            Promise.resolve(held).then(resolve);
+                        }));
+                    },
+                },
+            },
+        });
+        env.runPreRun();
+        await new Promise((r) => setTimeout(r, 0));
+        env.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+
+        env.dispatchWindowEvent('pagehide');
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        env.dispatchWindowEvent('pageshow', { persisted: true });
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        let writeErr = null;
+        env.window.openttd_syncfs((e) => { writeErr = e; });
+        assert.equal(writeErr?.name, 'Error');
+        assert.match(writeErr.message, /read-only|lock/i);
+        assert.equal(env.syncfsCalls.length, 1);
+    });
+
+    test('M1: pagehide while lock acquisition is pending settles waiters without deadlock and rejects late grant', async () => {
+        const bus = createBroadcastChannelBus();
+        let grantLock = null;
+        let lockHeldCallbackResolved = false;
+        const env = loadPreJs({
+            memFs: createMockMemFs(),
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: {
+                locks: {
+                    request(_name, _opts, cb) {
+                        return new Promise((resolve) => {
+                            grantLock = () => {
+                                const held = cb({ name: 'late-lock' });
+                                Promise.resolve(held).then(() => {
+                                    lockHeldCallbackResolved = true;
+                                    resolve();
+                                });
+                            };
+                        });
+                    },
+                },
+            },
+        });
+        env.runPreRun();
+        assert.equal(env.syncfsCalls.length, 0, 'population must wait for the lock probe');
+
+        // Start an import while lock acquisition is still pending.
+        const importPromise = env.window.openttdStorage.importSave('pending.sav', makeFakeSave('OTTS', 'payload-ok'));
+
+        // pagehide fires before Web Lock callback resolves.
+        env.dispatchWindowEvent('pagehide');
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        await new Promise((r) => setTimeout(r, 0));
+        env.syncfsCalls[0].finish(null);
+
+        const importRes = await importPromise;
+        assert.equal(importRes.ok, false);
+        assert.match(importRes.error, /writer lock|read-only/i);
+
+        // Simulate bfcache restoration + late Web Lock grant callback: must release immediately without setting lockHeld.
+        env.dispatchWindowEvent('pageshow', { persisted: true });
+        assert.ok(grantLock);
+        grantLock();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(lockHeldCallbackResolved, true);
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        assert.equal(bus.channels[0].sent.some((m) => m.type === 'lock-released'), false);
+        let writeErr = null;
+        env.window.openttd_syncfs((e) => { writeErr = e; });
+        assert.match(writeErr?.message || '', /read-only|lock/i);
+        assert.equal(env.syncfsCalls.length, 1);
+    });
+
+    test('M2: initial FS.syncfs(true) failure releases writer ownership immediately and rejects late Web Lock grant', async () => {
+        const bus = createBroadcastChannelBus();
+        const sharedLocks = createMockLockManager();
+        const tab1 = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: { locks: sharedLocks },
+        });
+        tab1.runPreRun();
+        assert.equal(sharedLocks.held.has('openttd-overhaul-save-writer'), true);
+
+        // Initial load fails -> lock must be released and broadcast lock-released so tab2 can own writes!
+        tab1.syncfsCalls[0].finish(new Error('corrupt IDB'));
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(tab1.window.openttd_fs_load_failed, true);
+        assert.equal(sharedLocks.held.has('openttd-overhaul-save-writer'), false);
+        assert.ok(bus.channels[0].sent.some((m) => m.type === 'lock-released'));
+
+        const tab2 = loadPreJs({
+            BroadcastChannelImpl: bus.MockBroadcastChannel,
+            navigatorImpl: { locks: sharedLocks },
+        });
+        tab2.runPreRun();
+        tab2.syncfsCalls[0].finish(null);
+        assert.equal(tab2.window.openttd_fs_tab_locked, false);
+        tab2.window.openttd_syncfs(() => {});
+        assert.equal(tab2.syncfsCalls.length, 2);
+        tab2.syncfsCalls[1].finish(null);
+
+        // Late Web Lock callback arriving after load_failed releases immediately without retaining lock.
+        let grantLate = null;
+        let lateResolved = false;
+        const tabLate = loadPreJs({
+            lockTimeoutMs: 5,
+            navigatorImpl: {
+                locks: {
+                    request(_name, _opts, cb) {
+                        return new Promise((resolve) => {
+                            grantLate = () => {
+                                Promise.resolve(cb({ name: 'late' })).then(() => {
+                                    lateResolved = true;
+                                    resolve();
+                                });
+                            };
+                        });
+                    },
+                },
+            },
+        });
+        tabLate.runPreRun();
+        await new Promise((r) => setTimeout(r, 20));
+        tabLate.syncfsCalls[0].finish(new Error('IDB failed'));
+        grantLate();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(lateResolved, true);
+        assert.equal(tabLate.window.openttd_fs_load_failed, true);
+    });
+});
+
+describe('os/emscripten/pre.js window.openttdStorage API (Phase C1)', () => {
+    test('getStatus and requestPersistence reflect buildId, persistence, and quota', async () => {
+        const statuses = [];
+        const env = loadPreJs({
+            buildId: 'jgrpp-0.74.0-wasm-1',
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+            navigatorImpl: {
+                locks: createMockLockManager(),
+                storage: {
+                    persisted: async () => false,
+                    persist: async () => true,
+                    estimate: async () => ({ usage: 4096, quota: 104857600 }),
+                },
+            },
+        });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+
+        const before = env.window.openttdStorage.getStatus();
+        assert.equal(before.buildId, 'jgrpp-0.74.0-wasm-1');
+        assert.equal(before.persisted, false);
+        assert.equal(before.usageBytes, 4096);
+        assert.equal(before.quotaBytes, 104857600);
+
+        const after = await env.window.openttdStorage.requestPersistence();
+        assert.equal(after.persisted, true);
+        assert.equal(statuses.at(-1).persisted, true);
+    });
+
+    test('listSaves detects codecs, skips symlinks/non-.sav, and sorts newest-first', () => {
+        const memFs = createMockMemFs(
+            {
+                '/home/web_user/.openttd/save/alpha.sav': { bytes: makeFakeSave('OTTS', 'z'), mtime: new Date('2026-12-20T00:00:00Z') },
+                '/home/web_user/.openttd/save/beta.sav': { bytes: makeFakeSave('OTTX', 'x'), mtime: new Date('2026-12-25T00:00:00Z') },
+                '/home/web_user/.openttd/save/gamma.sav': { bytes: makeFakeSave('OTTZ', 'zl'), mtime: new Date('2026-12-22T00:00:00Z') },
+                '/home/web_user/.openttd/save/delta.sav': { bytes: makeFakeSave('OTTN', 'n'), mtime: new Date('2026-12-21T00:00:00Z') },
+                '/home/web_user/.openttd/save/legacy.sav': { bytes: makeFakeSave('OTTD', 'lzo'), mtime: new Date('2026-12-19T00:00:00Z') },
+                '/home/web_user/.openttd/save/bad.sav': { bytes: makeFakeSave('NOPE', '?'), mtime: new Date('2026-12-18T00:00:00Z') },
+                '/home/web_user/.openttd/save/notes.txt': { bytes: new TextEncoder().encode('hi'), mtime: new Date('2026-12-26T00:00:00Z') },
+                '/home/web_user/.openttd/save/autosave/auto0.sav': { bytes: makeFakeSave('OTTS', 'a'), mtime: new Date('2026-12-27T00:00:00Z') },
+            },
+            new Set(['/home/web_user/.openttd/save/link.sav'])
+        );
+        const env = loadPreJs({ memFs });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+
+        const saves = env.window.openttdStorage.listSaves();
+        assert.deepEqual(
+            Array.from(saves, (s) => [s.folder, s.name, s.codec, s.magic]),
+            [
+                ['autosave', 'auto0.sav', 'zstd', 'OTTS'],
+                ['save', 'beta.sav', 'lzma', 'OTTX'],
+                ['save', 'gamma.sav', 'zlib', 'OTTZ'],
+                ['save', 'delta.sav', 'none', 'OTTN'],
+                ['save', 'alpha.sav', 'zstd', 'OTTS'],
+                ['save', 'legacy.sav', 'lzo', 'OTTD'],
+                ['save', 'bad.sav', 'unknown', 'NOPE'],
+            ]
+        );
+
+        // Missing directories return [].
+        const envEmpty = loadPreJs({ memFs: createMockMemFs() });
+        envEmpty.runPreRun();
+        envEmpty.syncfsCalls[0].finish(null);
+        assert.deepEqual(Array.from(envEmpty.window.openttdStorage.listSaves()), []);
+    });
+
+    test('exportSave validates path strictly, parses first [newgrf] section, and computes SHA-256', async () => {
+        const saveBytes = makeFakeSave('OTTS', 'world-data');
+        const cfg = [
+            '[misc]',
+            'resolution = 1280,720',
+            '[newgrf-static]',
+            'STATIC|1234|static.grf = 0',
+            '[newgrf]',
+            '# comment line',
+            'AABBCCDD|00112233445566778899AABBCCDDEEFF|trains.grf = 1 2',
+            '; another comment',
+            '11223344|FFEEDDCCBBAA99887766554433221100|stations.grf =',
+            '[newgrf]',
+            'DUPLICATE|DEADBEEF|must-ignore.grf = 9',
+            '[network]',
+            'client_name = test',
+        ].join('\n');
+
+        const memFs = createMockMemFs(
+            {
+                '/home/web_user/.openttd/openttd.cfg': cfg,
+                '/home/web_user/.openttd/save/my_world.sav': { bytes: saveBytes },
+                '/home/web_user/.openttd/save/autosave/auto1.sav': { bytes: makeFakeSave('OTTX', 'auto') },
+            },
+            new Set([
+                '/home/web_user/.openttd/save/evil_link.sav',
+                '/home/web_user/.openttd/save/linkdir',
+            ])
+        );
+        const env = loadPreJs({
+            memFs,
+            buildId: 'test-build-42',
+            cryptoImpl: webcrypto,
+        });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+
+        const exported = await env.window.openttdStorage.exportSave('/home/web_user/.openttd/save/./my_world.sav');
+        assert.equal(exported.filename, 'my_world.sav');
+        assert.deepEqual(Array.from(exported.bytes), Array.from(saveBytes));
+        assert.equal(exported.metadata.schema, 1);
+        assert.equal(exported.metadata.build_id, 'test-build-42');
+        assert.equal(exported.metadata.codec, 'zstd');
+        assert.equal(exported.metadata.magic, 'OTTS');
+        assert.equal(exported.metadata.size_bytes, saveBytes.byteLength);
+        assert.match(exported.metadata.sha256, /^[0-9a-f]{64}$/);
+        assert.equal(exported.metadata.newgrfs_source, 'openttd.cfg');
+        assert.deepEqual(Array.from(exported.metadata.newgrfs), [
+            'AABBCCDD|00112233445566778899AABBCCDDEEFF|trains.grf = 1 2',
+            '11223344|FFEEDDCCBBAA99887766554433221100|stations.grf =',
+        ]);
+
+        const digestBuf = await webcrypto.subtle.digest('SHA-256', saveBytes);
+        const expectedHex = Buffer.from(digestBuf).toString('hex');
+        assert.equal(exported.metadata.sha256, expectedHex);
+
+        // Autosave export works too.
+        const autoExp = await env.window.openttdStorage.exportSave('/home/web_user/.openttd/save/autosave/auto1.sav');
+        assert.equal(autoExp.metadata.codec, 'lzma');
+
+        // Without crypto.subtle, sha256 falls back to null.
+        const envNoCrypto = loadPreJs({ memFs });
+        envNoCrypto.runPreRun();
+        envNoCrypto.syncfsCalls[0].finish(null);
+        const noCryptoExp = await envNoCrypto.window.openttdStorage.exportSave('/home/web_user/.openttd/save/my_world.sav');
+        assert.equal(noCryptoExp.metadata.sha256, null);
+
+        // Traversal, outside save/, non-.sav, symlink escapes are all rejected.
+        for (const badPath of [
+            '',
+            'my_world.sav',
+            '/home/web_user/.openttd/openttd.cfg',
+            '/home/web_user/.openttd/save/../openttd.cfg',
+            '/home/web_user/.openttd/save/sub/../../openttd.cfg',
+            '/home/web_user/.openttd/save2/my_world.sav',
+            '/home/web_user/.openttd/save/my_world.txt',
+            '/home/web_user/.openttd/save/my_world.sav\0.txt',
+            '\\home\\web_user\\.openttd\\save\\my_world.sav',
+            '/home/web_user/.openttd/save/evil_link.sav',
+            '/home/web_user/.openttd/save/linkdir/escape.sav',
+        ]) {
+            await assert.rejects(() => env.window.openttdStorage.exportSave(badPath), badPath);
+        }
+    });
+
+    test('importSave enforces invariants, zero-overwrite slots, metadata warnings, and syncfs rollback', async () => {
+        const digestInputs = [];
+        const spyCrypto = {
+            subtle: {
+                digest(alg, data) {
+                    digestInputs.push(data);
+                    return webcrypto.subtle.digest(alg, data);
+                },
+            },
+        };
+        const memFs = createMockMemFs({
+            '/home/web_user/.openttd/save/City.sav': { bytes: makeFakeSave('OTTS', 'orig-data') },
+        });
+        let failNextSync = false;
+        const env = loadPreJs({
+            memFs,
+            buildId: 'build-a',
+            cryptoImpl: spyCrypto,
+            navigatorImpl: {
+                locks: createMockLockManager(),
+                storage: {
+                    estimate: async () => ({ usage: 1000, quota: 20 * 1024 * 1024 }),
+                },
+            },
+            syncfsImpl: (call, idx) => {
+                if (idx === 0) return; // Manual finish for initial load.
+                if (failNextSync) {
+                    failNextSync = false;
+                    call.finish(new Error('IDB write failed'));
+                } else {
+                    call.finish(null);
+                }
+            },
+        });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+
+        // Supported codecs: OTTS, OTTX, OTTZ, OTTN.
+        for (const [magic, codec] of [['OTTS', 'zstd'], ['OTTX', 'lzma'], ['OTTZ', 'zlib'], ['OTTN', 'none']]) {
+            const payload = makeFakeSave(magic, 'ok-bytes');
+            const res = await env.window.openttdStorage.importSave(`map_${codec}.sav`, payload);
+            assert.equal(res.ok, true, codec);
+            assert.equal(res.codec, codec);
+        }
+        // M4: whole-buffer Uint8Array passed directly to subtle.digest without copying.
+        assert.ok(digestInputs.length >= 4);
+        assert.equal(Object.prototype.toString.call(digestInputs[0]), '[object Uint8Array]');
+
+        // LZO (OTTD) explicitly rejected with clear message.
+        const lzoRes = await env.window.openttdStorage.importSave('old.sav', makeFakeSave('OTTD', 'lzo-data'));
+        assert.equal(lzoRes.ok, false);
+        assert.match(lzoRes.error, /lzo/i);
+
+        // L3: Rejects 4-byte and 7-byte save stubs (< 8 bytes).
+        const stub4 = await env.window.openttdStorage.importSave('stub4.sav', new TextEncoder().encode('OTTS'));
+        assert.equal(stub4.ok, false);
+        assert.match(stub4.error, /too small|8 bytes/i);
+        const stub7 = await env.window.openttdStorage.importSave('stub7.sav', new TextEncoder().encode('OTTS123'));
+        assert.equal(stub7.ok, false);
+        assert.match(stub7.error, /too small|8 bytes/i);
+
+        // Invalid magic, empty, non-Uint8Array, bad filenames rejected.
+        assert.equal((await env.window.openttdStorage.importSave('x.sav', makeFakeSave('XXXX', 'bad-data'))).ok, false);
+        assert.equal((await env.window.openttdStorage.importSave('x.sav', new Uint8Array(0))).ok, false);
+        assert.equal((await env.window.openttdStorage.importSave('x.sav', [79, 84, 84, 83, 1, 2, 3, 4])).ok, false);
+        assert.equal((await env.window.openttdStorage.importSave('..', makeFakeSave('OTTS', 'ok-bytes'))).ok, false);
+        assert.equal((await env.window.openttdStorage.importSave('.sav', makeFakeSave('OTTS', 'ok-bytes'))).ok, false);
+
+        // Zero-overwrite slot naming (including case-insensitive collision and path sanitization).
+        const s1 = await env.window.openttdStorage.importSave('../../city.sav', makeFakeSave('OTTS', 'v1-bytes'));
+        assert.equal(s1.ok, true);
+        assert.equal(s1.filename, 'city_imported_1.sav');
+        const s2 = await env.window.openttdStorage.importSave('city\u0007.sav', makeFakeSave('OTTS', 'v2-bytes'));
+        assert.equal(s2.ok, true);
+        assert.equal(s2.filename, 'city_imported_2.sav');
+        assert.equal(
+            new TextDecoder().decode(memFs.files.get('/home/web_user/.openttd/save/City.sav').bytes),
+            'OTTSorig-data'
+        );
+
+        // Optional metadata warnings (build_id mismatch, sha256 mismatch, newgrfs listed).
+        const metaRes = await env.window.openttdStorage.importSave(
+            'meta_test',
+            makeFakeSave('OTTX', 'meta-ok!'),
+            JSON.stringify({
+                schema: 1,
+                build_id: 'build-other',
+                sha256: '0'.repeat(64),
+                newgrfs: ['grf1', 'grf2'],
+            })
+        );
+        assert.equal(metaRes.ok, true);
+        assert.equal(metaRes.filename, 'meta_test.sav');
+        assert.ok(metaRes.warnings.some((w) => /build_id/i.test(w)));
+        assert.ok(metaRes.warnings.some((w) => /sha-256/i.test(w)));
+        assert.ok(metaRes.warnings.some((w) => /2 NewGRF/i.test(w)));
+
+        // L3: null-prototype schema object never throws TypeError.
+        const nullProtoMeta = { __proto__: null, schema: Object.create(null) };
+        const nullProtoRes = await env.window.openttdStorage.importSave('nullproto.sav', makeFakeSave('OTTS', 'np-bytes'), nullProtoMeta);
+        assert.equal(nullProtoRes.ok, true);
+        assert.ok(nullProtoRes.warnings.some((w) => /\[non-primitive\]/.test(w)));
+
+        // Malformed metadata JSON warns without blocking import.
+        const badMeta = await env.window.openttdStorage.importSave('badmeta.sav', makeFakeSave('OTTZ', 'm-bytes!'), '{nope');
+        assert.equal(badMeta.ok, true);
+        assert.ok(badMeta.warnings.some((w) => /metadata json/i.test(w)));
+
+        // syncfs failure rolls back (unlinks) newly written file and leaves existing saves intact.
+        failNextSync = true;
+        const rollback = await env.window.openttdStorage.importSave('rollback.sav', makeFakeSave('OTTS', 'rb-bytes'));
+        assert.equal(rollback.ok, false);
+        assert.match(rollback.error, /IDB write failed/);
+        assert.equal(memFs.files.has('/home/web_user/.openttd/save/rollback.sav'), false);
+        assert.equal(memFs.files.has('/home/web_user/.openttd/save/City.sav'), true);
+
+        // Insufficient quota rejected cleanly without touching MEMFS (including quota === 0 for L3).
+        for (const est of [
+            { usage: 900000, quota: 1000000 },
+            { usage: 0, quota: 0 },
+        ]) {
+            const tightEnv = loadPreJs({
+                memFs: createMockMemFs(),
+                navigatorImpl: {
+                    locks: createMockLockManager(),
+                    storage: {
+                        estimate: async () => est,
+                    },
+                },
+            });
+            tightEnv.runPreRun();
+            tightEnv.syncfsCalls[0].finish(null);
+            const quotaRes = await tightEnv.window.openttdStorage.importSave('big.sav', makeFakeSave('OTTS', 'tiny-ok!'));
+            assert.equal(quotaRes.ok, false, JSON.stringify(est));
+            assert.match(quotaRes.error, /quota/i, JSON.stringify(est));
+        }
+
+        // Refuses when tabLocked or loadFailed.
+        env.window.openttd_fs_tab_locked = true;
+        const lockedRes = await env.window.openttdStorage.importSave('locked.sav', makeFakeSave('OTTS', 'l-bytes!'));
+        assert.equal(lockedRes.ok, false);
+        assert.match(lockedRes.error, /lock|read-only/i);
+        assert.equal(memFs.files.has('/home/web_user/.openttd/save/locked.sav'), false);
+
+        env.window.openttd_fs_tab_locked = false;
+        env.window.openttd_fs_load_failed = true;
+        const failedRes = await env.window.openttdStorage.importSave('failed.sav', makeFakeSave('OTTS', 'f-bytes!'));
+        assert.equal(failedRes.ok, false);
+        assert.match(failedRes.error, /load failed/i);
+        assert.equal(memFs.files.has('/home/web_user/.openttd/save/failed.sav'), false);
+    });
+
+    test('H3, H4, M3, M4: import gating, symlink rejection, exclusive create, sync rollback ordering, and export size cap', async () => {
+        // H3: importSave waits for initial FS.syncfs(true) even when writer lock is already held.
+        const memH3 = createMockMemFs();
+        const envH3 = loadPreJs({ memFs: memH3 });
+        envH3.runPreRun();
+        const pendingImport = envH3.window.openttdStorage.importSave('early.sav', makeFakeSave('OTTS', 'early-ok'));
+        await new Promise((r) => setImmediate(r));
+        assert.equal(memH3.files.size, 0);
+        // Existing save discovered during initial syncfs(true) must NOT be overwritten!
+        memH3.FS.writeFile('/home/web_user/.openttd/save/early.sav', makeFakeSave('OTTS', 'pre-existing'));
+        envH3.syncfsCalls[0].finish(null);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(envH3.syncfsCalls.length, 2);
+        envH3.syncfsCalls[1].finish(null);
+        const h3Res = await pendingImport;
+        assert.equal(h3Res.ok, true);
+        assert.equal(h3Res.filename, 'early_imported_1.sav');
+        assert.equal(new TextDecoder().decode(memH3.files.get('/home/web_user/.openttd/save/early.sav').bytes), 'OTTSpre-existing');
+
+        // H4: Rejects symlinked .openttd, save, and autosave directories.
+        for (const linkPath of [
+            '/home/web_user/.openttd',
+            '/home/web_user/.openttd/save',
+            '/home/web_user/.openttd/save/autosave',
+        ]) {
+            const memLink = createMockMemFs({}, new Set([linkPath]));
+            const envLink = loadPreJs({ memFs: memLink });
+            envLink.runPreRun();
+            envLink.syncfsCalls[0].finish(null);
+            assert.deepEqual(Array.from(envLink.window.openttdStorage.listSaves()), [], linkPath);
+            const impLink = await envLink.window.openttdStorage.importSave('x.sav', makeFakeSave('OTTS', 'safe-ok!'));
+            assert.equal(impLink.ok, false, linkPath);
+            assert.match(impLink.error, /symlink/i, linkPath);
+        }
+
+        // H4: Non-ENOENT readdir error aborts slot allocation immediately instead of treating dir as empty.
+        const memErr = createMockMemFs({
+            '/home/web_user/.openttd/save/exist.sav': { bytes: makeFakeSave('OTTS', 'keep-me!') },
+        });
+        const origReaddir = memErr.FS.readdir;
+        memErr.FS.readdir = (p) => {
+            if (p === '/home/web_user/.openttd/save') {
+                const eio = new Error('EIO');
+                eio.code = 'EIO';
+                eio.errno = 29;
+                throw eio;
+            }
+            return origReaddir(p);
+        };
+        const envErr = loadPreJs({ memFs: memErr });
+        envErr.runPreRun();
+        envErr.syncfsCalls[0].finish(null);
+        const readdirFailRes = await envErr.window.openttdStorage.importSave('exist.sav', makeFakeSave('OTTS', 'new-data'));
+        assert.equal(readdirFailRes.ok, false);
+        assert.match(readdirFailRes.error, /EIO/);
+        assert.equal(new TextDecoder().decode(memErr.files.get('/home/web_user/.openttd/save/exist.sav').bytes), 'OTTSkeep-me!');
+
+        // H4: Non-ENOENT lstat error during slot check aborts immediately.
+        const memStatErr = createMockMemFs();
+        const origLstatErr = memStatErr.FS.lstat;
+        memStatErr.FS.lstat = (p) => {
+            if (p === '/home/web_user/.openttd/save/staterr.sav') {
+                const eacces = new Error('EACCES');
+                eacces.code = 'EACCES';
+                eacces.errno = 2;
+                throw eacces;
+            }
+            return origLstatErr(p);
+        };
+        const envStatErr = loadPreJs({ memFs: memStatErr });
+        envStatErr.runPreRun();
+        envStatErr.syncfsCalls[0].finish(null);
+        const statErrRes = await envStatErr.window.openttdStorage.importSave('staterr.sav', makeFakeSave('OTTS', 'new-data'));
+        assert.equal(statErrRes.ok, false);
+        assert.match(statErrRes.error, /EACCES/);
+
+        // H4: If FS.write throws after exclusive open('wx') succeeded, created file IS unlinked cleanly.
+        const memPartial = createMockMemFs();
+        memPartial.FS.write = () => { throw new Error('ENOSPC write'); };
+        const envPartial = loadPreJs({ memFs: memPartial });
+        envPartial.runPreRun();
+        envPartial.syncfsCalls[0].finish(null);
+        const partialRes = await envPartial.window.openttdStorage.importSave('partial.sav', makeFakeSave('OTTS', 'part-ok!'));
+        assert.equal(partialRes.ok, false);
+        assert.match(partialRes.error, /ENOSPC write/);
+        assert.equal(memPartial.files.has('/home/web_user/.openttd/save/partial.sav'), false);
+
+        // H4: Exclusive open (O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW) retries on EEXIST without touching existing save and never unlinks unowned file.
+        const memRace = createMockMemFs();
+        const origOpen = memRace.FS.open;
+        let injectedRace = false;
+        memRace.FS.open = (p, flags, mode) => {
+            if (typeof flags === 'number' && (flags & 192) === 192 && p === '/home/web_user/.openttd/save/race.sav' && !injectedRace) {
+                injectedRace = true;
+                memRace.files.set(p, { bytes: makeFakeSave('OTTS', 'victim!!'), mtime: new Date() });
+                const err = new Error('EEXIST');
+                err.code = 'EEXIST';
+                err.errno = 20;
+                throw err;
+            }
+            return origOpen(p, flags, mode);
+        };
+        const envRace = loadPreJs({
+            memFs: memRace,
+            syncfsImpl: (call, idx) => { if (idx > 0) call.finish(null); },
+        });
+        envRace.runPreRun();
+        envRace.syncfsCalls[0].finish(null);
+        const raceRes = await envRace.window.openttdStorage.importSave('race.sav', makeFakeSave('OTTS', 'winner!!'));
+        assert.equal(raceRes.ok, true);
+        assert.equal(raceRes.filename, 'race_imported_1.sav');
+        assert.equal(new TextDecoder().decode(memRace.files.get('/home/web_user/.openttd/save/race.sav').bytes), 'OTTSvictim!!');
+
+        // M3: Rollback unlinks BEFORE queued follow-up FS.syncfs(false) starts, and surfaces unlink error.
+        const memM3 = createMockMemFs();
+        let fileExistedWhenFollowUpStarted = null;
+        const envM3 = loadPreJs({
+            memFs: memM3,
+            syncfsImpl: (_call, idx) => {
+                if (idx === 2) {
+                    fileExistedWhenFollowUpStarted = memM3.files.has('/home/web_user/.openttd/save/bad_m3.sav');
+                }
+            },
+        });
+        envM3.runPreRun();
+        envM3.syncfsCalls[0].finish(null);
+        const m3Import = envM3.window.openttdStorage.importSave('bad_m3.sav', makeFakeSave('OTTS', 'm3-bytes'));
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(envM3.syncfsCalls.length, 2);
+        // Queue a follow-up flush before failing the import's flush.
+        envM3.window.openttd_syncfs(() => {});
+        envM3.syncfsCalls[1].finish(new Error('write boom'));
+        assert.equal(fileExistedWhenFollowUpStarted, false);
+        assert.equal(envM3.syncfsCalls.length, 3);
+        envM3.syncfsCalls[2].finish(null);
+        const m3Res = await m3Import;
+        assert.equal(m3Res.ok, false);
+        assert.match(m3Res.error, /write boom/);
+
+        // M3: Rollback unlink failure is surfaced in the returned error.
+        const memUnlinkFail = createMockMemFs();
+        memUnlinkFail.FS.unlink = () => { throw new Error('EPERM unlink'); };
+        const envUnlinkFail = loadPreJs({
+            memFs: memUnlinkFail,
+            syncfsImpl: (call, idx) => { if (idx > 0) call.finish(new Error('sync boom')); },
+        });
+        envUnlinkFail.runPreRun();
+        envUnlinkFail.syncfsCalls[0].finish(null);
+        const ulRes = await envUnlinkFail.window.openttdStorage.importSave('ul.sav', makeFakeSave('OTTS', 'ul-bytes'));
+        assert.equal(ulRes.ok, false);
+        assert.match(ulRes.error, /sync boom/);
+        assert.match(ulRes.error, /EPERM unlink/);
+
+        // M4: exportSave checks stat size > 128 MiB BEFORE calling FS.readFile().
+        let readFileCalled = false;
+        const memHuge = createMockMemFs({
+            '/home/web_user/.openttd/save/huge.sav': { bytes: makeFakeSave('OTTS', 'stub-123') },
+        });
+        const origStat = memHuge.FS.stat;
+        memHuge.FS.stat = (p) => (p.endsWith('huge.sav') ? { ...origStat(p), size: 128 * 1024 * 1024 + 1 } : origStat(p));
+        memHuge.FS.lstat = memHuge.FS.stat;
+        memHuge.FS.readFile = () => { readFileCalled = true; throw new Error('should not be called'); };
+        const envHuge = loadPreJs({ memFs: memHuge });
+        envHuge.runPreRun();
+        envHuge.syncfsCalls[0].finish(null);
+        await assert.rejects(
+            () => envHuge.window.openttdStorage.exportSave('/home/web_user/.openttd/save/huge.sav'),
+            /128 MiB/
+        );
+        assert.equal(readFileCalled, false);
+    });
+});
+
+describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Phase C3)', () => {
+    function makeFetchResponse(body, { status = 200, contentType = 'application/octet-stream' } = {}) {
+        const bytes = body instanceof Uint8Array
+            ? body.slice()
+            : new TextEncoder().encode(String(body));
+        return {
+            status,
+            ok: status >= 200 && status < 300,
+            headers: {
+                get: (k) => (String(k).toLowerCase() === 'content-type' ? contentType : null),
+            },
+            json: async () => JSON.parse(new TextDecoder('utf-8').decode(bytes)),
+            arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+    }
+
+    async function waitForRunDep(env, depName, expectedCount = 0, timeoutMs = 2000) {
+        const deadline = Date.now() + timeoutMs;
+        while (env.runDeps.get(depName) !== expectedCount) {
+            if (Date.now() > deadline) {
+                assert.fail(`Timed out waiting for runDependency "${depName}" to reach ${expectedCount} (got ${env.runDeps.get(depName)})`);
+            }
+            await new Promise((r) => setImmediate(r));
+        }
+    }
+
+    test('M7: separates hasPersistentBaseset (verified .obg/.tar in IDBFS) from volatile MEMFS hasLocalBaseset', () => {
+        // Volatile MEMFS counts for hasLocalBaseset only, NOT hasPersistentBaseset!
+        const mem1 = createMockMemFs({
+            '/baseset/opengfx-7.1.tar': { bytes: new Uint8Array([1, 2, 3]) },
+        });
+        const env1 = loadPreJs({ memFs: mem1 });
+        env1.runPreRun();
+        env1.syncfsCalls[0].finish(null);
+        assert.equal(env1.window.openttdStorage.hasLocalBaseset(), true);
+        assert.equal(env1.window.openttdStorage.hasPersistentBaseset(), false);
+
+        // Verified standalone .obg in IDBFS counts for both.
+        const mem2 = createMockMemFs(makeGraphicsDir('/home/web_user/.openttd/content_download/baseset/opengfx-7.1'));
+        const env2 = loadPreJs({ memFs: mem2 });
+        env2.runPreRun();
+        env2.syncfsCalls[0].finish(null);
+        assert.equal(env2.window.openttdStorage.hasPersistentBaseset(), true);
+        assert.equal(env2.window.openttdStorage.hasLocalBaseset(), true);
+
+        // Verified POSIX ustar .tar containing a valid .obg counts for both.
+        const validTar = makeUstarTarBytes([
+            { name: 'opengfx-7.1/readme.txt', bytes: 'hello' },
+            ...makeGraphicsTarEntries('opengfx-7.1'),
+        ]);
+        const mem3 = createMockMemFs({
+            '/home/web_user/.openttd/baseset/custom.tar': { bytes: validTar },
+        });
+        const env3 = loadPreJs({ memFs: mem3 });
+        env3.runPreRun();
+        env3.syncfsCalls[0].finish(null);
+        assert.equal(env3.window.openttdStorage.hasPersistentBaseset(), true);
+        assert.equal(env3.window.openttdStorage.hasLocalBaseset(), true);
+
+        // Empty, garbage .obg, non-ustar .tar, tar without .obg, tar with garbage .obg, and symlinks all return false.
+        const invalidCases = [
+            { '/baseset/opengfx-7.1.tar': { bytes: new Uint8Array(0) } },
+            { '/home/web_user/.openttd/baseset/stub.obg': { bytes: new Uint8Array([1]) } },
+            { '/home/web_user/.openttd/baseset/bad.tar': { bytes: new Uint8Array(1024).fill(65) } },
+            { '/home/web_user/.openttd/baseset/no_obg.tar': { bytes: makeUstarTarBytes([{ name: 'readme.txt', bytes: 'hi' }]) } },
+            { '/home/web_user/.openttd/baseset/bad_obg.tar': { bytes: makeUstarTarBytes([{ name: 'fake.obg', bytes: 'not-ini' }]) } },
+            { '/home/web_user/.openttd/baseset/readme.txt': { bytes: new Uint8Array([1, 2]) } },
+        ];
+        for (const files of invalidCases) {
+            const mem = createMockMemFs(files, new Set(['/home/web_user/.openttd/baseset/link.tar']));
+            const env = loadPreJs({ memFs: mem });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false, Object.keys(files).join(','));
+            assert.equal(env.window.openttdStorage.hasLocalBaseset(), false, Object.keys(files).join(','));
+        }
+
+        // Minimal mock FS without stat/readdir returns false cleanly.
+        const envMin = loadPreJs();
+        envMin.runPreRun();
+        envMin.syncfsCalls[0].finish(null);
+        assert.equal(envMin.window.openttdStorage.hasPersistentBaseset(), false);
+        assert.equal(envMin.window.openttdStorage.hasLocalBaseset(), false);
+    });
+
+    test('hydrates OpenGFX from build-manifest.json into MEMFS, sets buildId, verifies SHA-256, and never writes IDBFS', async () => {
+        const tarBytes = new TextEncoder().encode('valid-opengfx-tar-payload');
+        const digest = await webcrypto.subtle.digest('SHA-256', tarBytes);
+        const tarSha = Buffer.from(digest).toString('hex');
+        const fetchedUrls = [];
+        const memFs = createMockMemFs();
+        const statuses = [];
+
+        const env = loadPreJs({
+            memFs,
+            cryptoImpl: webcrypto,
+            onSyncFsStatus: (st) => statuses.push({ ...st }),
+            fetchImpl: async (url) => {
+                fetchedUrls.push(url);
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        schema: 1,
+                        build_id: 'manifest-build-99',
+                        baseset: {
+                            id: 'opengfx-7.1',
+                            path: 'baseset/opengfx-7.1.tar',
+                            size_bytes: tarBytes.byteLength,
+                            sha256: tarSha,
+                        },
+                    }), { contentType: 'application/json' });
+                }
+                if (url === './baseset/opengfx-7.1.tar') {
+                    return makeFetchResponse(tarBytes);
+                }
+                return makeFetchResponse('nope', { status: 404 });
+            },
+        });
+
+        env.runPreRun();
+        assert.equal(env.runDeps.get('baseset-hydrate'), 1);
+        assert.equal(fetchedUrls.length, 0); // Must wait until initial FS.syncfs(true) finishes.
+
+        env.syncfsCalls[0].finish(null);
+        await waitForRunDep(env, 'baseset-hydrate', 0);
+
+        assert.equal(env.runDeps.get('baseset-hydrate'), 0);
+        assert.deepEqual(fetchedUrls, ['./build-manifest.json', './baseset/opengfx-7.1.tar']);
+        assert.equal(env.window.OPENTTD_BUILD_ID, 'manifest-build-99');
+        assert.equal(env.window.openttdStorage.getStatus().buildId, 'manifest-build-99');
+        assert.equal(memFs.files.has('/baseset/opengfx-7.1.tar'), true);
+        assert.equal(env.window.openttdStorage.hasLocalBaseset(), true);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+        assert.equal(env.syncfsCalls.length, 1); // Zero extra FS.syncfs(false) writes!
+        assert.ok(statuses.length >= 2);
+    });
+
+    test('M5, M6, L6: fails closed on missing/rejecting SHA-256, aborts hung hydration on deadline, rejects unsafe paths and HTML fallback', async () => {
+        // 1. SHA-256 mismatch refuses to write corrupt tar.
+        const memMismatch = createMockMemFs();
+        const envMismatch = loadPreJs({
+            memFs: memMismatch,
+            buildId: 'preset-id',
+            cryptoImpl: webcrypto,
+            fetchImpl: async (url) => {
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        build_id: 'should-not-override',
+                        baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: '0'.repeat(64) },
+                    }), { contentType: 'application/json' });
+                }
+                return makeFetchResponse(new TextEncoder().encode('corrupt-bytes'));
+            },
+        });
+        envMismatch.runPreRun();
+        envMismatch.syncfsCalls[0].finish(null);
+        await waitForRunDep(envMismatch, 'baseset-hydrate', 0);
+        assert.equal(envMismatch.window.OPENTTD_BUILD_ID, 'preset-id');
+        assert.equal(memMismatch.files.has('/baseset/opengfx-7.1.tar'), false);
+        assert.ok(envMismatch.logs.error.length >= 1);
+
+        // 2. M6: When sha256 is specified and crypto.subtle is unavailable OR rejects, fail closed!
+        const memNoCrypto = createMockMemFs();
+        const envNoCrypto = loadPreJs({
+            memFs: memNoCrypto,
+            fetchImpl: async (url) => {
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        build_id: 'b',
+                        baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: 'a'.repeat(64) },
+                    }), { contentType: 'application/json' });
+                }
+                return makeFetchResponse(new TextEncoder().encode('unverified-bytes'));
+            },
+        });
+        envNoCrypto.runPreRun();
+        envNoCrypto.syncfsCalls[0].finish(null);
+        await waitForRunDep(envNoCrypto, 'baseset-hydrate', 0);
+        assert.equal(memNoCrypto.files.has('/baseset/opengfx-7.1.tar'), false);
+        assert.ok(envNoCrypto.logs.error.length >= 1);
+
+        const memRejectCrypto = createMockMemFs();
+        const envRejectCrypto = loadPreJs({
+            memFs: memRejectCrypto,
+            cryptoImpl: { subtle: { digest: () => Promise.reject(new Error('digest boom')) } },
+            fetchImpl: async (url) => {
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        build_id: 'b',
+                        baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: 'a'.repeat(64) },
+                    }), { contentType: 'application/json' });
+                }
+                return makeFetchResponse(new TextEncoder().encode('unverified-bytes'));
+            },
+        });
+        envRejectCrypto.runPreRun();
+        envRejectCrypto.syncfsCalls[0].finish(null);
+        await waitForRunDep(envRejectCrypto, 'baseset-hydrate', 0);
+        assert.equal(memRejectCrypto.files.has('/baseset/opengfx-7.1.tar'), false);
+        assert.ok(envRejectCrypto.logs.error.length >= 1);
+
+        // 3. M5: Hung fetch aborts at hydrationTimeoutMs and removes runDependency exactly once.
+        let abortFired = false;
+        const memHung = createMockMemFs();
+        const envHung = loadPreJs({
+            memFs: memHung,
+            hydrationTimeoutMs: 40,
+            fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
+                if (opts && opts.signal) {
+                    opts.signal.addEventListener('abort', () => {
+                        abortFired = true;
+                        reject(new Error('aborted'));
+                    });
+                }
+            }),
+        });
+        envHung.runPreRun();
+        envHung.syncfsCalls[0].finish(null);
+        await waitForRunDep(envHung, 'baseset-hydrate', 0);
+        assert.equal(abortFired, true);
+        assert.equal(memHung.files.has('/baseset/opengfx-7.1.tar'), false);
+
+        // 4. Rejects unsafe manifest baseset paths.
+        for (const badPath of [
+            '../evil.tar',
+            '/baseset/opengfx-7.1.tar',
+            'https://evil.com/baseset/opengfx-7.1.tar',
+            'other/opengfx-7.1.tar',
+            'baseset/a.tar?token=1',
+            'baseset/%2e%2e/evil.tar',
+        ]) {
+            const urls = [];
+            const mem = createMockMemFs();
+            const env = loadPreJs({
+                memFs: mem,
+                fetchImpl: async (url) => {
+                    urls.push(url);
+                    return makeFetchResponse(JSON.stringify({
+                        build_id: 'b',
+                        baseset: { id: 'x', path: badPath },
+                    }), { contentType: 'application/json' });
+                },
+            });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            await waitForRunDep(env, 'baseset-hydrate', 0);
+            assert.deepEqual(urls, ['./build-manifest.json'], badPath);
+            assert.equal(mem.files.has('/baseset/opengfx-7.1.tar'), false, badPath);
+        }
+
+        // 5. Manifest 404 + existing valid IDBFS baseset => does NOT waste a network fetch for default baseset.
+        const urlsWithIdbfs = [];
+        const envIdbfs = loadPreJs({
+            memFs: createMockMemFs({
+                '/home/web_user/.openttd/content_download/baseset/OpenGFX2_Classic-0.9.tar': {
+                    bytes: makeUstarTarBytes(makeGraphicsTarEntries('OpenGFX2')),
+                },
+            }),
+            fetchImpl: async (url) => {
+                urlsWithIdbfs.push(url);
+                return makeFetchResponse('missing', { status: 404 });
+            },
+        });
+        envIdbfs.runPreRun();
+        envIdbfs.syncfsCalls[0].finish(null);
+        await waitForRunDep(envIdbfs, 'baseset-hydrate', 0);
+        assert.deepEqual(urlsWithIdbfs, ['./build-manifest.json']);
+
+        // 6. Manifest 404 + NO IDBFS baseset => tries default URL once and handles offline rejection cleanly.
+        const urlsOffline = [];
+        const envOffline = loadPreJs({
+            memFs: createMockMemFs(),
+            fetchImpl: async (url) => {
+                urlsOffline.push(url);
+                throw new TypeError('Failed to fetch');
+            },
+        });
+        envOffline.runPreRun();
+        envOffline.syncfsCalls[0].finish(null);
+        await waitForRunDep(envOffline, 'baseset-hydrate', 0);
+        assert.deepEqual(urlsOffline, ['./build-manifest.json', './baseset/opengfx-7.1.tar']);
+
+        // 7. Manifest explicitly sets baseset: null => does NOT fetch default URL.
+        const urlsNull = [];
+        const envNull = loadPreJs({
+            memFs: createMockMemFs(),
+            fetchImpl: async (url) => {
+                urlsNull.push(url);
+                return makeFetchResponse(JSON.stringify({ schema: 1, build_id: 'no-gfx', baseset: null }), { contentType: 'application/json' });
+            },
+        });
+        envNull.runPreRun();
+        envNull.syncfsCalls[0].finish(null);
+        await waitForRunDep(envNull, 'baseset-hydrate', 0);
+        assert.deepEqual(urlsNull, ['./build-manifest.json']);
+
+        // 8. Rejects HTML SPA fallback with status 200.
+        const memHtml = createMockMemFs();
+        const envHtml = loadPreJs({
+            memFs: memHtml,
+            fetchImpl: async (url) => {
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        schema: 1,
+                        build_id: 'html-test',
+                        baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', size_bytes: 16, sha256: 'a'.repeat(64) },
+                    }), { contentType: 'application/json' });
+                }
+                return makeFetchResponse('<html>404</html>', { status: 200, contentType: 'text/html; charset=utf-8' });
+            },
+        });
+        envHtml.runPreRun();
+        envHtml.syncfsCalls[0].finish(null);
+        await waitForRunDep(envHtml, 'baseset-hydrate', 0);
+        assert.equal(memHtml.files.has('/baseset/opengfx-7.1.tar'), false);
+    });
+});
+
+describe('os/emscripten/pre.js Round 3 regression gates', () => {
+    const SAVE = '/home/web_user/.openttd/save/race.sav';
+    const BASESET_DIR = '/home/web_user/.openttd/baseset';
+    const PINNED_SHA = '87b287d4e9cad5f04e4f7c78ab6016a50f7a19c3b4c4bd8cc00aa273b15d60be';
+    const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+    function deferredLocks() {
+        const state = { grant: null, released: false };
+        state.navigator = {
+            locks: {
+                request(_name, _opts, cb) {
+                    return new Promise((resolve) => {
+                        state.grant = () => Promise.resolve(cb({ name: 'late' })).then(() => {
+                            state.released = true;
+                            resolve();
+                        });
+                    });
+                },
+            },
+        };
+        return state;
+    }
+
+    async function settle(env) {
+        for (let i = 0; i < 200 && env.runDeps.get('baseset-hydrate') !== 0; i++) await tick(2);
+        assert.equal(env.runDeps.get('baseset-hydrate'), 0);
+    }
+
+    test('H-R2-1: ownership is settled before the initial population and a grant makes the tab writable', async () => {
+        const locks = deferredLocks();
+        const env = loadPreJs({ navigatorImpl: locks.navigator });
+        env.runPreRun();
+        assert.equal(env.syncfsCalls.length, 0);
+        assert.equal(env.runDeps.get('syncfs'), 1);
+
+        locks.grant();
+        await tick();
+        assert.equal(env.syncfsCalls.length, 1);
+        assert.equal(env.syncfsCalls[0].populate, true);
+        assert.equal(env.window.openttd_fs_tab_locked, false);
+        env.syncfsCalls[0].finish(null);
+        env.window.openttd_syncfs(() => {});
+        assert.equal(env.syncfsCalls.length, 2);
+    });
+
+    test('H-R2-1: a grant arriving after population started never makes the snapshot writable', async () => {
+        const locks = deferredLocks();
+        const env = loadPreJs({ navigatorImpl: locks.navigator, lockTimeoutMs: 5 });
+        env.runPreRun();
+        await tick(25);
+        assert.equal(env.syncfsCalls.length, 1);
+        locks.grant();
+        await tick(5);
+        assert.equal(locks.released, true, 'late grant must be released');
+        env.syncfsCalls[0].finish(null);
+        assert.equal(env.window.openttd_fs_tab_locked, true);
+        assert.equal(env.window.openttdStorage.getStatus().lockReason, 'locks_unavailable');
+        let err = null;
+        env.window.openttd_syncfs((e) => { err = e; });
+        assert.ok(err);
+        assert.equal(env.syncfsCalls.length, 1);
+    });
+
+    test('H-R2-2: rollback preserves a native replacement and removes only the untouched import', async () => {
+        const importBytes = makeFakeSave('OTTS', 'payload-original');
+        const sameSize = makeFakeSave('OTTS', 'payload-replaced');
+        const scenarios = [
+            { name: 'same inode, same size, new bytes', replace: (fs2) => fs2.writeFile(SAVE, sameSize), expected: sameSize },
+            {
+                name: 'new inode, identical bytes',
+                replace: (fs2) => { fs2.unlink(SAVE); fs2.writeFile(SAVE, importBytes); },
+                expected: importBytes,
+            },
+            { name: 'untouched', replace: () => {}, expected: null },
+        ];
+        for (const scenario of scenarios) {
+            const mem = createMockMemFs();
+            const env = loadPreJs({ memFs: mem });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            const pending = env.window.openttdStorage.importSave('race.sav', importBytes);
+            for (let i = 0; i < 100 && env.syncfsCalls.length < 2; i++) await tick(2);
+            assert.equal(env.syncfsCalls.length, 2, scenario.name);
+            scenario.replace(mem.FS);
+            env.syncfsCalls[1].finish(new Error('quota'));
+            const res = await pending;
+            assert.equal(res.ok, false, scenario.name);
+            if (scenario.expected) {
+                assert.deepEqual(Array.from(mem.files.get(SAVE).bytes), Array.from(scenario.expected), scenario.name);
+                assert.match(res.error, /replacement file at that path was preserved/, scenario.name);
+            } else {
+                assert.equal(mem.files.has(SAVE), false);
+                assert.doesNotMatch(res.error, /preserved/);
+            }
+        }
+    });
+
+    test('M-R2-4: manifest baseset needs size and sha256, and untrusted responses are refused', async () => {
+        const body = new TextEncoder().encode('tar-bytes');
+        const sha256 = Buffer.from(await webcrypto.subtle.digest('SHA-256', body)).toString('hex');
+        const good = { id: 'x', path: 'baseset/opengfx-7.1.tar', size_bytes: body.byteLength, sha256 };
+        const cases = [
+            { name: 'valid', baseset: good, written: true },
+            { name: 'no sha256', baseset: { ...good, sha256: undefined }, written: false },
+            { name: 'no size', baseset: { ...good, size_bytes: undefined }, written: false },
+            { name: 'redirected', baseset: good, extra: { redirected: true }, written: false },
+            { name: 'foreign url', baseset: good, extra: { url: 'http://localhost/other.tar' }, written: false },
+            { name: 'empty url', baseset: good, extra: { url: '' }, written: false },
+            { name: 'opaque', baseset: good, extra: { type: 'opaque' }, written: false },
+        ];
+        for (const c of cases) {
+            const mem = createMockMemFs();
+            const seenOpts = [];
+            const env = loadPreJs({
+                memFs: mem,
+                cryptoImpl: webcrypto,
+                fetchImpl: async (url, opts) => {
+                    seenOpts.push(opts);
+                    if (url === './build-manifest.json') {
+                        const manifest = JSON.stringify({ build_id: 'm', baseset: c.baseset });
+                        return { status: 200, headers: { get: () => 'application/json' }, json: async () => JSON.parse(manifest) };
+                    }
+                    return {
+                        status: 200,
+                        headers: { get: () => 'application/x-tar' },
+                        arrayBuffer: async () => body.slice().buffer,
+                        ...c.extra,
+                    };
+                },
+            });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            await settle(env);
+            assert.equal(mem.files.has('/baseset/opengfx-7.1.tar'), c.written, c.name);
+            for (const opts of seenOpts) {
+                assert.equal(opts.redirect, 'error');
+                assert.equal(opts.credentials, 'same-origin');
+            }
+        }
+    });
+
+    test('M-R2-4: default fallback is bound to the pinned OpenGFX 7.1 size and digest', async () => {
+        const pinnedCrypto = { subtle: { digest: async () => Uint8Array.from(Buffer.from(PINNED_SHA, 'hex')).buffer } };
+        const cases = [
+            { name: 'pinned size and digest', size: 5335040, cryptoImpl: pinnedCrypto, written: true },
+            { name: 'wrong size', size: 5335039, cryptoImpl: pinnedCrypto, written: false },
+            { name: 'wrong digest', size: 5335040, cryptoImpl: webcrypto, written: false },
+            { name: 'no crypto', size: 5335040, cryptoImpl: {}, written: false },
+        ];
+        for (const c of cases) {
+            const mem = createMockMemFs();
+            const env = loadPreJs({
+                memFs: mem,
+                cryptoImpl: c.cryptoImpl,
+                fetchImpl: async (url) => (url === './build-manifest.json'
+                    ? { status: 404, headers: { get: () => 'text/plain' } }
+                    : { status: 200, headers: { get: () => 'application/x-tar' }, arrayBuffer: async () => new ArrayBuffer(c.size) }),
+            });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            await settle(env);
+            assert.equal(mem.files.has('/baseset/opengfx-7.1.tar'), c.written, c.name);
+        }
+    });
+
+    test('M-R2-5: incomplete .obg/.tar graphics sets are never reported as persistent', () => {
+        const noMd5 = new TextDecoder().decode(makeObgBytes()).split('[md5s]')[0];
+        const cases = {
+            'missing grf': makeGraphicsDir(BASESET_DIR, { omit: ['ogfx_extra.grf'] }),
+            'empty grf': makeGraphicsDir(BASESET_DIR, { empty: ['ogfx_base.grf'] }),
+            'missing md5s': { ...makeGraphicsDir(BASESET_DIR), [`${BASESET_DIR}/opengfx.obg`]: noMd5 },
+            'tar missing grf': {
+                [`${BASESET_DIR}/a.tar`]: { bytes: makeUstarTarBytes(makeGraphicsTarEntries('a', { omit: ['ogfx_logos.grf'] })) },
+            },
+        };
+        for (const [name, files] of Object.entries(cases)) {
+            const env = loadPreJs({ memFs: createMockMemFs(files) });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false, name);
+        }
+    });
+
+    test('M-R2-5: graphics count only after IDBFS confirms them', () => {
+        const mem = createMockMemFs();
+        const env = loadPreJs({ memFs: mem });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        for (const [file, entry] of Object.entries(makeGraphicsDir(BASESET_DIR))) {
+            mem.FS.writeFile(file, entry.bytes);
+        }
+        mem.dirs.add('/home/web_user/.openttd');
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false, 'unflushed');
+
+        env.window.openttd_syncfs(() => {});
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false, 'in flight');
+        env.syncfsCalls[1].finish(new Error('quota'));
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false, 'failed flush');
+
+        env.window.openttd_syncfs(() => {});
+        env.syncfsCalls[2].finish(null);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), true);
+    });
+
+    test('L-R2-4: lockReason distinguishes other tab, unavailable locks, release, and bfcache', async () => {
+        const reason = (env) => env.window.openttdStorage.getStatus().lockReason;
+        const denied = loadPreJs({ navigatorImpl: { locks: { request: (_n, _o, cb) => Promise.resolve(cb(null)) } } });
+        denied.runPreRun();
+        assert.equal(reason(denied), 'other_tab');
+
+        const missing = loadPreJs({ navigatorImpl: {} });
+        missing.runPreRun();
+        assert.equal(reason(missing), 'locks_unavailable');
+
+        const owner = loadPreJs();
+        owner.runPreRun();
+        owner.syncfsCalls[0].finish(null);
+        assert.equal(reason(owner), null);
+        owner.dispatchWindowEvent('pagehide');
+        assert.equal(reason(owner), 'released');
+        owner.dispatchWindowEvent('pageshow', { persisted: true });
+        assert.equal(reason(owner), 'bfcache');
+    });
+});
+
+describe('os/emscripten/pre.js Round 4 import rollback and baseset identity', () => {
+    const SAVE_PATH = '/home/web_user/.openttd/save/r4.sav';
+    const DIR = '/home/web_user/.openttd/baseset';
+    const settleTicks = () => new Promise((r) => setTimeout(r, 10));
+
+    function boot(memFs) {
+        const env = loadPreJs({ memFs });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        return env;
+    }
+
+    test('M-R3-1: caller mutations after importSave() never change what is written or compared', async () => {
+        const mem = createMockMemFs();
+        const env = boot(mem);
+        const bytes = makeFakeSave('OTTS', 'immutable-data');
+        const expected = Array.from(bytes);
+        const pending = env.window.openttdStorage.importSave('r4.sav', bytes);
+        bytes.fill(0);
+        await settleTicks();
+        assert.deepEqual(Array.from(mem.files.get(SAVE_PATH).bytes), expected);
+        env.syncfsCalls[1].finish(new Error('quota'));
+        assert.equal((await pending).ok, false);
+        assert.equal(mem.files.has(SAVE_PATH), false);
+    });
+
+    test('M-R3-1: without a verifiable inode nothing is unlinked', async () => {
+        const mem = createMockMemFs();
+        const lstat = mem.FS.lstat;
+        mem.FS.lstat = mem.FS.stat = (p) => ({ ...lstat(p), ino: undefined });
+        const env = boot(mem);
+        const pending = env.window.openttdStorage.importSave('r4.sav', makeFakeSave('OTTS', 'no-identity'));
+        await settleTicks();
+        env.syncfsCalls[1].finish(new Error('quota'));
+        const res = await pending;
+        assert.match(res.error, /rollback skipped/);
+        assert.equal(mem.files.has(SAVE_PATH), true);
+    });
+
+    test('M-R3-1: the descriptor inode is captured before close and protects a replacement', async () => {
+        const bytes = makeFakeSave('OTTS', 'descriptor-ino');
+        for (const failing of ['close', 'sync']) {
+            const mem = createMockMemFs();
+            const { open, close } = mem.FS;
+            let stream = null;
+            mem.FS.open = (p, flags, mode) => {
+                const fd = open(p, flags, mode);
+                if (p !== SAVE_PATH || typeof flags !== 'number') return fd;
+                stream = { fd, node: { id: mem.files.get(p).ino } };
+                return stream;
+            };
+            const write = mem.FS.write;
+            mem.FS.write = (fd, ...rest) => write(typeof fd === 'object' ? fd.fd : fd, ...rest);
+            const replace = () => {
+                mem.FS.unlink(SAVE_PATH);
+                mem.FS.writeFile(SAVE_PATH, bytes);
+            };
+            mem.FS.close = (fd) => {
+                close(typeof fd === 'object' ? fd.fd : fd);
+                if (fd === stream && failing === 'close') {
+                    replace();
+                    throw new Error('close boom');
+                }
+            };
+            const env = boot(mem);
+            const pending = env.window.openttdStorage.importSave('r4.sav', bytes);
+            await settleTicks();
+            if (failing === 'sync') {
+                replace();
+                env.syncfsCalls[1].finish(new Error('quota'));
+            }
+            const res = await pending;
+            assert.equal(res.ok, false, failing);
+            assert.match(res.error, /preserved/, failing);
+            assert.equal(mem.files.has(SAVE_PATH), true, failing);
+        }
+    });
+
+    test('M-R3-6: six keys must reference six distinct .grf files', () => {
+        const duplicated = new TextDecoder().decode(makeObgBytes()).replace(`extra = ${GRF_NAMES[5]}`, `extra = ${GRF_NAMES[0]}`);
+        const obg = new TextEncoder().encode(duplicated);
+        const tarEntries = makeGraphicsTarEntries('a');
+        tarEntries[0].bytes = obg;
+        for (const files of [
+            { ...makeGraphicsDir(DIR), [`${DIR}/opengfx.obg`]: { bytes: obg } },
+            { [`${DIR}/a.tar`]: { bytes: makeUstarTarBytes(tarEntries) } },
+        ]) {
+            const env = boot(createMockMemFs(files));
+            assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+        }
+    });
+
+    test('M-R3-6: replacing a confirmed baseset reports false until it is flushed', () => {
+        const mem = createMockMemFs(makeGraphicsDir(DIR));
+        const env = boot(mem);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), true);
+        mem.FS.writeFile(`${DIR}/ogfx_base.grf`, new Uint8Array([9, 9, 9, 9]));
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+        env.window.openttd_syncfs(() => {});
+        env.syncfsCalls[1].finish(new Error('quota'));
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+        env.window.openttd_syncfs(() => {});
+        env.syncfsCalls[2].finish(null);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), true);
+        for (const p of Array.from(mem.files.keys())) mem.FS.unlink(p);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+    });
+});
+
+describe('os/emscripten/pre.js Round 5 regression gates', () => {
+    const DIR = '/home/web_user/.openttd/baseset';
+
+    function boot(memFs) {
+        const env = loadPreJs({ memFs });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        return env;
+    }
+
+    test('L-R4-4: a one-byte mid-file change with equal size and mtime is detected', () => {
+        const files = makeGraphicsDir(DIR);
+        files[`${DIR}/ogfx_base.grf`] = { bytes: new Uint8Array(64 * 1024).fill(7) };
+        const mem = createMockMemFs(files);
+        const env = boot(mem);
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), true);
+        mem.files.get(`${DIR}/ogfx_base.grf`).bytes[10000] ^= 1;
+        assert.equal(env.window.openttdStorage.hasPersistentBaseset(), false);
+    });
+
+    test('M-R4-3: case-colliding .grf references and tar members are rejected', () => {
+        const colliding = new TextDecoder().decode(makeObgBytes())
+            .replaceAll(GRF_NAMES[0], 'one.grf')
+            .replaceAll(GRF_NAMES[1], 'ONE.GRF');
+        const obg = new TextEncoder().encode(colliding);
+        const tarEntries = makeGraphicsTarEntries('a');
+        tarEntries[0].bytes = obg;
+        tarEntries.push({ name: 'a/one.grf', bytes: 'grf' }, { name: 'a/ONE.GRF', bytes: 'grf' });
+        for (const files of [
+            { ...makeGraphicsDir(DIR), [`${DIR}/opengfx.obg`]: { bytes: obg }, [`${DIR}/one.grf`]: 'g', [`${DIR}/ONE.GRF`]: 'g' },
+            { [`${DIR}/a.tar`]: { bytes: makeUstarTarBytes(tarEntries) } },
+            { [`${DIR}/a.tar`]: { bytes: makeUstarTarBytes([...makeGraphicsTarEntries('a'), { name: `A/${GRF_NAMES[0]}`, bytes: 'grf' }]) } },
+        ]) {
+            assert.equal(boot(createMockMemFs(files)).window.openttdStorage.hasPersistentBaseset(), false);
+        }
+    });
+
+    test('L-R4-2: importSave validates and snapshots before queueing', async () => {
+        const mem = createMockMemFs();
+        const env = boot(mem);
+        const save = makeFakeSave('OTTS', 'resizable-data');
+        const expected = Array.from(save);
+        const buffer = new ArrayBuffer(save.byteLength, { maxByteLength: 64 });
+        const tracking = new Uint8Array(buffer);
+        tracking.set(save);
+        const pending = env.window.openttdStorage.importSave('r5.sav', tracking);
+        buffer.resize(2);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.deepEqual(Array.from(mem.files.get('/home/web_user/.openttd/save/r5.sav').bytes), expected);
+        env.syncfsCalls[1].finish(null);
+        assert.equal((await pending).ok, true);
+
+        // Rejected input resolves immediately, even while an earlier import is still queued.
+        const blocked = env.window.openttdStorage.importSave('next.sav', makeFakeSave('OTTS', 'blocking'));
+        const short = new ArrayBuffer(2, { maxByteLength: 64 });
+        const late = env.window.openttdStorage.importSave('late.sav', new Uint8Array(short));
+        short.resize(32);
+        assert.match((await late).error, /too small/);
+        await new Promise((r) => setTimeout(r, 10));
+        env.syncfsCalls[2].finish(null);
+        await blocked;
     });
 });
