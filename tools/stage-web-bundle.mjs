@@ -405,8 +405,8 @@ function findBuildMismatch(buildDir, realBuildDir, wasm, commit) {
     if (hash !== commit) {
         return `build was compiled from commit ${hash}, not source commit ${commit}`;
     }
-    if (!wasm.includes(Buffer.from(commit, 'utf8')) || !wasm.includes(Buffer.from(revision, 'utf8'))) {
-        return `openttd.wasm does not embed commit ${commit} and revision "${revision}" (stale binary?)`;
+    if (!wasm.includes(Buffer.from(`${commit}\0`, 'utf8')) || !wasm.includes(Buffer.from(`${revision}\0`, 'utf8'))) {
+        return `openttd.wasm does not embed NUL-terminated commit ${commit} and revision "${revision}" (stale or modified binary?)`;
     }
     return null;
 }

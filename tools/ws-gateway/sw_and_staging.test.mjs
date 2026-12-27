@@ -1395,6 +1395,9 @@ describe('Round 3 service worker regression gates', () => {
         const ok = await sw.sendMessage({ type: 'WARM_CACHE' });
         assert.equal(ok.ok, true);
         assert.equal(ok.basesetReady, true);
+        // Different manifest bytes make a different build: WARM_CACHE keeps it, activate removes it.
+        assert.equal(basesets().length, 2);
+        await sw.dispatchLifecycle('activate');
         assert.equal(basesets().length, 1);
         assert.ok(basesets()[0].endsWith(sha256Hex(newBytes).slice(0, 16)));
     });
@@ -2166,6 +2169,28 @@ describe('Round 5 service worker regression gates', () => {
         assert.equal(absent.engineReady, false);
     });
 
+    test('M-R6-1: WARM_CACHE without a waiting worker keeps older generations of other builds', async () => {
+        for (const [buildId, sameId] of [['b0', false], ['b1', true]]) {
+            const { sw, bundle, engine } = await installed();
+            const other = makeCanonicalBundle({
+                scope: ORIGIN,
+                buildId,
+                manifestMutator: (m) => { m.baseset.sha256 = 'f'.repeat(64); },
+            });
+            const older = `openttd-engine-${bundle.scopeId}-${buildId}-gen-older`;
+            const baseset = `openttd-baseset-${bundle.scopeId}-opengfx-7.1-${'f'.repeat(16)}`;
+            sw.cacheEnv.store.set(older, new Map(Object.entries(
+                makeCompleteEngineCacheEntries(ORIGIN, bundle.scopeId, buildId, other.manifest)
+            )));
+            sw.cacheEnv.store.set(baseset, new Map());
+            assert.equal(Boolean(sw.self.registration.waiting || sw.self.registration.installing), false);
+            assert.equal((await sw.sendMessage({ type: 'WARM_CACHE' })).ok, true);
+            assert.equal(sw.cacheEnv.store.has(older), true, `engine, same id: ${sameId}`);
+            assert.equal(sw.cacheEnv.store.has(baseset), true, `baseset, same id: ${sameId}`);
+            assert.equal(sw.cacheEnv.store.has(engine), false, 'same-build older generation is still cleaned');
+        }
+    });
+
     test('L-R4-6: an exhausted generation counter aborts instead of overflowing', async () => {
         const { sw, engine, bundle } = await installed();
         const markerUrl = ORIGIN + '__openttd_engine_complete__';
@@ -2293,7 +2318,14 @@ describe('Round 5 staging regression gates', () => {
 
             reset();
             fs.writeFileSync(wasmPath, CANONICAL_CONTENTS['openttd.wasm'].bytes);
-            await refuse('stale-wasm', /stale binary/);
+            await refuse('stale-wasm', /stale or modified binary/);
+
+            // A dirty binary's "<revision>-m" must not pass as a prefix match of "<revision>".
+            const revision = '20261227-test-g0123456789';
+            reset();
+            fs.writeFileSync(wasmPath, CANONICAL_CONTENTS['openttd.wasm'].bytes);
+            fs.appendFileSync(wasmPath, `\0${revision}-m\0${COMMIT}\0`);
+            await refuse('dirty-wasm', /NUL-terminated.*stale or modified binary/);
 
             reset();
             fs.renameSync(revPath, revPath + '.real');

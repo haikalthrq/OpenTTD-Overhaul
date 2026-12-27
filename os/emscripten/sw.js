@@ -1092,7 +1092,7 @@ function cleanupSupersededCaches(scopeId, prior, keep, includeOtherBuilds) {
                 doubt.add(name, 'marker read failed (' + describeError(result.error) + ')');
             }
             var marker = result.marker;
-            if (marker && (marker.generationId < keep.generationId ||
+            if (marker && ((!isDifferentBuild(marker, keep) && marker.generationId < keep.generationId) ||
                 (includeOtherBuilds && isDifferentBuild(marker, keep)))) {
                 superseded.push(name);
             }
