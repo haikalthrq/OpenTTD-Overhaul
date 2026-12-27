@@ -992,6 +992,19 @@ Module.preRun.push(function() {
         return true;
     }
 
+    /* Nothing may hide after the end-of-archive block. */
+    function isZeroToEnd(filePath, offset, fileSize) {
+        var chunkSize = 64 * 1024;
+        while (fileSize === null || offset < fileSize) {
+            var chunk = readFileRange(filePath, offset, chunkSize);
+            if (!chunk) return false;
+            if (chunk.byteLength === 0) break;
+            if (!isAllZeroBlock(chunk)) return false;
+            offset += chunk.byteLength;
+        }
+        return true;
+    }
+
     /* Native tar lookup lowercases names (SimplifyFileName, ASCII only). */
     function lowerAscii(value) {
         return value.replace(/[A-Z]+/g, function(run) { return run.toLowerCase(); });
@@ -1082,10 +1095,12 @@ Module.preRun.push(function() {
         var offset = 0;
         var entrySizes = Object.create(null);
         var descriptors = [];
-        for (var h = 0; h < MAX_TAR_HEADERS; h++) {
+        for (var h = 0; ; h++) {
             if (fileSize !== null && offset + 512 > fileSize) break;
             var header = readFileRange(filePath, offset, 512);
-            if (!header || header.byteLength < 512 || isAllZeroBlock(header)) break;
+            if (!header) return false;
+            if (header.byteLength < 512 || isAllZeroBlock(header)) break;
+            if (h >= MAX_TAR_HEADERS) return false;
             var magic = readAsciiZ(header, 257, 6);
             if (magic !== 'ustar' && magic !== 'ustar ') return false;
             if (!hasValidTarChecksum(header)) return false;
@@ -1105,6 +1120,7 @@ Module.preRun.push(function() {
             }
             offset += 512 + Math.ceil(size / 512) * 512;
         }
+        if (!isZeroToEnd(filePath, offset, fileSize)) return false;
         return descriptors.some(function(obg) {
             var dir = obg.name.slice(0, obg.name.lastIndexOf('/') + 1);
             var grfNames = parseObgGrfNames(readFileRange(filePath, obg.offset, obg.size));
@@ -1347,6 +1363,9 @@ Module.preRun.push(function() {
             if (timedOut) return null;
             if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
                 manifestLoaded = true;
+            }
+            // Only a schema 1 manifest is understood; adopt nothing from any other shape.
+            if (manifestLoaded && manifest.schema === 1) {
                 if (typeof manifest.build_id === 'string' && manifest.build_id.trim() !== '') {
                     var hasPresetBuildId =
                         typeof window !== 'undefined' &&

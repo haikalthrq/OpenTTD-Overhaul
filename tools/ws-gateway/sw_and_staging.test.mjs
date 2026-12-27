@@ -32,6 +32,18 @@ function toBytes(body) {
     return new Uint8Array(body);
 }
 
+/* Makes a synthetic build dir look like a compile of `commit`: rev.cpp plus embedded strings. */
+function writeReleaseEvidence(buildDir, commit, { modified = 0, revision = '20261227-test-g0123456789' } = {}) {
+    fs.mkdirSync(path.join(buildDir, 'generated'), { recursive: true });
+    fs.writeFileSync(path.join(buildDir, 'generated/rev.cpp'), [
+        `const char _openttd_revision[] = "${revision}";`,
+        `const char _openttd_revision_hash[] = "${commit}";`,
+        `const uint8_t _openttd_revision_modified = ${modified};`,
+        '',
+    ].join('\n'));
+    fs.appendFileSync(path.join(buildDir, 'openttd.wasm'), `\0${revision}\0${commit}\0`);
+}
+
 function makeMockResponse(body, {
     status = 200,
     type = 'basic',
@@ -1403,6 +1415,7 @@ describe('Round 3 staging regression gates', () => {
             }
             fs.writeFileSync(path.join(buildDir, rel), body);
         }
+        writeReleaseEvidence(buildDir, COMMIT);
         const stage = (name, extra = {}) => stageWebBundle({
             buildDir,
             outDir: path.join(tmp, name),
@@ -1476,7 +1489,8 @@ describe('Round 3 staging regression gates', () => {
             const ids = [
                 await stage('a'),
                 await stage('b', { opengfx: tar, allowCustomOpengfx: true }),
-                await stage('c', { sourceCommit: 'c'.repeat(40) }),
+                // Same artifacts under another commit: only reachable as a development build.
+                await stage('c', { sourceCommit: 'c'.repeat(40), allowDirty: true }),
             ].map((r) => r.manifest.build_id);
             assert.equal(new Set(ids).size, 3);
         } finally {
@@ -1754,6 +1768,7 @@ describe('Round 4 staging regression gates', () => {
         }
         fs.copyFileSync(path.join(REPO_ROOT, 'os/emscripten/THIRD_PARTY_NOTICES.txt'), path.join(buildDir, 'THIRD_PARTY_NOTICES.txt'));
         fs.writeFileSync(path.join(buildDir, 'sw.js'), SW_SOURCE);
+        writeReleaseEvidence(buildDir, COMMIT);
         const stage = (name, extra = {}) => stageWebBundle({
             buildDir,
             outDir: path.join(tmp, name),
@@ -2015,6 +2030,142 @@ describe('Round 5 service worker regression gates', () => {
         }
     });
 
+    const MARKER = ORIGIN + '__openttd_engine_complete__';
+    const MANIFEST = ORIGIN + 'build-manifest.json';
+
+    /* Adds another worker's complete generation (and its baseset) plus an unreferenced baseset. */
+    function addWaitingWorker(env) {
+        const { sw, bundle } = env;
+        const other = makeCanonicalBundle({
+            scope: ORIGIN,
+            buildId: 'b2',
+            manifestMutator: (m) => { m.baseset.sha256 = 'f'.repeat(64); },
+        });
+        const engine = `openttd-engine-${bundle.scopeId}-b2-gen-waiting`;
+        const baseset = `openttd-baseset-${bundle.scopeId}-opengfx-7.1-${'f'.repeat(16)}`;
+        const stale = `openttd-baseset-${bundle.scopeId}-opengfx-7.0-stale`;
+        sw.cacheEnv.store.set(engine, new Map(Object.entries(
+            makeCompleteEngineCacheEntries(ORIGIN, bundle.scopeId, 'b2', other.manifest)
+        )));
+        sw.cacheEnv.store.set(baseset, new Map());
+        sw.cacheEnv.store.set(stale, new Map());
+        sw.self.registration.waiting = {};
+        return { engine, baseset, stale, other };
+    }
+
+    test('M-R5-1: a transient marker read error preserves the waiting worker and all basesets', async () => {
+        // Reads of the waiting marker during activate: resolve, first pass, ownership, baseset scan.
+        for (const failingRead of [2, 3, 4]) {
+            const fail = { cacheName: null, reads: 0 };
+            const env = await installed({
+                onMatch: async ({ cacheName, key }) => {
+                    if (cacheName === fail.cacheName && key === MARKER && ++fail.reads === failingRead) {
+                        throw new Error('transient');
+                    }
+                },
+            });
+            const waiting = addWaitingWorker(env);
+            fail.cacheName = waiting.engine;
+            await env.sw.dispatchLifecycle('activate');
+            assert.ok(fail.reads >= failingRead, `read ${failingRead} never happened`);
+            for (const name of [waiting.engine, waiting.baseset, waiting.stale]) {
+                assert.equal(env.sw.cacheEnv.store.has(name), true, `${failingRead} ${name}`);
+            }
+        }
+    });
+
+    test('M-R5-1: a deferred cleanup is reported as a warning', async () => {
+        const fail = { cacheName: null, reads: 0 };
+        const env = await installed({
+            onMatch: async ({ cacheName, key }) => {
+                if (cacheName === fail.cacheName && key === MARKER && ++fail.reads === 2) throw new Error('transient');
+            },
+        });
+        const waiting = addWaitingWorker(env);
+        fail.cacheName = waiting.engine;
+        const res = await env.sw.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(res.ok, true);
+        assert.match(res.cleanupWarning, /deferred.*transient/);
+        assert.equal(env.sw.cacheEnv.store.has(waiting.engine), true);
+        assert.equal(env.sw.cacheEnv.store.has(waiting.stale), true);
+    });
+
+    test('M-R5-1: a manifest that disagrees with its marker digest preserves every baseset', async () => {
+        const env = await installed();
+        const waiting = addWaitingWorker(env);
+        const altered = { ...waiting.other.manifest, baseset: null };
+        env.sw.cacheEnv.store.get(waiting.engine).set(MANIFEST, makeMockResponse(JSON.stringify(altered), {
+            headers: { 'content-type': 'application/json' },
+            url: MANIFEST,
+        }));
+        const res = await env.sw.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(res.ok, true);
+        assert.match(res.cleanupWarning, /does not match its marker/);
+        for (const name of [waiting.engine, waiting.baseset, waiting.stale]) {
+            assert.equal(env.sw.cacheEnv.store.has(name), true, name);
+        }
+    });
+
+    test('M-R5-1: rollback keeps a shared baseset when another manifest is unreadable', async () => {
+        let failMarkerWrite = false;
+        const env = await installed({
+            onPut: async ({ key }) => {
+                if (failMarkerWrite && key === MARKER) throw new Error('quota');
+            },
+        });
+        env.sw.cacheEnv.store.delete(env.baseset);
+        env.sw.cacheEnv.store.get(env.engine).delete(MANIFEST);
+        failMarkerWrite = true;
+        const res = await env.sw.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(res.ok, false);
+        assert.match(res.error, /quota/);
+        assert.equal(env.sw.cacheEnv.store.has(env.baseset), true);
+    });
+
+    test('L-R5-1: data after the zero block and more than 4096 headers are rejected', async () => {
+        const names = GRF_KEYS.map((key) => `ogfx_${key}.grf`);
+        const obg = [
+            '[metadata]', 'name = OpenGFX', 'shortname = OGFX', 'version = 7.1', 'description = x',
+            '[files]', ...GRF_KEYS.map((key, i) => `${key} = ${names[i]}`),
+            '[md5s]', ...names.map((n) => `${n} = ${'0'.repeat(32)}`), '',
+        ].join('\n');
+        const members = [['gfx/opengfx.obg', obg], ...names.map((n) => [`gfx/${n}`, 'grf'])];
+        const fill = (total) => makeUstarTar([
+            ...members,
+            ...Array.from({ length: total - members.length }, (_, i) => [`f${i}`, '']),
+        ]);
+        const install = (bytes) => installBundle(bundleWith(TAR_REL, bytes, 'application/x-tar'));
+        const hidden = makeUstarTar([...members, ['gfx/hidden', 'x']]);
+        // Blank the last header so that a nonzero payload follows an all-zero block.
+        hidden.fill(0, hidden.byteLength - 2048, hidden.byteLength - 1536);
+        await assert.rejects(() => install(hidden), /tar structure/);
+        await assert.rejects(() => install(fill(4097)), /tar structure/);
+        await install(fill(4096));
+    });
+
+    test('L-R5-6: a storage read failure is reported, unlike an absent cache', async () => {
+        const fail = { suffix: null };
+        const env = await installed({
+            onMatch: async ({ key }) => {
+                if (fail.suffix && key.endsWith(fail.suffix)) throw new Error('disk read');
+            },
+        });
+        for (const suffix of ['__openttd_engine_complete__', 'build-manifest.json', 'openttd.js', '.tar']) {
+            fail.suffix = suffix;
+            const res = await env.sw.sendMessage({ type: 'GET_OFFLINE_STATUS' });
+            assert.equal(res.ok, false, suffix);
+            assert.equal(res.swActive, true, suffix);
+            assert.equal(res.engineReady, false, suffix);
+            assert.equal(res.basesetReady, false, suffix);
+            assert.match(res.error, /disk read/, suffix);
+        }
+        fail.suffix = null;
+        env.sw.cacheEnv.store.clear();
+        const absent = await env.sw.sendMessage({ type: 'GET_OFFLINE_STATUS' });
+        assert.equal(absent.ok, true);
+        assert.equal(absent.engineReady, false);
+    });
+
     test('L-R4-6: an exhausted generation counter aborts instead of overflowing', async () => {
         const { sw, engine, bundle } = await installed();
         const markerUrl = ORIGIN + '__openttd_engine_complete__';
@@ -2063,6 +2214,7 @@ describe('Round 5 staging regression gates', () => {
         }
         fs.copyFileSync(path.join(REPO_ROOT, 'os/emscripten/THIRD_PARTY_NOTICES.txt'), path.join(buildDir, 'THIRD_PARTY_NOTICES.txt'));
         fs.writeFileSync(path.join(buildDir, 'sw.js'), SW_SOURCE);
+        writeReleaseEvidence(buildDir, COMMIT);
         const stage = (name, extra = {}) => stageWebBundle({
             buildDir, outDir: path.join(tmp, name), sourceCommit: COMMIT, repoRoot, ...extra,
         });
@@ -2112,6 +2264,47 @@ describe('Round 5 staging regression gates', () => {
                 );
             }
             execFileSync(process.execPath, [...cliArgs, '--allow-dirty'], { stdio: 'pipe' });
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('M-R5-2: release staging requires artifacts compiled from the source commit', async () => {
+        const { tmp, buildDir, stage, cleanup } = fixture();
+        const wasmPath = path.join(buildDir, 'openttd.wasm');
+        const revPath = path.join(buildDir, 'generated/rev.cpp');
+        const reset = (commit = COMMIT, options = {}) => {
+            fs.writeFileSync(wasmPath, CANONICAL_CONTENTS['openttd.wasm'].bytes);
+            writeReleaseEvidence(buildDir, commit, options);
+        };
+        const refuse = async (name, pattern, extra = {}) => {
+            await assert.rejects(() => stage(name, extra), pattern, name);
+            assert.equal(fs.existsSync(path.join(tmp, name)), false, name);
+        };
+        try {
+            const ok = await stage('ok');
+            assert.equal('dirty_working_tree' in ok.manifest.corresponding_source, false);
+
+            await refuse('conflict', /not source commit/, { sourceCommit: 'b2'.repeat(20) });
+            reset('b2'.repeat(20));
+            await refuse('stale-dir', /not source commit/);
+            reset(COMMIT, { modified: 2 });
+            await refuse('modified', /_openttd_revision_modified = 2/);
+
+            reset();
+            fs.writeFileSync(wasmPath, CANONICAL_CONTENTS['openttd.wasm'].bytes);
+            await refuse('stale-wasm', /stale binary/);
+
+            reset();
+            fs.renameSync(revPath, revPath + '.real');
+            await refuse('missing', /cannot read generated\/rev\.cpp/);
+            fs.symlinkSync(revPath + '.real', revPath);
+            await refuse('symlink', /symlink/);
+
+            const dev = await stage('dev', { allowDirty: true });
+            assert.equal(dev.manifest.corresponding_source.dirty_working_tree, true);
+            assert.match(dev.sourceWarning, /DEVELOPMENT BUILD.*rev\.cpp/);
+            assert.ok(fs.readFileSync(path.join(tmp, 'dev', 'THIRD_PARTY_NOTICES.txt'), 'utf8').startsWith(BANNER));
         } finally {
             cleanup();
         }

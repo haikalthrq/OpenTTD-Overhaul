@@ -38,6 +38,7 @@ const BUILD_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const NOTICES_REL_PATH = 'THIRD_PARTY_NOTICES.txt';
 const COMMIT_MARKER = '__CORRESPONDING_SOURCE_COMMIT__';
 const URL_MARKER = '__CORRESPONDING_SOURCE_URL__';
+const REV_REL_PATH = 'generated/rev.cpp';
 const SOURCE_REPO_URL = 'https://github.com/haikalthrq/OpenTTD-Overhaul';
 const DIRTY_NOTICE_TAG = '[DEVELOPMENT BUILD — DIRTY WORKING TREE]';
 const COMMIT_REGEX = /^[0-9a-f]{40}$/;
@@ -54,7 +55,7 @@ function usage() {
         '  --build-id <id>          Explicit build identifier (^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, not __DEV__)',
         '  --source-commit <sha>    40-hex commit of the corresponding source (default: git HEAD)',
         '  --source-url <url>       Immutable https source archive URL (default: GitHub archive of the commit)',
-        '  --allow-dirty            Stage from a dirty working tree (local development previews only)',
+        '  --allow-dirty            Allow a dirty tree or unverified build artifacts (local previews only)',
         '  --allow-custom-opengfx   Skip pinned OpenGFX 7.1 SHA-256 check (testing only)',
         '  --help, -h               Show this help message',
     ].join('\n');
@@ -379,6 +380,37 @@ function resolveCorrespondingSource(rawOpts, repoRoot) {
     return { commit, url, warning, dirty };
 }
 
+/* Why the compiled artifacts cannot be tied to `commit`, or null when they can. */
+function findBuildMismatch(buildDir, realBuildDir, wasm, commit) {
+    let text;
+    try {
+        text = readRegularFileNoSymlink(path.join(buildDir, REV_REL_PATH), REV_REL_PATH, realBuildDir)
+            .buffer.toString('utf8');
+    } catch (err) {
+        return `cannot read ${REV_REL_PATH}: ${err.message}`;
+    }
+    const single = (pattern) => {
+        const matches = [...text.matchAll(pattern)];
+        return matches.length === 1 ? matches[0][1] : null;
+    };
+    const revision = single(/^const char _openttd_revision\[\] = "([^"\\\r\n]+)";/gm);
+    const hash = single(/^const char _openttd_revision_hash\[\] = "([0-9a-f]{40})";/gm);
+    const modified = single(/^const uint8_t _openttd_revision_modified = (\d+);/gm);
+    if (revision === null || hash === null || modified === null) {
+        return `${REV_REL_PATH} lacks a single revision string, 40-hex revision hash and modified flag`;
+    }
+    if (Number(modified) !== 0) {
+        return `build was compiled from a modified or unknown tree (_openttd_revision_modified = ${modified})`;
+    }
+    if (hash !== commit) {
+        return `build was compiled from commit ${hash}, not source commit ${commit}`;
+    }
+    if (!wasm.includes(Buffer.from(commit, 'utf8')) || !wasm.includes(Buffer.from(revision, 'utf8'))) {
+        return `openttd.wasm does not embed commit ${commit} and revision "${revision}" (stale binary?)`;
+    }
+    return null;
+}
+
 function stampNotices(info, source) {
     let text = info.buffer.toString('utf8');
     const commitText = source.commit;
@@ -393,8 +425,8 @@ function stampNotices(info, source) {
     }
     if (source.dirty && !text.startsWith(DIRTY_NOTICE_TAG)) {
         text = `${DIRTY_NOTICE_TAG}\n` +
-            'This bundle was staged from uncommitted changes. The commit and archive named below\n' +
-            'are NOT its exact corresponding source. Do not redistribute this bundle.\n\n' +
+            'This bundle was staged from uncommitted changes or unverified build artifacts. The commit and\n' +
+            'archive named below are NOT its exact corresponding source. Do not redistribute this bundle.\n\n' +
             text.replace('for this exact build:', 'for the last commit (NOT an exact match for this build):');
     }
     const buffer = Buffer.from(text, 'utf8');
@@ -602,6 +634,17 @@ export async function stageWebBundle(rawOpts) {
         ? path.resolve(rawOpts.repoRoot)
         : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const source = resolveCorrespondingSource(rawOpts, repoRoot);
+    const mismatch = findBuildMismatch(buildDir, realBuildDir, coreFileData.get('openttd.wasm').buffer, source.commit);
+    if (mismatch !== null) {
+        if (!rawOpts.allowDirty) {
+            throw new Error(
+                `Build artifacts do not correspond to the release source: ${mismatch}. ` +
+                'Rebuild from the committed tree, or pass --allow-dirty for a local development preview.'
+            );
+        }
+        source.dirty = true;
+        source.warning = `DEVELOPMENT BUILD; the source archive is not verified to match this build: ${mismatch}.`;
+    }
     // Stamp before hashing so the manifest describes the staged notices file.
     coreFileData.set(NOTICES_REL_PATH, stampNotices(coreFileData.get(NOTICES_REL_PATH), source));
 

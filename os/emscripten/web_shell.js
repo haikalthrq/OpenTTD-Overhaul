@@ -1106,8 +1106,13 @@
             if (!url) return;
             var commit = source.commit.slice(0, 12);
             link.href = url.href;
-            link.title = 'Source archive for this build (commit ' + commit + ')';
-            link.textContent = 'Source Code (GPLv2, ' + commit + ')';
+            if (source.dirty_working_tree === true) {
+                link.title = 'Development build: base commit ' + commit + ' is not the exact source of this build';
+                link.textContent = 'Base Commit Source (Dev Dirty Build, ' + commit + ')';
+            } else {
+                link.title = 'Source archive for this build (commit ' + commit + ')';
+                link.textContent = 'Source Code (GPLv2, ' + commit + ')';
+            }
         }).catch(function() {
             /* Unstaged or offline without a manifest: keep the repository link. */
         });

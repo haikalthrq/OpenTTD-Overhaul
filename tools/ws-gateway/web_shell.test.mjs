@@ -797,6 +797,22 @@ describe('os/emscripten/web_shell.js Round 3 regression gates', () => {
 });
 
 describe('os/emscripten/web_shell.js Round 5 regression gates', () => {
+    test('L-R5-2: a dirty development build is not labelled as exact source', async () => {
+        const commit = 'a'.repeat(40);
+        const url = `https://example.com/${commit}.tar.gz`;
+        const env = loadWebShell({
+            fetchImpl: async () => ({
+                status: 200,
+                json: async () => ({ corresponding_source: { commit, url, dirty_working_tree: true } }),
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        const link = env.get('source-code-link');
+        assert.equal(link.href, url);
+        assert.match(link.textContent, /^Base Commit Source \(Dev Dirty Build/);
+        assert.match(link.title, /not the exact source/);
+    });
+
     test('M-R4-4: footer link rejects commits embedded in longer mixed-case hex', async () => {
         const commit = 'a'.repeat(40);
         for (const token of [`${commit}A`, `F${commit}`]) {

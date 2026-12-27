@@ -420,9 +420,10 @@ function isValidBasesetTar(bytes) {
     var offset = 0;
     var entrySizes = Object.create(null);
     var descriptors = [];
-    for (var h = 0; h < MAX_TAR_HEADERS && offset + 512 <= bytes.byteLength; h++) {
+    for (var h = 0; offset + 512 <= bytes.byteLength; h++) {
         var header = bytes.subarray(offset, offset + 512);
         if (header.every(function(b) { return b === 0; })) break;
+        if (h >= MAX_TAR_HEADERS) return false;
         var magic = readAsciiZ(header, 257, 6);
         if (magic !== 'ustar' && magic !== 'ustar ') return false;
         if (!hasValidTarChecksum(header)) return false;
@@ -439,6 +440,10 @@ function isValidBasesetTar(bytes) {
             }
         }
         offset += 512 + Math.ceil(size / 512) * 512;
+    }
+    // Nothing may hide after the end-of-archive block.
+    for (var t = offset; t < bytes.byteLength; t++) {
+        if (bytes[t] !== 0) return false;
     }
     return descriptors.some(function(obg) {
         var dir = obg.name.slice(0, obg.name.lastIndexOf('/') + 1);
@@ -822,14 +827,29 @@ function verifyManifestResponse(res, scopeId, expectedSha256, requireStampedMatc
     });
 }
 
-/* anyStampedBuild reads another worker's manifest for cleanup bookkeeping only (never served). */
-function readValidatedCachedManifest(cacheName, scopeId, requiredBuildId, anyStampedBuild) {
+function readValidatedCachedManifest(cacheName, scopeId, requiredBuildId, onStorageError) {
     var manifestUrl = validateStaticAssetPath(MANIFEST_REL_PATH, 'manifest');
-    return matchExisting(cacheName, manifestUrl).then(function(res) {
-        var digest = anyStampedBuild ? null : getStampedManifestDigest();
-        return verifyManifestResponse(res, scopeId, digest, requiredBuildId !== null && !anyStampedBuild);
+    return matchExisting(cacheName, manifestUrl).catch(function(err) {
+        if (onStorageError) onStorageError(err);
+        throw err;
+    }).then(function(res) {
+        return verifyManifestResponse(res, scopeId, getStampedManifestDigest(), requiredBuildId !== null);
     }).then(function(manifest) {
         return requiredBuildId !== null && manifest.buildId !== requiredBuildId ? null : manifest;
+    }).catch(function() {
+        return null;
+    });
+}
+
+/* Reads any worker's manifest for cleanup bookkeeping only (never served). Trusted only when
+ * its bytes match that cache's own completion marker; null means "may reference anything". */
+function readMarkedManifest(cacheName, scopeId, marker) {
+    if (!marker.manifestSha256) return Promise.resolve(null);
+    var manifestUrl = validateStaticAssetPath(MANIFEST_REL_PATH, 'manifest');
+    return matchExisting(cacheName, manifestUrl).then(function(res) {
+        return verifyManifestResponse(res, scopeId, marker.manifestSha256, false);
+    }).then(function(manifest) {
+        return manifest.buildId === marker.buildId ? manifest : null;
     }).catch(function() {
         return null;
     });
@@ -857,15 +877,21 @@ function resolveActiveState() {
         });
     }
 
+    var storageError = null;
+    function noteStorageError(err) {
+        storageError = storageError || err || new Error('unknown storage error');
+    }
+
     return caches.keys().then(function(keys) {
         var engineCandidates = keys.filter(function(k) {
             return k.indexOf(enginePrefix) === 0;
         });
         return Promise.all(engineCandidates.map(function(cacheName) {
             return readVerifiedCompletionMarker(cacheName, scopeId, stamped).then(function(result) {
+                if (result.kind === 'io_error') noteStorageError(result.error);
                 var marker = result.marker;
                 if (!marker) return null;
-                return readValidatedCachedManifest(cacheName, scopeId, marker.buildId).then(function(manifest) {
+                return readValidatedCachedManifest(cacheName, scopeId, marker.buildId, noteStorageError).then(function(manifest) {
                     if (!manifest) return null;
                     return {
                         cacheName: cacheName,
@@ -880,6 +906,7 @@ function resolveActiveState() {
         if (valid.length === 0) {
             return {
                 scopeId: scopeId,
+                storageError: storageError,
                 buildId: stamped || lastResolvedBuildId || 'dev',
                 engineCacheName: null,
                 complete: false,
@@ -911,6 +938,7 @@ function resolveActiveState() {
         var chosen = valid[0];
         return {
             scopeId: scopeId,
+            storageError: storageError,
             buildId: chosen.manifest.buildId,
             manifestSha256: chosen.manifest.sha256,
             engineCacheName: chosen.cacheName,
@@ -963,18 +991,38 @@ function isDifferentBuild(marker, keep) {
     return marker.buildId !== keep.buildId || marker.manifestSha256 !== keep.manifestSha256;
 }
 
+function describeError(err) {
+    return err && err.message ? err.message : String(err);
+}
+
+/* Collects why cleanup had to be deferred. */
+function makeCleanupDoubt() {
+    var reasons = Object.create(null);
+    return {
+        add: function(name, reason) { reasons[name + ': ' + reason] = true; },
+        list: function() { return Object.keys(reasons); },
+    };
+}
+
 /* While a newer worker is installing/waiting, keep the complete generations of other builds
- * (and their basesets): they belong to that worker, not to this one. */
-function findCachesOwnedByPendingWorker(scopeId, engineNames, keep) {
+ * (and their basesets): they belong to that worker, not to this one. Anything that cannot be
+ * read is kept, and recorded in `doubt`. */
+function findCachesOwnedByPendingWorker(scopeId, engineNames, keep, doubt) {
     var owned = [];
     if (!hasPendingWorker()) return Promise.resolve(owned);
     return Promise.all(engineNames.map(function(name) {
         return readVerifiedCompletionMarker(name, scopeId, null).then(function(result) {
+            if (result.kind === 'io_error') {
+                owned.push(name);
+                doubt.add(name, 'marker read failed (' + describeError(result.error) + ')');
+                return undefined;
+            }
             var marker = result.marker;
             if (!marker || !isDifferentBuild(marker, keep)) return undefined;
             owned.push(name);
-            return readValidatedCachedManifest(name, scopeId, marker.buildId, true).then(function(manifest) {
-                if (manifest && manifest.baseset) owned.push(manifest.baseset.cacheName);
+            return readMarkedManifest(name, scopeId, marker).then(function(manifest) {
+                if (!manifest) doubt.add(name, 'cached manifest is unreadable or does not match its marker');
+                else if (manifest.baseset) owned.push(manifest.baseset.cacheName);
             });
         });
     })).then(function() {
@@ -983,21 +1031,29 @@ function findCachesOwnedByPendingWorker(scopeId, engineNames, keep) {
 }
 
 /* Re-scans the scope as it is NOW. Resolves null when no baseset may be deleted (an unmarked
- * candidate exists, or an engine cache appeared mid-scan), else the baseset names in use. */
-function findBasesetsInUse(scopeId) {
+ * candidate, an unreadable marker or manifest, or an engine cache that appeared mid-scan),
+ * else the baseset names in use. */
+function findBasesetsInUse(scopeId, doubt) {
     return listScopeCaches(scopeId).then(function(current) {
         var inUse = [];
-        var unfinished = false;
+        var unsafe = false;
         return Promise.all(current.engine.map(function(name) {
             return readVerifiedCompletionMarker(name, scopeId, null).then(function(result) {
                 if (!result.marker) {
-                    unfinished = true;
+                    unsafe = true;
+                    if (result.kind === 'io_error') {
+                        doubt.add(name, 'marker read failed (' + describeError(result.error) + ')');
+                    }
                     return undefined;
                 }
-                return readValidatedCachedManifest(name, scopeId, result.marker.buildId, true).then(function(manifest) {
-                    // An unreadable manifest may reference any baseset.
-                    if (!manifest) unfinished = true;
-                    else if (manifest.baseset) inUse.push(manifest.baseset.cacheName);
+                return readMarkedManifest(name, scopeId, result.marker).then(function(manifest) {
+                    // An untrusted manifest may reference any baseset.
+                    if (!manifest) {
+                        unsafe = true;
+                        doubt.add(name, 'cached manifest is unreadable or does not match its marker');
+                    } else if (manifest.baseset) {
+                        inUse.push(manifest.baseset.cacheName);
+                    }
                 });
             });
         })).then(function() {
@@ -1006,7 +1062,7 @@ function findBasesetsInUse(scopeId) {
             var appeared = latest.engine.some(function(name) {
                 return current.engine.indexOf(name) === -1;
             });
-            return unfinished || appeared ? null : inUse;
+            return unsafe || appeared ? null : inUse;
         });
     });
 }
@@ -1017,6 +1073,7 @@ function cleanupSupersededCaches(scopeId, prior, keep, includeOtherBuilds) {
     var superseded = [];
     var failures = [];
     var owned = [];
+    var doubt = makeCleanupDoubt();
     function deleteAll(targets) {
         return Promise.all(targets.filter(function(name) {
             return owned.indexOf(name) === -1;
@@ -1024,13 +1081,16 @@ function cleanupSupersededCaches(scopeId, prior, keep, includeOtherBuilds) {
             return Promise.resolve().then(function() {
                 return caches.delete(name);
             }).catch(function(err) {
-                failures.push(name + ': ' + (err && err.message ? err.message : String(err)));
+                failures.push(name + ': ' + describeError(err));
             });
         }));
     }
     return Promise.all(prior.engine.map(function(name) {
         if (name === keep.engineCacheName) return undefined;
         return readVerifiedCompletionMarker(name, scopeId, null).then(function(result) {
+            if (result.kind === 'io_error') {
+                doubt.add(name, 'marker read failed (' + describeError(result.error) + ')');
+            }
             var marker = result.marker;
             if (marker && (marker.generationId < keep.generationId ||
                 (includeOtherBuilds && isDifferentBuild(marker, keep)))) {
@@ -1038,21 +1098,27 @@ function cleanupSupersededCaches(scopeId, prior, keep, includeOtherBuilds) {
             }
         });
     })).then(function() {
-        return findCachesOwnedByPendingWorker(scopeId, prior.engine, keep);
+        return findCachesOwnedByPendingWorker(scopeId, prior.engine, keep, doubt);
     }).then(function(found) {
         owned = found;
         return deleteAll(superseded);
     }).then(function() {
-        return findBasesetsInUse(scopeId);
+        return findBasesetsInUse(scopeId, doubt);
     }).then(function(inUse) {
-        if (inUse === null) return undefined;
+        // Any doubt raised above, even a transient one, keeps every baseset.
+        if (inUse === null || doubt.list().length > 0) return undefined;
         return deleteAll(prior.baseset.filter(function(name) {
             return name !== keep.basesetCacheName && inUse.indexOf(name) === -1;
         }));
     }).then(function() {
+        var problems = [];
         if (failures.length > 0) {
-            throw new Error('Failed to delete superseded cache(s): ' + failures.join('; '));
+            problems.push('Failed to delete superseded cache(s): ' + failures.join('; '));
         }
+        if (doubt.list().length > 0) {
+            problems.push('Cache cleanup deferred: ' + doubt.list().join('; '));
+        }
+        if (problems.length > 0) throw new Error(problems.join(' | '));
     });
 }
 
@@ -1075,19 +1141,11 @@ function nextGenerationId(scopeId, engineNames) {
     });
 }
 
-/* Deletes a baseset this attempt created, unless another engine cache may depend on it. */
+/* Deletes a baseset this attempt created, only if a fresh scan proves nothing may use it. */
 function discardNewBaseset(scopeId, basesetCacheName) {
-    return listScopeCaches(scopeId).then(function(current) {
-        return Promise.all(current.engine.map(function(name) {
-            return readVerifiedCompletionMarker(name, scopeId, null).then(function(result) {
-                if (!result.marker) return true;
-                return readValidatedCachedManifest(name, scopeId, result.marker.buildId, true).then(function(manifest) {
-                    return Boolean(manifest && manifest.baseset && manifest.baseset.cacheName === basesetCacheName);
-                });
-            });
-        }));
-    }).then(function(inUse) {
-        return inUse.indexOf(true) === -1 ? caches.delete(basesetCacheName) : false;
+    return findBasesetsInUse(scopeId, makeCleanupDoubt()).then(function(inUse) {
+        if (inUse === null || inUse.indexOf(basesetCacheName) !== -1) return false;
+        return caches.delete(basesetCacheName);
     });
 }
 
@@ -1269,7 +1327,27 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
 
 function getOfflineStatus() {
     return resolveActiveState().then(function(active) {
+        var storageError = active.storageError || null;
+        function noteStorageError(err) {
+            storageError = storageError || err || new Error('unknown storage error');
+            throw err;
+        }
+        function storageFailureStatus() {
+            return {
+                ok: false,
+                buildId: active.buildId,
+                swActive: true,
+                engineReady: false,
+                basesetReady: false,
+                missingCoreAssets: [],
+                basesetPath: null,
+                engineCacheName: null,
+                basesetCacheName: null,
+                error: 'Cache storage read failed: ' + describeError(storageError),
+            };
+        }
         if (!active.complete || !active.engineCacheName) {
+            if (storageError) return storageFailureStatus();
             return {
                 ok: true,
                 buildId: active.buildId,
@@ -1284,7 +1362,7 @@ function getOfflineStatus() {
         }
 
         var checkEngine = Promise.all(active.coreSpecs.map(function(spec) {
-            return matchExisting(active.engineCacheName, spec.url).then(function(hit) {
+            return matchExisting(active.engineCacheName, spec.url).catch(noteStorageError).then(function(hit) {
                 if (!hit) return spec.path;
                 return verifyResponseIntegrity(spec, hit).then(function() {
                     return null;
@@ -1297,7 +1375,7 @@ function getOfflineStatus() {
         });
 
         var checkBaseset = active.baseset
-            ? matchExisting(active.baseset.cacheName, active.baseset.url).then(function(hit) {
+            ? matchExisting(active.baseset.cacheName, active.baseset.url).catch(noteStorageError).then(function(hit) {
                 if (!hit) return false;
                 return verifyResponseIntegrity(active.baseset, hit).then(function() {
                     return true;
@@ -1308,6 +1386,7 @@ function getOfflineStatus() {
             : Promise.resolve(false);
 
         return Promise.all([checkEngine, checkBaseset]).then(function(parts) {
+            if (storageError) return storageFailureStatus();
             var missingCoreAssets = parts[0];
             var basesetReady = parts[1];
             var engineReady = active.coreSpecs.length === REQUIRED_CORE_ASSETS.length
@@ -1461,7 +1540,7 @@ self.addEventListener('activate', function(event) {
     event.waitUntil(
         withCacheMutationLock(function() {
             return resolveActiveState().then(function(active) {
-                if (!active.complete || !active.engineCacheName) {
+                if (active.storageError || !active.complete || !active.engineCacheName) {
                     return undefined;
                 }
                 return listScopeCaches(active.scopeId).then(function(prior) {

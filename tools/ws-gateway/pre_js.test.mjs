@@ -2147,6 +2147,7 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
             fetchImpl: async (url) => {
                 if (url === './build-manifest.json') {
                     return makeFetchResponse(JSON.stringify({
+                        schema: 1,
                         build_id: 'should-not-override',
                         baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: '0'.repeat(64) },
                     }), { contentType: 'application/json' });
@@ -2168,6 +2169,7 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
             fetchImpl: async (url) => {
                 if (url === './build-manifest.json') {
                     return makeFetchResponse(JSON.stringify({
+                        schema: 1,
                         build_id: 'b',
                         baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: 'a'.repeat(64) },
                     }), { contentType: 'application/json' });
@@ -2188,6 +2190,7 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
             fetchImpl: async (url) => {
                 if (url === './build-manifest.json') {
                     return makeFetchResponse(JSON.stringify({
+                        schema: 1,
                         build_id: 'b',
                         baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', sha256: 'a'.repeat(64) },
                     }), { contentType: 'application/json' });
@@ -2238,6 +2241,7 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
                 fetchImpl: async (url) => {
                     urls.push(url);
                     return makeFetchResponse(JSON.stringify({
+                        schema: 1,
                         build_id: 'b',
                         baseset: { id: 'x', path: badPath },
                     }), { contentType: 'application/json' });
@@ -2437,7 +2441,7 @@ describe('os/emscripten/pre.js Round 3 regression gates', () => {
                 fetchImpl: async (url, opts) => {
                     seenOpts.push(opts);
                     if (url === './build-manifest.json') {
-                        const manifest = JSON.stringify({ build_id: 'm', baseset: c.baseset });
+                        const manifest = JSON.stringify({ schema: 1, build_id: 'm', baseset: c.baseset });
                         return { status: 200, headers: { get: () => 'application/json' }, json: async () => JSON.parse(manifest) };
                     }
                     return {
@@ -2661,6 +2665,60 @@ describe('os/emscripten/pre.js Round 5 regression gates', () => {
         env.syncfsCalls[0].finish(null);
         return env;
     }
+
+    test('L-R5-1: data after the zero block and more than 4096 headers are rejected', () => {
+        const persisted = (bytes) => boot(createMockMemFs({ [`${DIR}/a.tar`]: { bytes } }))
+            .window.openttdStorage.hasPersistentBaseset();
+        const valid = makeUstarTarBytes(makeGraphicsTarEntries('a'));
+        const padded = new Uint8Array(valid.byteLength + 128 * 1024);
+        padded.set(valid);
+        assert.equal(persisted(padded), true);
+        for (const at of [valid.byteLength - 1, padded.byteLength - 1]) {
+            const hidden = padded.slice();
+            hidden[at] = 1;
+            assert.equal(persisted(hidden), false, String(at));
+        }
+
+        const graphics = makeGraphicsTarEntries('a');
+        const fill = (total) => makeUstarTarBytes([
+            ...graphics,
+            ...Array.from({ length: total - graphics.length }, (_, i) => ({ name: `f${i}`, bytes: '' })),
+        ]);
+        assert.equal(persisted(fill(4096)), true);
+        assert.equal(persisted(fill(4097)), false);
+    });
+
+    test('L-R5-3: hydration adopts nothing from a manifest that is not schema 1', async () => {
+        for (const schema of [999, '1', undefined]) {
+            const urls = [];
+            const mem = createMockMemFs();
+            const env = loadPreJs({
+                memFs: mem,
+                fetchImpl: async (url) => {
+                    urls.push(url);
+                    return {
+                        status: 200,
+                        ok: true,
+                        headers: { get: () => 'application/json' },
+                        json: async () => ({
+                            schema,
+                            build_id: 'untrusted-build',
+                            baseset: { id: 'x', path: 'baseset/x.tar', size_bytes: 1, sha256: 'a'.repeat(64) },
+                        }),
+                    };
+                },
+            });
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            const deadline = Date.now() + 2000;
+            while (env.runDeps.get('baseset-hydrate') !== 0 && Date.now() < deadline) {
+                await new Promise((r) => setImmediate(r));
+            }
+            assert.equal(env.runDeps.get('baseset-hydrate'), 0);
+            assert.notEqual(env.window.OPENTTD_BUILD_ID, 'untrusted-build', String(schema));
+            assert.deepEqual(urls, ['./build-manifest.json'], String(schema));
+        }
+    });
 
     test('L-R4-4: a one-byte mid-file change with equal size and mtime is detected', () => {
         const files = makeGraphicsDir(DIR);
