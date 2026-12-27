@@ -51,6 +51,26 @@
         width: 600px;
       }
 
+      div.syncfs-error-bar {
+        bottom: 12px;
+        left: 0;
+        pointer-events: none;
+        position: absolute;
+        right: 0;
+        text-align: center;
+        z-index: 4;
+      }
+
+      #syncfs-error {
+        background-color: #e00000;
+        border: 1px solid #fc6458;
+        color: #fcf880;
+        display: none;
+        outline: 1px solid #a00000;
+        padding: 4px 8px;
+        max-width: 600px;
+      }
+
       #title, #message {
         background-color: #838383;
         border: 1px solid #a8a8a8;
@@ -103,6 +123,9 @@
       <div id="filesystem">
         Warning: savegames are stored in the Indexed DB of your browser.<br/>Your browser can delete savegames without notice!
       </div>
+    </div>
+    <div class="syncfs-error-bar">
+      <div id="syncfs-error" role="alert"></div>
     </div>
     <div>
       <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
@@ -179,11 +202,15 @@
           document.getElementById("message").innerHTML = "OpenTTD is downloading base graphics.<br/><br/>" + current + " / " + total + " bytes downloaded.";
         },
 
-        onBootstrapFailed: function(current, total) {
+        onBootstrapFailed: function(reason) {
           document.getElementById("canvas").style.display = "none";
 
           document.getElementById("title").innerHTML = "Missing base graphics";
-          document.getElementById("message").innerHTML = "Failed to download base graphics.<br/>The game cannot start without base graphics.<br/><br/>Please check your Internet connection and/or the console log.<br/>Reload your browser to try again.";
+          if (reason === "storage") {
+            document.getElementById("message").innerHTML = "Base graphics were downloaded, but saving them to browser storage failed.<br/>The game cannot start without saved base graphics.<br/><br/>Please check your browser storage quota or site data permissions and/or the console log.<br/>Reload your browser to try again.";
+          } else {
+            document.getElementById("message").innerHTML = "Failed to download base graphics.<br/>The game cannot start without base graphics.<br/><br/>Please check your Internet connection and/or the console log.<br/>Reload your browser to try again.";
+          }
         },
 
         onBootstrapReload: function() {
@@ -217,6 +244,19 @@
               document.getElementById("filesystem").style.display = "none";
             }, 300);
           }, 10000);
+        },
+
+        onSyncFsError: function(err, phase) {
+          var el = document.getElementById("syncfs-error");
+          if (!el) return;
+          if (el.dataset.phase === "load" && phase !== "load") return;
+          el.dataset.phase = phase === "load" ? "load" : "save";
+          if (phase === "load") {
+            el.textContent = "Failed to load browser storage; saving is disabled to prevent overwriting existing saves.";
+          } else {
+            el.textContent = "Failed to persist save to browser storage; export or check storage quota.";
+          }
+          el.style.display = "inline-block";
         }
       };
 
