@@ -1,0 +1,26 @@
+{
+  "name": "OpenTTD Overhaul (JGRPP Web)",
+  "short_name": "OpenTTD Overhaul",
+  "start_url": "./openttd.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1b2128",
+  "theme_color": "#25303b",
+  "icons": [
+    {
+      "src": "./icons/openttd-128.png",
+      "sizes": "128x128",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/openttd-256.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/openttd-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

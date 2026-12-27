@@ -1,0 +1,138 @@
+OpenTTD Overhaul (Web / Emscripten) — Third-Party Notices & Licensing
+======================================================================
+
+This web bundle is an independent community fork based on JGR's Patch Pack
+and OpenTTD. It is not officially endorsed by the OpenTTD Team or JGRennison.
+
+----------------------------------------------------------------------
+1. GPLv2 Corresponding Source Statement
+----------------------------------------------------------------------
+
+The compiled WebAssembly binary (openttd.wasm), Emscripten JavaScript glue
+(openttd.js), and associated fork modifications are distributed under the GNU
+General Public License, version 2 (GPL-2.0-only).
+
+Corresponding source code (including build scripts, Emscripten shell/service
+worker sources, port scripts, and local patches) for this exact build:
+  Commit:  __CORRESPONDING_SOURCE_COMMIT__
+  Archive: __CORRESPONDING_SOURCE_URL__
+
+These fields are stamped by tools/stage-web-bundle.mjs and are also recorded as
+corresponding_source in build-manifest.json. Staging refuses an uncommitted
+working tree; bundles forced with --allow-dirty are marked as development builds,
+do not correspond exactly to the commit above, and must not be redistributed.
+
+----------------------------------------------------------------------
+2. OpenTTD & JGR's Patch Pack
+----------------------------------------------------------------------
+
+- OpenTTD (base of jgrpp-0.74.0)
+  Authors: OpenTTD Team & contributors (see CREDITS.md in source repository)
+  License: GNU General Public License v2 (GPL-2.0-only)
+  Upstream: https://github.com/OpenTTD/OpenTTD
+
+- JGR's Patch Pack (jgrpp-0.74.0)
+  Commit: 025f4755c066816e045b7d53b169b9f35ff430e7
+  Authors: Jonathan G. Rennison (JGRennison) & contributors
+  License: GNU General Public License v2 (GPL-2.0-only)
+  Upstream: https://github.com/JGRennison/OpenTTD-patches/releases/tag/jgrpp-0.74.0
+
+----------------------------------------------------------------------
+3. Base Graphics — OpenGFX 7.1
+----------------------------------------------------------------------
+
+- OpenGFX 7.1 (baseset/opengfx-7.1.tar, optional staged base graphics)
+  Authors: OpenGFX Team / OpenTTD community
+  License: GPL-2.0-only
+  Pinned Source URL: https://www.openttd.org/downloads/opengfx-releases/7.1
+  Expected SHA-256: 87b287d4e9cad5f04e4f7c78ab6016a50f7a19c3b4c4bd8cc00aa273b15d60be
+
+No commercial Transport Tycoon Deluxe (TTD) copyrighted assets are included
+in this bundle.
+
+----------------------------------------------------------------------
+4. Zstandard (zstd) 1.5.7 — BSD-3-Clause License
+----------------------------------------------------------------------
+
+Upstream: https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+Port script: os/emscripten/ports/zstd.py
+SHA-512: b4de208f179b68d4c6454139ca60d66ed3ef3893a560d6159a056640f83d3ee67cdf6ffb88971cdba35449dba4b597eaa8b4ae908127ef7fd58c89f40bf9a705
+Note: Upstream Zstandard is dual-licensed under BSD-3-Clause and GPL-2.0-only.
+The verbatim BSD-3-Clause license notice is reproduced below:
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----------------------------------------------------------------------
+5. XZ Utils / liblzma 5.4.6 — Public Domain
+----------------------------------------------------------------------
+
+Upstream: https://github.com/tukaani-project/xz/releases/download/v5.4.6/xz-5.4.6.tar.xz
+Authors: Lasse Collin and the Tukaani Project contributors
+Port script: os/emscripten/ports/liblzma.py
+SHA-512: 495cc890d25c075c927c907b77e60d86dd8a4c377cea5b1172c8e916984149a7bb5fb32db25091f7219346b83155b47e4bc0404cc8529d992014cd7ed0c278b7
+
+Notice: liblzma in XZ Utils 5.4.6 has been placed into the Public Domain by
+its authors and contributors. Where public-domain dedication is not recognized
+by law, the code is distributed without warranty under permissive terms as
+documented in the upstream XZ Utils 5.4.6 COPYING file.
+(Note: the legacy port metadata line in os/emscripten/ports/liblzma.py lists
+"LGPL-2.1", and the embedded config_h string prints "5.4.0".)
+
+----------------------------------------------------------------------
+6. Emscripten Ports (emscripten/emsdk:6.0.1)
+----------------------------------------------------------------------
+
+- SDL2 2.32.10
+  Authors: Sam Lantinga & SDL contributors
+  Upstream: https://github.com/libsdl-org/SDL
+  License: zlib License
+
+- zlib 1.3.2
+  Authors: Jean-loup Gailly & Mark Adler
+  Upstream: https://github.com/madler/zlib
+  License: zlib License
+
+- libpng 1.6.58
+  Authors: Glenn Randers-Pehrson, Cosmin Truta & libpng contributors
+  Upstream: https://www.libpng.org/pub/png/libpng.html
+  License: libpng License (PNG Reference Library License v2)
+
+----------------------------------------------------------------------
+7. Bundled OpenTTD TrueType Fonts
+----------------------------------------------------------------------
+
+Files: OpenTTD-Mono.ttf, OpenTTD-Sans.ttf, OpenTTD-Serif.ttf, OpenTTD-Small.ttf
+Release: v0.9.1
+Author: Richard Wheeler (Zephyris)
+Upstream: https://github.com/OpenTTD/OpenTTD-TTF
+License: SIL Open Font License, Version 1.1 (embedded in all four .ttf files;
+see also media/baseset/OpenTTD-font.md which lists GPL-2.0 for v0.9.1).
