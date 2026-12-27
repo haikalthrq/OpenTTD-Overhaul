@@ -116,6 +116,10 @@ find_package(ZLIB)
 find_package(LibLZMA)
 find_package(LZO)
 find_package(ZSTD 1.4)
+option(OPTION_EMSCRIPTEN_REQUIRE_ZSTD "Fail Emscripten configure if ZSTD is unavailable" OFF)
+if(EMSCRIPTEN AND OPTION_EMSCRIPTEN_REQUIRE_ZSTD AND NOT ZSTD_FOUND)
+    message(FATAL_ERROR "ZSTD is required for this Emscripten build (OPTION_EMSCRIPTEN_REQUIRE_ZSTD=ON). Copy os/emscripten/ports/zstd.py to /emsdk/upstream/emscripten/tools/ports/contrib/ and re-run configure.")
+endif()
 find_package(PNG)
 
 if(WIN32 OR EMSCRIPTEN)
@@ -174,7 +178,9 @@ if (UNIX)
     find_package(Sigaltstack)
     find_package(SelfDbg)
     find_package(Ucontext)
-    find_package(BFD)
+    if (NOT EMSCRIPTEN)
+        find_package(BFD)
+    endif ()
 endif (UNIX)
 
 if(UNIX AND NOT APPLE AND NOT OPTION_DEDICATED)
@@ -442,6 +448,10 @@ if(EMSCRIPTEN)
     target_link_libraries(WASM::WASM INTERFACE "-s INITIAL_MEMORY=33554432")
     target_link_libraries(WASM::WASM INTERFACE "-s DISABLE_EXCEPTION_CATCHING=0")
     target_link_libraries(WASM::WASM INTERFACE "-s WASM_BIGINT")
+    target_link_libraries(WASM::WASM INTERFACE "-s ENVIRONMENT=web")
+    # Ensure Release/MinSizeRel emit zero DWARF so wasm-opt runs full optimizations;
+    # Debug and RelWithDebInfo keep standard CMake -g flags.
+    target_link_options(WASM::WASM INTERFACE "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-g0>")
     add_definitions(-s DISABLE_EXCEPTION_CATCHING=0)
 
     # Export functions to Javascript.
@@ -483,9 +493,72 @@ if(EMSCRIPTEN)
     target_link_libraries(WASM::WASM INTERFACE "--pre-js ${CMAKE_SOURCE_DIR}/os/emscripten/pre.js")
     target_link_libraries(WASM::WASM INTERFACE "--shell-file ${CMAKE_SOURCE_DIR}/os/emscripten/shell.html")
 
+    # Copy web shell, service worker, manifest, and PWA icons alongside the generated HTML so edits always propagate on build.
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/web_shell.js"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/os/emscripten/web_shell.js"
+            "${CMAKE_BINARY_DIR}/web_shell.js"
+        DEPENDS "${CMAKE_SOURCE_DIR}/os/emscripten/web_shell.js"
+        COMMENT "Copying web_shell.js to build directory"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/sw.js"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/os/emscripten/sw.js"
+            "${CMAKE_BINARY_DIR}/sw.js"
+        DEPENDS "${CMAKE_SOURCE_DIR}/os/emscripten/sw.js"
+        COMMENT "Copying sw.js to build directory"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/manifest.webmanifest"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/os/emscripten/manifest.webmanifest"
+            "${CMAKE_BINARY_DIR}/manifest.webmanifest"
+        DEPENDS "${CMAKE_SOURCE_DIR}/os/emscripten/manifest.webmanifest"
+        COMMENT "Copying manifest.webmanifest to build directory"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.txt"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/os/emscripten/THIRD_PARTY_NOTICES.txt"
+            "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.txt"
+        DEPENDS "${CMAKE_SOURCE_DIR}/os/emscripten/THIRD_PARTY_NOTICES.txt"
+        COMMENT "Copying THIRD_PARTY_NOTICES.txt to build directory"
+        VERBATIM
+    )
+    set(OPENTTD_WEB_ASSETS
+        "${CMAKE_BINARY_DIR}/web_shell.js"
+        "${CMAKE_BINARY_DIR}/sw.js"
+        "${CMAKE_BINARY_DIR}/manifest.webmanifest"
+        "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.txt"
+    )
+    foreach(ICON_SIZE 128 256 512)
+        add_custom_command(
+            OUTPUT "${CMAKE_BINARY_DIR}/icons/openttd-${ICON_SIZE}.png"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/icons"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/media/openttd.${ICON_SIZE}.png"
+                "${CMAKE_BINARY_DIR}/icons/openttd-${ICON_SIZE}.png"
+            DEPENDS "${CMAKE_SOURCE_DIR}/media/openttd.${ICON_SIZE}.png"
+            COMMENT "Copying openttd-${ICON_SIZE}.png icon to build directory"
+            VERBATIM
+        )
+        list(APPEND OPENTTD_WEB_ASSETS "${CMAKE_BINARY_DIR}/icons/openttd-${ICON_SIZE}.png")
+    endforeach()
+    add_custom_target(openttd_web_shell DEPENDS ${OPENTTD_WEB_ASSETS})
+
     # Build the .html (which builds the .js, .wasm, and .data too).
     set_target_properties(openttd PROPERTIES SUFFIX ".html")
     target_link_libraries(openttd WASM::WASM)
+    add_dependencies(openttd openttd_web_shell)
+    set_property(TARGET openttd APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_SOURCE_DIR}/os/emscripten/pre.js"
+        "${CMAKE_SOURCE_DIR}/os/emscripten/shell.html"
+    )
 endif()
 
 if(NOT PERSONAL_DIR STREQUAL "(not set)")

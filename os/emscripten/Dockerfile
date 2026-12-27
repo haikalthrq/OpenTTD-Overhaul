@@ -3,3 +3,4 @@
 FROM emscripten/emsdk:6.0.1
 
 COPY ports/liblzma.py /emsdk/upstream/emscripten/tools/ports/contrib/liblzma.py
+COPY ports/zstd.py /emsdk/upstream/emscripten/tools/ports/contrib/zstd.py

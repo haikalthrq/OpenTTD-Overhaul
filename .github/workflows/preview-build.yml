@@ -32,9 +32,10 @@ jobs:
         # .github/workflows/ci-emscripten.yml (2x) and os/emscripten/Dockerfile too.
         key: 6.0.1-${{ runner.os }}
 
-    - name: Add liblzma support
+    - name: Add liblzma and zstd support
       run: |
         cp ${GITHUB_WORKSPACE}/os/emscripten/ports/liblzma.py /emsdk/upstream/emscripten/tools/ports/contrib/
+        cp ${GITHUB_WORKSPACE}/os/emscripten/ports/zstd.py /emsdk/upstream/emscripten/tools/ports/contrib/
 
     - name: Build (host tools)
       run: |
@@ -62,6 +63,7 @@ jobs:
         emcmake cmake .. \
           -DHOST_BINARY_DIR=../build-host \
           -DCMAKE_BUILD_TYPE=Release \
+          -DOPTION_EMSCRIPTEN_REQUIRE_ZSTD=ON \
           # EOF
         echo "::endgroup::"
 
@@ -72,12 +74,11 @@ jobs:
 
     - name: Prepare preview
       run: |
-        mkdir public
-
-        cp build/openttd.data public/
-        cp build/openttd.html public/
-        cp build/openttd.js public/
-        cp build/openttd.wasm public/
+        SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+        node tools/stage-web-bundle.mjs --build-dir build --out-dir public \
+          --build-id "pr-${{ github.event.pull_request.number }}-${SHORT_SHA}" \
+          --source-commit "${{ github.event.pull_request.head.sha }}" \
+          --source-url "https://github.com/${{ github.repository }}/archive/${{ github.event.pull_request.head.sha }}.tar.gz"
 
         mkdir pr
         echo ${{ github.event.pull_request.number }} > ./pr/number

@@ -3,7 +3,7 @@
 Please use docker with the supplied `Dockerfile` to build for emscripten.
 It takes care of a few things:
 - Use a version of emscripten we know works.
-- Add LibLZMA library under contrib ports.
+- Add LibLZMA and zstd libraries under contrib ports.
 
 First, build the docker image by navigating in the folder this `README.md` is in, and executing:
 ```

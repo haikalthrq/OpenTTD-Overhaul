@@ -39,9 +39,10 @@ jobs:
         path: /emsdk/upstream/emscripten/cache
         key: 6.0.1-${{ runner.os }}
 
-    - name: Add liblzma support
+    - name: Add liblzma and zstd support
       run: |
         cp ${GITHUB_WORKSPACE}/os/emscripten/ports/liblzma.py /emsdk/upstream/emscripten/tools/ports/contrib/
+        cp ${GITHUB_WORKSPACE}/os/emscripten/ports/zstd.py /emsdk/upstream/emscripten/tools/ports/contrib/
 
     - name: Build (host tools)
       run: |
@@ -66,7 +67,7 @@ jobs:
         cd build
 
         echo "::group::CMake"
-        emcmake cmake .. -DHOST_BINARY_DIR=../build-host
+        emcmake cmake .. -DHOST_BINARY_DIR=../build-host -DOPTION_EMSCRIPTEN_REQUIRE_ZSTD=ON
         echo "::endgroup::"
 
         echo "::group::Build"
