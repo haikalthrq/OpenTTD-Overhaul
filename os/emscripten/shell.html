@@ -259,8 +259,20 @@
         width: min(720px, calc(100vw - 32px));
       }
       dialog#newgrf-join-dialog[open] { display: flex; flex-direction: column; }
-      #newgrf-join-dialog .dialog-body { min-height: 0; gap: 12px; padding: 14px 16px; scrollbar-color: #7c90a8 #18212b; }
-      #newgrf-join-dialog .dialog-body::-webkit-scrollbar-thumb { background: #7c90a8; }
+      #newgrf-join-dialog .dialog-body { min-height: 0; gap: 12px; padding: 14px 16px 20px; scrollbar-width: auto; scrollbar-color: #8ea5c0 #121821; }
+      #newgrf-join-dialog .dialog-body::-webkit-scrollbar { width: 16px; }
+      #newgrf-join-dialog .dialog-body::-webkit-scrollbar-track { background: #121821; }
+      #newgrf-join-dialog .dialog-body::-webkit-scrollbar-thumb { background: #8ea5c0; border-color: #121821; }
+      .newgrf-scroll-cue {
+        background: linear-gradient(180deg, rgba(24, 30, 39, 0.92), #1b222c);
+        border-top: 1px solid #495a72;
+        color: #cfe0f5;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 16px;
+        text-align: center;
+        flex-shrink: 0;
+      }
       #newgrf-join-dialog .save-row-meta, #newgrf-join-dialog .newgrf-room-meta { color: #c8d3e3; line-height: 1.45; margin-top: 3px; }
       #newgrf-package-list { max-height: 210px; overflow-y: auto; background: #141920; border: 1px solid #354152; border-radius: 6px; padding: 6px 10px; scrollbar-color: #7c90a8 #18212b; scrollbar-gutter: stable; scrollbar-width: thin; }
       #newgrf-package-list::-webkit-scrollbar { width: 10px; }
@@ -643,6 +655,7 @@
         <section id="newgrf-packages-section" class="dialog-section"><h2>NewGRF <span id="newgrf-packages-count"></span></h2><ul id="newgrf-package-list" class="newgrf-list"></ul><p id="newgrf-scroll-hint" class="save-row-meta" hidden></p></section>
         <section id="newgrf-deps-section" class="dialog-section" hidden><h2>Dependensi Tambahan (BaNaNaS)</h2><ul id="newgrf-deps-list" class="newgrf-list newgrf-deps-list"></ul></section>
       </div>
+      <div id="newgrf-scroll-cue" class="newgrf-scroll-cue" aria-hidden="true" hidden>&#8595; Gulir ke bawah untuk melihat bagian lainnya</div>
       <div class="dialog-footer newgrf-footer"><p id="newgrf-consent-note" class="save-row-meta">Dengan menekan Unduh &amp; Gabung, paket NewGRF yang tercantum akan diunduh ke penyimpanan browser lokal sebelum masuk ke room.</p><div class="newgrf-actions"><button type="button" id="newgrf-cancel-btn" class="btn-secondary" autofocus>Batal</button><button type="button" id="newgrf-confirm-btn" class="btn-primary">Unduh &amp; Gabung</button></div></div>
     </dialog>
     <div>

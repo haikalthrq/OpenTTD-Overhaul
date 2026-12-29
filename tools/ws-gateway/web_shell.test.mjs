@@ -107,7 +107,7 @@ function loadWebShell({
     const notifications = [];
 
     const ids = [
-        ...['newgrf-join-dialog','newgrf-sr-status','newgrf-room-meta','newgrf-close-btn','newgrf-build-mismatch-banner','newgrf-build-mismatch-text','newgrf-build-redirect-link','newgrf-tab-lock-banner','newgrf-tab-lock-text','newgrf-quota-banner','newgrf-quota-text','newgrf-generation-banner','newgrf-generation-text','newgrf-review-updated-btn','newgrf-summary-section','newgrf-summary-packages','newgrf-summary-size','newgrf-summary-storage','newgrf-summary-sources','newgrf-packages-section','newgrf-packages-count','newgrf-package-list','newgrf-scroll-hint','newgrf-deps-section','newgrf-deps-list','newgrf-progress-section','newgrf-progress-label','newgrf-progress-bar','newgrf-progress-detail','newgrf-failure-section','newgrf-failure-summary','newgrf-preserved-note','newgrf-failed-list','newgrf-retry-btn','newgrf-manual-import-btn','newgrf-manual-hint','newgrf-consent-note','newgrf-cancel-btn','newgrf-confirm-btn'].map(id => [id === 'newgrf-join-dialog' ? 'dialog' : 'div', id]),
+        ...['newgrf-join-dialog','newgrf-scroll-cue','newgrf-sr-status','newgrf-room-meta','newgrf-close-btn','newgrf-build-mismatch-banner','newgrf-build-mismatch-text','newgrf-build-redirect-link','newgrf-tab-lock-banner','newgrf-tab-lock-text','newgrf-quota-banner','newgrf-quota-text','newgrf-generation-banner','newgrf-generation-text','newgrf-review-updated-btn','newgrf-summary-section','newgrf-summary-packages','newgrf-summary-size','newgrf-summary-storage','newgrf-summary-sources','newgrf-packages-section','newgrf-packages-count','newgrf-package-list','newgrf-scroll-hint','newgrf-deps-section','newgrf-deps-list','newgrf-progress-section','newgrf-progress-label','newgrf-progress-bar','newgrf-progress-detail','newgrf-failure-section','newgrf-failure-summary','newgrf-preserved-note','newgrf-failed-list','newgrf-retry-btn','newgrf-manual-import-btn','newgrf-manual-hint','newgrf-consent-note','newgrf-cancel-btn','newgrf-confirm-btn'].map(id => [id === 'newgrf-join-dialog' ? 'dialog' : 'div', id]),
         ['div', 'save-hud'],
         ['span', 'save-hud-dot'],
         ['span', 'save-hud-label'],
@@ -152,6 +152,10 @@ function loadWebShell({
         ['a', 'source-code-link'],
     ];
     for (const [tag, id] of ids) register(tag, id);
+
+    const joinBody = new MockElement('div');
+    joinBody.scrollHeight = 0; joinBody.clientHeight = 0; joinBody.scrollTop = 0;
+    elements.get('newgrf-join-dialog').querySelector = selector => selector === '.dialog-body' ? joinBody : null;
 
     const HTMLDialogElement = function() {};
     HTMLDialogElement.prototype = hasClosedBy ? { closedBy: 'any' } : {};
@@ -857,11 +861,26 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         assert.match(SHELL_HTML_SOURCE, /progress\.newgrf-progress::-webkit-progress-value/);
         assert.match(SHELL_HTML_SOURCE, /progress\.newgrf-progress::-moz-progress-bar/);
     });
+    test('scroll cue tracks remaining content and manual errors are localized', async () => {
+        const markup = SHELL_HTML_SOURCE.match(/<dialog id="newgrf-join-dialog"[\s\S]*?<\/dialog>/)[0];
+        assert.match(markup, /<div class="dialog-body">[\s\S]*?<\/div>\s*<div id="newgrf-scroll-cue"[^>]*>[^<]*<\/div>/);
+        assert.match(markup, /id="newgrf-scroll-cue"[^>]*>[\s\S]*?<\/div>\s*<div class="dialog-footer newgrf-footer">/);
+        const env = loadWebShell();
+        const body = env.get('newgrf-join-dialog').querySelector('.dialog-body');
+        body.scrollHeight = 500; body.clientHeight = 200; body.scrollTop = 0;
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => plan({ canProceed: false, blockReason: 'manual_required', error: 'Manual import required' }) };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick();
+        assert.equal(env.get('newgrf-scroll-cue').hidden, false);
+        assert.equal(env.get('newgrf-failure-summary').textContent, 'Satu atau beberapa NewGRF yang diperlukan tidak dapat diunduh secara otomatis dan harus diimpor secara manual atau diperbaiki.');
+        body.scrollTop = 300; body.dispatch('scroll');
+        assert.equal(env.get('newgrf-scroll-cue').hidden, true);
+        env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+    });
     test('renders empty, package, manual, build and quota previews', async () => {
         const cases = [
             [plan(), e => { assert.equal(e.get('newgrf-confirm-btn').textContent, 'Gabung Room'); assert.match(e.get('newgrf-package-list').children[0].textContent, /Tidak ada NewGRF/); }],
             [plan({ items: [item], dependencies: [{ name: 'Dependency' }], totalDownloadCount: 1, totalDownloadBytes: 2048 }), e => { assert.equal(e.get('newgrf-package-list').children[0].children[2].dataset.status, 'missing'); assert.equal(e.get('newgrf-deps-section').hidden, false); assert.match(e.get('newgrf-summary-size').textContent, /2.0 KiB/); assert.match(e.get('newgrf-summary-storage').textContent, /4.0 KiB/); }],
-            [plan({ items: [{ ...item, status: 'manual_only' }], canProceed: false, blockReason: 'manual_required' }), e => { assert.equal(e.get('newgrf-confirm-btn').disabled, true); assert.match(e.get('newgrf-failure-summary').textContent, /lokal/); }],
+            [plan({ items: [{ ...item, status: 'manual_only' }], canProceed: false, blockReason: 'manual_required' }), e => { assert.equal(e.get('newgrf-confirm-btn').disabled, true); assert.equal(e.get('newgrf-failure-summary').textContent, 'Satu atau beberapa NewGRF yang diperlukan tidak dapat diunduh secara otomatis dan harus diimpor secara manual atau diperbaiki.'); }],
             [plan({ canProceed: false, blockReason: 'build_mismatch', buildCheck: { redirectUrl: '/build/' } }), e => { assert.equal(e.get('newgrf-build-mismatch-banner').hidden, false); assert.equal(e.get('newgrf-build-redirect-link').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
             [plan({ canProceed: false, blockReason: 'quota_insufficient', quota: { status: 'insufficient', shortfallBytes: 100 } }), e => { assert.equal(e.get('newgrf-quota-banner').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
         ];
