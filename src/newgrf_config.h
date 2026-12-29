@@ -220,6 +220,7 @@ enum class FindGRFConfigMode : uint8_t {
 };
 
 extern GRFConfigList _all_grfs;          ///< First item in list of all scanned NewGRFs
+extern uint64_t _newgrf_scan_generation; ///< Number of completed NewGRF scans
 extern GRFConfigList _grfconfig;         ///< First item in list of current GRF set up
 extern GRFConfigList _grfconfig_newgame; ///< First item in list of default GRF set up
 extern GRFConfigList _grfconfig_static;  ///< First item in list of static GRF set up

@@ -754,6 +754,13 @@ void ClientNetworkContentSocketHandler::Connect()
 NetworkRecvStatus ClientNetworkContentSocketHandler::CloseConnection([[maybe_unused]] bool error)
 {
 	NetworkContentSocketHandler::CloseConnection();
+	if (this->http_response_index == -2) {
+		if (this->cur_file.has_value()) {
+			this->cur_file.reset();
+			if (this->cur_info != nullptr) FioRemove(GetFullFilename(*this->cur_info, true));
+		}
+		this->cur_info.reset();
+	}
 
 	if (this->sock == INVALID_SOCKET) return NetworkRecvStatus::Okay;
 

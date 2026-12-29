@@ -157,6 +157,7 @@ void GRFConfig::FinalizeParameterInfo()
 }
 
 GRFConfigList _all_grfs;
+uint64_t _newgrf_scan_generation = 0;
 GRFConfigList _grfconfig;
 GRFConfigList _grfconfig_newgame;
 GRFConfigList _grfconfig_static;
@@ -667,6 +668,7 @@ void DoScanNewGRFFiles(NewGRFScanCallback *callback)
 
 	Debug(grf, 1, "Scan complete, found {} files", num);
 	std::ranges::sort(_all_grfs, GRFSorter);
+	_newgrf_scan_generation++;
 	NetworkAfterNewGRFScan();
 
 	/* Yes... these are the NewGRF windows */

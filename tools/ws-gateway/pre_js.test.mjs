@@ -321,11 +321,13 @@ function loadPreJs({
     cryptoImpl = undefined,
     fetchImpl = undefined,
     memFs = null,
+    bridgeExports = {},
 } = {}) {
     const logs = { log: [], warn: [], error: [] };
     const addedServers = [];
     const runDeps = new Map();
     const syncfsCalls = [];
+    const cwrapCalls = [];
     const windowListeners = new Map();
     let warningFsCount = 0;
     let inFlight = 0;
@@ -350,6 +352,7 @@ function loadPreJs({
     const Module = {
         arguments: [],
         preRun: [],
+        postRun: [],
         addRunDependency(id) {
             runDeps.set(id, (runDeps.get(id) || 0) + 1);
         },
@@ -357,8 +360,10 @@ function loadPreJs({
             runDeps.set(id, (runDeps.get(id) || 0) - 1);
         },
         cwrap(name, _ret, _args) {
-            assert.equal(name, 'em_openttd_add_server');
-            return (serverStr) => addedServers.push(serverStr);
+            cwrapCalls.push({ name, resultType: _ret, argTypes: _args });
+            if (name === 'em_openttd_add_server') return (serverStr) => addedServers.push(serverStr);
+            if (typeof bridgeExports[name] === 'function') return bridgeExports[name];
+            throw new Error('Unexpected cwrap: ' + name);
         },
         onWarningFs() {
             warningFsCount += 1;
@@ -373,6 +378,7 @@ function loadPreJs({
             if (onBootstrapReload) onBootstrapReload();
         },
     };
+    Object.keys(bridgeExports).forEach((name) => { Module['_' + name] = bridgeExports[name]; });
     if (onSyncFsError) Module.onSyncFsError = onSyncFsError;
     if (onSyncFsStatus) Module.onSyncFsStatus = onSyncFsStatus;
 
@@ -402,6 +408,7 @@ function loadPreJs({
 
     const sandbox = {
         Module,
+        cwrapCalls,
         FS: fsObj,
         IDBFS: {},
         SOCKFS,
@@ -470,6 +477,10 @@ function loadPreJs({
         for (const fn of Module.preRun) fn();
     }
 
+    function runPostRun() {
+        for (const fn of Module.postRun) fn();
+    }
+
     function dispatchWindowEvent(type, ev = {}) {
         const arr = windowListeners.get(type) || [];
         for (const fn of arr) fn(ev);
@@ -488,6 +499,7 @@ function loadPreJs({
         getMaxInFlight: () => maxInFlight,
         getInFlight: () => inFlight,
         runPreRun,
+        runPostRun,
         dispatchWindowEvent,
         memFs,
     };
@@ -2771,5 +2783,179 @@ describe('os/emscripten/pre.js Round 5 regression gates', () => {
         await new Promise((r) => setTimeout(r, 10));
         env.syncfsCalls[2].finish(null);
         await blocked;
+    });
+});
+
+function makeNewGrfBridgeExports(overrides = {}) {
+    const calls = { names: [], connects: [], lookups: [], downloads: [], cancels: 0, rescans: 0 };
+    let local = { scan_completed: true, scan_in_progress: false, scan_generation: 4, grfs: [] };
+    const exports = {
+        em_openttd_get_local_newgrfs_json: () => JSON.stringify(local),
+        em_openttd_rescan_newgrfs: () => { calls.rescans += 1; return 1; },
+        em_openttd_ensure_client_name: (name) => { calls.names.push(name); return 1; },
+        em_openttd_connect_game: (...args) => { calls.connects.push(args); return 1; },
+        em_openttd_get_network_status_json: () => JSON.stringify({ networking: false, active_newgrfs: [] }),
+        em_openttd_content_lookup_newgrfs: (items) => { calls.lookups.push(JSON.parse(items)); return 1; },
+        em_openttd_content_download_selected: (fallback) => { calls.downloads.push(fallback); return JSON.stringify({ started: true, files: 2, bytes: 99 }); },
+        em_openttd_content_cancel: () => { calls.cancels += 1; return 1; },
+        em_openttd_content_get_status_json: () => JSON.stringify({ lookup_active: false, items: [] }),
+        ...overrides,
+    };
+    return {
+        calls,
+        exports,
+        getLocal: () => local,
+        setLocal: (value) => { local = value; },
+    };
+}
+
+describe('os/emscripten/pre.js window.openttdNewGRF API (Phase D1)', () => {
+    test('gates local scans on initial IDBFS sync and classifies manifest entries', async () => {
+        const bridge = makeNewGrfBridgeExports();
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        const api = env.window.openttdNewGRF;
+        assert.equal(api.isAvailable(), false);
+        assert.throws(() => api.getLocalNewGRFs(), /sync is not complete/);
+        const ready = api.waitForInitialSync();
+        let resolved = false;
+        ready.then(() => { resolved = true; });
+        env.syncfsCalls[0].finish(null);
+        await Promise.resolve();
+        assert.equal(resolved, false);
+        assert.equal(api.isAvailable(), false);
+        env.runPostRun();
+        await ready;
+        assert.equal(api.isAvailable(), true);
+        assert.equal(api.getLocalNewGRFs().scan_generation, 4);
+
+        const result = api.classifyManifest({
+            schema: 1, room_id: 'room', build_id: 'build', world_generation: 1, preset_revision: 'rev',
+            newgrfs: [
+                { grfid: 'a1b2c3d4', engine_md5: '1'.repeat(32), params: [], source: 'bananas', download_bytes: 50, license_ref: 'verified' },
+                { grfid: '01020304', engine_md5: '2'.repeat(32), params: [], source: 'private', download_bytes: 10, license_ref: 'private' },
+            ],
+        }, [{ grfid: 'a1b2c3d4', engine_md5: '3'.repeat(32) }]);
+        assert.deepEqual(Array.from(result.items, (item) => item.status), ['different_version', 'manual_only']);
+        assert.equal(result.summary.auto_download_bytes, 50);
+        assert.equal(result.summary.can_auto_join, false);
+        bridge.setLocal({ scan_completed: false, scan_in_progress: true, scan_generation: 0, grfs: [] });
+        assert.throws(() => api.classifyManifest({ schema: 1, room_id: 'room', build_id: 'build', world_generation: 1, preset_revision: 'rev', newgrfs: [] }), /scan has not completed/);
+        const invalidLocal = api.classifyManifest({ schema: 1, room_id: 'room', build_id: 'build', world_generation: 1, preset_revision: 'rev', newgrfs: [
+            { grfid: 'a1b2c3d4', engine_md5: '1'.repeat(32), params: [], source: 'bananas', download_bytes: 50, license_ref: 'verified' },
+        ] }, [{ grfid: 'a1b2c3d4', engine_md5: '1'.repeat(32), invalid: true }]);
+        assert.equal(invalidLocal.items[0].status, 'invalid_local');
+        assert.equal(invalidLocal.summary.invalid_local, 1);
+    });
+
+    test('waitForInitialSync rejects after a failed IDBFS load', async () => {
+        const env = loadPreJs({ bridgeExports: makeNewGrfBridgeExports().exports });
+        env.runPreRun();
+        env.runPostRun();
+        const ready = env.window.openttdNewGRF.waitForInitialSync();
+        env.syncfsCalls[0].finish(new Error('disk load failed'));
+        await assert.rejects(ready, /disk load failed|Initial browser storage load failed/);
+        assert.throws(() => env.window.openttdNewGRF.getLocalNewGRFs(), /disk load failed|Initial browser storage load failed/);
+    });
+
+    test('ensures client name and forwards connection options after storage sync', async () => {
+        const bridge = makeNewGrfBridgeExports();
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        const pending = env.window.openttdNewGRF.connectGame('127.0.0.1:3979', { clientName: '  Web Ada  ', serverPassword: 'pw' });
+        assert.equal(bridge.calls.names.length, 0);
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        assert.equal(await pending, true);
+        assert.deepEqual(bridge.calls.names, ['  Web Ada  ']);
+        assert.deepEqual(bridge.calls.connects, [['127.0.0.1:3979', '  Web Ada  ', 'pw']]);
+        assert.equal(env.window.openttdNewGRF.ensureClientName('Pilot'), true);
+        assert.equal(bridge.calls.names[1], 'Pilot');
+    });
+
+    test('rescan waits for scan generation to advance before returning local results', async () => {
+        const bridge = makeNewGrfBridgeExports({
+            em_openttd_rescan_newgrfs: () => {
+                bridge.calls.rescans += 1;
+                setTimeout(() => bridge.setLocal({ scan_completed: true, scan_in_progress: false, scan_generation: 5, grfs: [{ grfid: 'a1b2c3d4' }] }), 30);
+                return 1;
+            },
+        });
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        const result = await env.window.openttdNewGRF.rescanNewGRFs({ timeoutMs: 250 });
+        assert.equal(bridge.calls.rescans, 1);
+        assert.equal(result.scan_generation, 5);
+        assert.equal(result.grfs[0].grfid, 'a1b2c3d4');
+    });
+
+    test('forwards content lookup, fallback selection, cancellation and status calls', () => {
+        const bridge = makeNewGrfBridgeExports();
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        const items = [{ grfid: 'a1b2c3d4', engine_md5: '1'.repeat(32) }];
+        assert.equal(env.window.openttdNewGRF.lookupMissingNewGRFs(items), true);
+        assert.equal(bridge.calls.lookups.length, 1);
+        assert.equal(bridge.calls.lookups[0][0].grfid, items[0].grfid);
+        assert.deepEqual(JSON.parse(JSON.stringify(env.window.openttdNewGRF.startContentDownload())), { started: true, files: 2, bytes: 99 });
+        assert.deepEqual(bridge.calls.downloads, [1]);
+        env.window.openttdNewGRF.startContentDownload({ useFallback: false });
+        assert.deepEqual(bridge.calls.downloads, [1, 0]);
+        assert.equal(env.window.openttdNewGRF.cancelContentDownload(), true);
+        assert.equal(bridge.calls.cancels, 1);
+        assert.equal(env.window.openttdNewGRF.getContentStatus().lookup_active, false);
+        assert.equal(env.window.openttdNewGRF.getNetworkStatus().networking, false);
+    });
+
+    test('lookupMissingNewGRFs forwards only auto-downloadable entries', () => {
+        const bridge = makeNewGrfBridgeExports();
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        const api = env.window.openttdNewGRF;
+        const items = [
+            { grfid: 'a1b2c3d4', source: 'private', canAutoDownload: true, engine_md5: '1'.repeat(32) },
+            { grfid: '01020304', source: 'local', canAutoDownload: true, engine_md5: '1'.repeat(32) },
+            { grfid: '11223344', source: 'bananas', canAutoDownload: false, engine_md5: '1'.repeat(32) },
+            { grfid: '55667788', source: 'bananas', canAutoDownload: true, engine_md5: '1'.repeat(32) },
+        ];
+        assert.equal(api.lookupMissingNewGRFs(items.slice(0, 3)), false);
+        assert.equal(bridge.calls.lookups.length, 0);
+        assert.equal(api.lookupMissingNewGRFs(items), true);
+        assert.deepEqual(JSON.parse(JSON.stringify(bridge.calls.lookups)), [[items[3]]]);
+    });
+
+    test('flushStorage resolves after sync and rejects sync failures', async () => {
+        const env = loadPreJs({ bridgeExports: makeNewGrfBridgeExports().exports });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        const pending = env.window.openttdNewGRF.flushStorage();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(env.syncfsCalls.length, 2);
+        env.syncfsCalls[1].finish(null);
+        await pending;
+
+        const failedEnv = loadPreJs({ bridgeExports: makeNewGrfBridgeExports().exports });
+        failedEnv.runPreRun();
+        failedEnv.syncfsCalls[0].finish(null);
+        failedEnv.runPostRun();
+        const failed = failedEnv.window.openttdNewGRF.flushStorage();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const syncError = new Error('storage sync failed');
+        failedEnv.syncfsCalls[1].finish(syncError);
+        await assert.rejects(failed, (err) => err === syncError);
+
+        const initialLoadFailedEnv = loadPreJs({ bridgeExports: makeNewGrfBridgeExports().exports });
+        const initialLoadError = new Error('initial storage sync failed');
+        initialLoadFailedEnv.runPreRun();
+        initialLoadFailedEnv.syncfsCalls[0].finish(initialLoadError);
+        initialLoadFailedEnv.runPostRun();
+        await assert.rejects(initialLoadFailedEnv.window.openttdNewGRF.flushStorage());
     });
 });

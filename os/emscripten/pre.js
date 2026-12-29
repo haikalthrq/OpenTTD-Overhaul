@@ -2471,4 +2471,244 @@ Module.preRun.push(function() {
            Module['websocket']['url'] = func;
        }
    }
+
+    var newGrfBridgeNames = [
+        'em_openttd_get_local_newgrfs_json',
+        'em_openttd_rescan_newgrfs',
+        'em_openttd_ensure_client_name',
+        'em_openttd_connect_game',
+        'em_openttd_get_network_status_json',
+        'em_openttd_content_lookup_newgrfs',
+        'em_openttd_content_download_selected',
+        'em_openttd_content_cancel',
+        'em_openttd_content_get_status_json',
+    ];
+    var newGrfBridgeCache = {};
+    var newGrfSources = ['bananas', 'redistributable', 'private', 'local'];
+    var runtimeReady = false;
+    var resolveRuntimeReady;
+    var runtimeReadyPromise = new Promise(function(resolve) { resolveRuntimeReady = resolve; });
+    Module.postRun = Module.postRun || [];
+    Module.postRun.push(function() { runtimeReady = true; resolveRuntimeReady(); });
+
+    function newGrfError(field, reason) {
+        throw new TypeError(field + ' ' + reason);
+    }
+
+    function normalizeNewGrfHex(value, expectedLength, field) {
+        if (typeof value !== 'string' || value.length !== expectedLength || !/^[0-9a-f]+$/i.test(value)) {
+            newGrfError(field, 'must be exactly ' + expectedLength + ' hexadecimal characters');
+        }
+        var normalized = value.toLowerCase();
+        if (field === 'grfid' && (normalized === '00000000' || normalized === 'ffffffff')) newGrfError(field, 'must not be reserved');
+        if (field === 'engine_md5' && /^0+$/.test(normalized)) newGrfError(field, 'must not be all zeroes');
+        return normalized;
+    }
+
+    function safeNewGrfIdentifier(value, field) {
+        if (typeof value !== 'string' || value.trim() === '' || value.length > 128) {
+            newGrfError(field, 'must be a non-empty string of at most 128 characters');
+        }
+        if (/[\u0000-\u001f\u007f]/.test(value) || /[\\/]/.test(value) || value === '.' || value === '..' || value.indexOf('..') !== -1) {
+            newGrfError(field, 'contains control characters or path traversal');
+        }
+        return value;
+    }
+
+    function freezeNewGrfValue(value) {
+        if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+            Object.freeze(value);
+            Object.keys(value).forEach(function(key) { freezeNewGrfValue(value[key]); });
+        }
+        return value;
+    }
+
+    function validateNewGrfManifest(manifest) {
+        if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) newGrfError('manifest', 'must be an object');
+        if (manifest.schema !== 1) newGrfError('schema', 'must equal 1');
+        var roomId = safeNewGrfIdentifier(manifest.room_id, 'room_id');
+        var buildId = safeNewGrfIdentifier(manifest.build_id, 'build_id');
+        var presetRevision = safeNewGrfIdentifier(manifest.preset_revision, 'preset_revision');
+        if (!Number.isSafeInteger(manifest.world_generation) || manifest.world_generation < 0) newGrfError('world_generation', 'must be a safe non-negative integer');
+        if (!Array.isArray(manifest.newgrfs) || manifest.newgrfs.length > 255) newGrfError('newgrfs', 'must be an array with at most 255 entries');
+        var seen = new Set();
+        var newgrfs = manifest.newgrfs.map(function(raw, index) {
+            var prefix = 'newgrfs[' + index + ']';
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) newGrfError(prefix, 'must be an object');
+            var grfid = normalizeNewGrfHex(raw.grfid, 8, 'grfid');
+            if (seen.has(grfid)) newGrfError('newgrfs', 'contains duplicate grfid ' + grfid);
+            seen.add(grfid);
+            var engineMd5 = normalizeNewGrfHex(raw.engine_md5, 32, 'engine_md5');
+            if (!Array.isArray(raw.params) || raw.params.length > 128) newGrfError(prefix + '.params', 'must be an array of at most 128 values');
+            var params = raw.params.map(function(value, paramIndex) {
+                if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) newGrfError(prefix + '.params[' + paramIndex + ']', 'must be an unsigned 32-bit integer');
+                return value;
+            });
+            if (newGrfSources.indexOf(raw.source) === -1) newGrfError(prefix + '.source', 'is not a valid NewGRF source');
+            if (!Number.isSafeInteger(raw.download_bytes) || raw.download_bytes < 0) newGrfError(prefix + '.download_bytes', 'must be a safe non-negative integer');
+            if (typeof raw.license_ref !== 'string' || raw.license_ref.trim() === '') newGrfError(prefix + '.license_ref', 'must be a non-empty string');
+            var item = { grfid: grfid, engine_md5: engineMd5, params: params, source: raw.source, download_bytes: raw.download_bytes, license_ref: raw.license_ref };
+            if (Object.prototype.hasOwnProperty.call(raw, 'name')) {
+                if (typeof raw.name !== 'string') newGrfError(prefix + '.name', 'must be a string');
+                item.name = raw.name;
+            }
+            if (raw.sha256 !== undefined) item.sha256 = normalizeNewGrfHex(raw.sha256, 64, 'sha256');
+            if (Object.prototype.hasOwnProperty.call(raw, 'archive_url')) {
+                if (raw.source !== 'redistributable' || raw.sha256 === undefined) newGrfError(prefix + '.archive_url', 'requires redistributable source and sha256');
+                var decodedArchiveUrl;
+                try {
+                    decodedArchiveUrl = decodeURIComponent(raw.archive_url);
+                } catch (archiveUrlError) {
+                    newGrfError(prefix + '.archive_url', 'must be a safe same-origin absolute path');
+                }
+                if (typeof raw.archive_url !== 'string' || raw.archive_url.charAt(0) !== '/' || raw.archive_url.indexOf('//') !== -1 || raw.archive_url.indexOf('..') !== -1 || raw.archive_url.indexOf('\\') !== -1 || /%2e|%2f|%5c/i.test(raw.archive_url) || /[\u0000-\u001f\u007f]/.test(raw.archive_url) || decodedArchiveUrl === undefined || /[\u0000-\u001f\u007f]/.test(decodedArchiveUrl) || decodedArchiveUrl.indexOf('\\') !== -1 || decodedArchiveUrl.indexOf('//') !== -1 || decodedArchiveUrl.split('/').indexOf('..') !== -1) {
+                    newGrfError(prefix + '.archive_url', 'must be a safe same-origin absolute path');
+                }
+                item.archive_url = raw.archive_url;
+            }
+            return item;
+        });
+        return freezeNewGrfValue({ schema: 1, room_id: roomId, build_id: buildId, world_generation: manifest.world_generation, preset_revision: presetRevision, newgrfs: newgrfs });
+    }
+
+    function getNewGrfBridge(name, resultType, argTypes) {
+        if (typeof Module.cwrap !== 'function') throw new Error('OpenTTD NewGRF bridge is unavailable');
+        if (!newGrfBridgeCache[name]) newGrfBridgeCache[name] = Module.cwrap(name, resultType, argTypes);
+        if (typeof newGrfBridgeCache[name] !== 'function') throw new Error('OpenTTD NewGRF bridge is unavailable: ' + name);
+        return newGrfBridgeCache[name];
+    }
+
+    function parseNewGrfBridgeJson(name, resultType, argTypes, args) {
+        var value = getNewGrfBridge(name, resultType, argTypes).apply(null, args || []);
+        try {
+            return JSON.parse(value);
+        } catch (err) {
+            throw new Error('OpenTTD NewGRF bridge returned invalid JSON for ' + name + ': ' + err.message);
+        }
+    }
+
+    function getLocalNewGrfs() {
+        if (syncfsInitialInFlight) throw new Error('Initial browser storage sync is not complete');
+        if (window.openttd_fs_load_failed) throw makeLoadFailedError();
+        if (!window.openttdNewGRF.isAvailable()) throw new Error('OpenTTD NewGRF bridge is unavailable');
+        return parseNewGrfBridgeJson('em_openttd_get_local_newgrfs_json', 'string', [], []);
+    }
+
+    function classifyNewGrfManifest(manifest, localGrfsOverride) {
+        var canonical = validateNewGrfManifest(manifest);
+        var localResult = localGrfsOverride === undefined ? getLocalNewGrfs() : null;
+        if (localResult && localResult.scan_completed !== true) throw new Error('Local NewGRF scan has not completed yet');
+        var localGrfs = localGrfsOverride === undefined ? localResult.grfs : localGrfsOverride;
+        if (!Array.isArray(localGrfs)) newGrfError('localGrfs', 'must be an array');
+        var items = canonical.newgrfs.map(function(entry) {
+            var localMatches = localGrfs.filter(function(local) {
+                return local && typeof local === 'object' && String(local.grfid || '').toLowerCase() === entry.grfid;
+            }).map(function(local) { return Object.assign({}, local); });
+            var exact = localMatches.some(function(local) { return local.invalid !== true && String(local.engine_md5 || '').toLowerCase() === entry.engine_md5; });
+            var hasDifferentLocalVersion = localMatches.some(function(local) { return String(local.engine_md5 || '').toLowerCase() !== entry.engine_md5; });
+            var hasInvalidExact = localMatches.some(function(local) { return local.invalid === true && String(local.engine_md5 || '').toLowerCase() === entry.engine_md5; });
+            var status;
+            var canAutoDownload = false;
+            if (exact) {
+                status = 'installed';
+            } else if (hasInvalidExact) {
+                status = 'invalid_local';
+            } else if (entry.source === 'private' || entry.source === 'local') {
+                status = 'manual_only';
+            } else if (hasDifferentLocalVersion) {
+                status = 'different_version';
+                canAutoDownload = true;
+            } else {
+                status = 'missing';
+                canAutoDownload = true;
+            }
+            return Object.assign({}, entry, { status: status, canAutoDownload: canAutoDownload, hasDifferentLocalVersion: hasDifferentLocalVersion, localMatches: localMatches });
+        });
+        var summary = { total: items.length, installed: 0, different_version: 0, missing: 0, manual_only: 0, invalid_local: 0, auto_download_count: 0, auto_download_bytes: 0, can_auto_join: true };
+        items.forEach(function(item) {
+            summary[item.status] += 1;
+            if (item.canAutoDownload) {
+                summary.auto_download_count += 1;
+                summary.auto_download_bytes += item.download_bytes;
+            }
+            if (item.status === 'manual_only' || item.status === 'invalid_local') summary.can_auto_join = false;
+        });
+        return { ok: true, summary: summary, items: items };
+    }
+
+    window.openttdNewGRF = {
+        isAvailable: function() {
+            return runtimeReady === true && typeof Module.cwrap === 'function' && newGrfBridgeNames.every(function(name) {
+                return typeof Module['_' + name] === 'function';
+            });
+        },
+        waitForInitialSync: function() {
+            return Promise.all([waitForInitialSyncReady(), runtimeReadyPromise]).then(function() {
+                if (window.openttd_fs_load_failed) throw makeLoadFailedError();
+            });
+        },
+        flushStorage: function() {
+            return window.openttdNewGRF.waitForInitialSync().then(function() {
+                return new Promise(function(resolve, reject) {
+                    if (typeof window.openttd_syncfs !== 'function') return reject(new Error('Storage sync is unavailable'));
+                    window.openttd_syncfs(function(err) {
+                        if (err || window.openttd_fs_load_failed) return reject(err || makeLoadFailedError());
+                        resolve();
+                    });
+                });
+            });
+        },
+        validateManifest: validateNewGrfManifest,
+        classifyManifest: classifyNewGrfManifest,
+        getLocalNewGRFs: getLocalNewGrfs,
+        rescanNewGRFs: async function(options) {
+            options = options || {};
+            await window.openttdNewGRF.waitForInitialSync();
+            if (!window.openttdNewGRF.isAvailable()) throw new Error('OpenTTD NewGRF bridge is unavailable');
+            var timeoutMs = options.timeoutMs === undefined ? 15000 : options.timeoutMs;
+            if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new TypeError('timeoutMs must be a non-negative number');
+            var starting = getLocalNewGrfs();
+            var startGeneration = Number(starting.scan_generation) || 0;
+            if (!getNewGrfBridge('em_openttd_rescan_newgrfs', 'number', [])()) throw new Error('NewGRF rescan could not be started');
+            var startedAt = Date.now();
+            while (Date.now() - startedAt <= timeoutMs) {
+                var current = getLocalNewGrfs();
+                if (current.scan_generation > startGeneration && !current.scan_in_progress) return current;
+                await new Promise(function(resolve) { setTimeout(resolve, 25); });
+            }
+            throw new Error('NewGRF rescan timed out');
+        },
+        ensureClientName: function(preferredName) {
+            return getNewGrfBridge('em_openttd_ensure_client_name', 'number', ['string'])(preferredName || '') === 1;
+        },
+        connectGame: async function(connectionString, options) {
+            options = options || {};
+            await window.openttdNewGRF.waitForInitialSync();
+            if (!connectionString || typeof connectionString !== 'string') throw new TypeError('connectionString must be a non-empty string');
+            if (!window.openttdNewGRF.ensureClientName(options.clientName || '')) return false;
+            return getNewGrfBridge('em_openttd_connect_game', 'number', ['string', 'string', 'string'])(connectionString, options.clientName || '', options.serverPassword || '') === 1;
+        },
+        getNetworkStatus: function() {
+            if (!window.openttdNewGRF.isAvailable()) throw new Error('OpenTTD NewGRF bridge is unavailable');
+            return parseNewGrfBridgeJson('em_openttd_get_network_status_json', 'string', [], []);
+        },
+        lookupMissingNewGRFs: function(items) {
+            if (!Array.isArray(items)) throw new TypeError('items must be an array');
+            if (syncfsInitialInFlight || window.openttd_fs_load_failed || !runtimeReady) throw new Error('OpenTTD storage or runtime is not ready');
+            var eligible = items.filter(function(item) { return item && item.source !== 'private' && item.source !== 'local' && item.canAutoDownload !== false; });
+            if (eligible.length === 0) return false;
+            return getNewGrfBridge('em_openttd_content_lookup_newgrfs', 'number', ['string'])(JSON.stringify(eligible)) === 1;
+        },
+        startContentDownload: function(options) {
+            options = options || {};
+            if (syncfsInitialInFlight || window.openttd_fs_load_failed || !runtimeReady) throw new Error('OpenTTD storage or runtime is not ready');
+            return parseNewGrfBridgeJson('em_openttd_content_download_selected', 'string', ['number'], [options.useFallback === false ? 0 : 1]);
+        },
+        cancelContentDownload: function() {
+            return getNewGrfBridge('em_openttd_content_cancel', 'number', [])() === 1;
+        },
+        getContentStatus: function() {
+            return parseNewGrfBridgeJson('em_openttd_content_get_status_json', 'string', [], []);
+        },
+    };
 });
