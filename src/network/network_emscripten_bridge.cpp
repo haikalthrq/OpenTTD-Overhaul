@@ -52,6 +52,7 @@ struct BridgeContentCallback final : ContentCallback {
 	bool cancelled = false;
 	bool lookup_active = false;
 	bool download_active = false;
+	uint64_t download_generation = 0;
 	uint lookup_requested_count = 0;
 	uint lookup_received = 0;
 	uint total_files = 0;
@@ -353,6 +354,10 @@ const char *CDECL em_openttd_content_download_selected(int use_fallback)
 		g_content_download_json = json{{"started", false}, {"files", 0}, {"bytes", 0}, {"error", "download_already_active"}}.dump(-1, ' ', false, json::error_handler_t::replace);
 		return g_content_download_json.c_str();
 	}
+	if (g_content_callback.lookup_active) {
+		g_content_download_json = json{{"started", false}, {"files", 0}, {"bytes", 0}, {"error", "lookup_still_active"}}.dump(-1, ' ', false, json::error_handler_t::replace);
+		return g_content_download_json.c_str();
+	}
 	_network_content_client.UnselectAll();
 	for (const ContentInfo &ci : _network_content_client.Info()) {
 		if (g_content_callback.MatchesRequested(ci) && ci.IsValid() && ci.state != ContentInfo::State::AlreadyHere && ci.state != ContentInfo::State::DoesNotExist && ci.state != ContentInfo::State::Invalid) {
@@ -367,14 +372,17 @@ const char *CDECL em_openttd_content_download_selected(int use_fallback)
 	}
 	uint files = 0;
 	uint64_t bytes = 0;
+	g_content_callback.disconnected = false;
+	g_content_callback.cancelled = false;
+	g_content_callback.last_error.clear();
 	_network_content_client.DownloadSelectedContent(files, bytes, use_fallback != 0);
 	g_content_callback.total_files = files;
 	g_content_callback.files_completed = 0;
 	g_content_callback.total_bytes = bytes;
 	g_content_callback.bytes_downloaded = 0;
-	g_content_callback.download_active = files != 0;
-	g_content_callback.cancelled = false;
-	g_content_download_json = json{{"started", files != 0}, {"files", files}, {"bytes", bytes}}.dump(-1, ' ', false, json::error_handler_t::replace);
+	if (files != 0) g_content_callback.download_generation++;
+	g_content_callback.download_active = (files != 0 && !g_content_callback.disconnected && g_content_callback.last_error.empty());
+	g_content_download_json = json{{"started", files != 0}, {"files", files}, {"bytes", bytes}, {"download_generation", g_content_callback.download_generation}}.dump(-1, ' ', false, json::error_handler_t::replace);
 	return g_content_download_json.c_str();
 }
 
@@ -383,6 +391,7 @@ int CDECL em_openttd_content_cancel()
 	AddContentCallbackOnce();
 	g_content_callback.cancelled = true;
 	g_content_callback.download_active = false;
+	g_content_callback.lookup_active = false;
 	_network_content_client.Cancel();
 	return 1;
 }
@@ -414,10 +423,12 @@ const char *CDECL em_openttd_content_get_status_json()
 		{"cancelled", g_content_callback.cancelled},
 		{"lookup_active", g_content_callback.lookup_active},
 		{"download_active", g_content_callback.download_active},
+		{"download_generation", g_content_callback.download_generation},
 		{"lookup_requested", g_content_callback.lookup_requested_count > 0},
 		{"lookup_requested_count", g_content_callback.lookup_requested_count},
 		{"lookup_received", g_content_callback.lookup_received},
 		{"lookup_matched_count", g_content_callback.CountMatchedRequested()},
+		{"requested_count", g_content_callback.requested_grfs.size()},
 		{"unresolved_dependencies", g_content_callback.CountUnresolvedDependencies()},
 		{"total_files", g_content_callback.total_files},
 		{"files_completed", g_content_callback.files_completed},

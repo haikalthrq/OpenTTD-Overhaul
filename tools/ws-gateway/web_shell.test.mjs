@@ -34,8 +34,11 @@ class MockElement {
         this.listeners = new Map();
         this.focused = false;
         this.clicked = false;
+        this.attributes = {};
         this._rect = { left: 100, right: 500, top: 100, bottom: 400 };
     }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    removeAttribute(name) { delete this.attributes[name]; if (name === 'value') this.value = ''; }
     get firstChild() {
         return this.children.length > 0 ? this.children[0] : null;
     }
@@ -104,6 +107,7 @@ function loadWebShell({
     const notifications = [];
 
     const ids = [
+        ...['newgrf-join-dialog','newgrf-sr-status','newgrf-room-meta','newgrf-close-btn','newgrf-build-mismatch-banner','newgrf-build-mismatch-text','newgrf-build-redirect-link','newgrf-tab-lock-banner','newgrf-tab-lock-text','newgrf-quota-banner','newgrf-quota-text','newgrf-generation-banner','newgrf-generation-text','newgrf-review-updated-btn','newgrf-summary-section','newgrf-summary-packages','newgrf-summary-size','newgrf-summary-storage','newgrf-summary-sources','newgrf-packages-section','newgrf-packages-count','newgrf-package-list','newgrf-scroll-hint','newgrf-deps-section','newgrf-deps-list','newgrf-progress-section','newgrf-progress-label','newgrf-progress-bar','newgrf-progress-detail','newgrf-failure-section','newgrf-failure-summary','newgrf-preserved-note','newgrf-failed-list','newgrf-retry-btn','newgrf-manual-import-btn','newgrf-manual-hint','newgrf-consent-note','newgrf-cancel-btn','newgrf-confirm-btn'].map(id => [id === 'newgrf-join-dialog' ? 'dialog' : 'div', id]),
         ['div', 'save-hud'],
         ['span', 'save-hud-dot'],
         ['span', 'save-hud-label'],
@@ -155,6 +159,7 @@ function loadWebShell({
     const document = {
         body,
         getElementById: (id) => elements.get(id) || null,
+        createTextNode: (text) => { const el = new MockElement('text'); el.textContent = text; return el; },
         createElement: (tag) => {
             const el = new MockElement(tag);
             if (tag === 'a') createdDownloads.push(el);
@@ -189,6 +194,9 @@ function loadWebShell({
         document,
         navigator,
         HTMLDialogElement,
+        AbortController,
+        CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
+        dispatchEvent(event) { for (const fn of windowListeners.get(event.type) || []) fn(event); },
         MessageChannel: MockMessageChannel,
         Blob,
         URL: {
@@ -823,5 +831,118 @@ describe('os/emscripten/web_shell.js Round 5 regression gates', () => {
             await new Promise((r) => setImmediate(r));
             assert.equal(env.get('source-code-link').href, undefined, url);
         }
+    });
+});
+
+describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', () => {
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const plan = (overrides = {}) => ({
+        manifest: { room_id: 'room', world_generation: 2, preset_revision: 3 },
+        buildCheck: { matched: true }, classification: { summary: { installed: 1, manual_only: 0 } },
+        items: [], dependencies: [], totalDownloadCount: 0, totalDownloadBytes: 0,
+        quota: { status: 'ok', availableBytes: 2048, quotaBytes: 4096, requiredBytes: 1024 },
+        canProceed: true, blockReason: null, ...overrides,
+    });
+    const item = { grfid: 'abcd', engine_md5: '1234567890', name: 'Train', status: 'missing', source: 'bananas', license_ref: 'GPLv2', resolvedBytes: 2048 };
+    test('native dialog, progress, live region and CSS', () => {
+        const markup = SHELL_HTML_SOURCE.match(/<dialog id="newgrf-join-dialog"[\s\S]*?<\/dialog>/)[0];
+        assert.ok(markup.indexOf('id="newgrf-failure-section"') < markup.indexOf('id="newgrf-summary-section"'));
+        assert.ok(markup.indexOf('id="newgrf-progress-section"') < markup.indexOf('id="newgrf-summary-section"'));
+        assert.match(markup, /aria-labelledby="newgrf-dialog-title" closedby="closerequest"/);
+        assert.doesNotMatch(markup, /role="dialog"|aria-modal=/);
+        assert.match(markup, /<label[^>]*for="newgrf-progress-bar"/);
+        assert.match(markup, /<progress id="newgrf-progress-bar"[^>]*><\/progress>/);
+        assert.match(markup, /id="newgrf-sr-status"[^>]*aria-live="polite"/);
+        assert.match(SHELL_HTML_SOURCE, /dialog#newgrf-join-dialog\[open\]\s*\{\s*display:\s*flex/);
+        assert.match(SHELL_HTML_SOURCE, /progress\.newgrf-progress::-webkit-progress-value/);
+        assert.match(SHELL_HTML_SOURCE, /progress\.newgrf-progress::-moz-progress-bar/);
+    });
+    test('renders empty, package, manual, build and quota previews', async () => {
+        const cases = [
+            [plan(), e => { assert.equal(e.get('newgrf-confirm-btn').textContent, 'Gabung Room'); assert.match(e.get('newgrf-package-list').children[0].textContent, /Tidak ada NewGRF/); }],
+            [plan({ items: [item], dependencies: [{ name: 'Dependency' }], totalDownloadCount: 1, totalDownloadBytes: 2048 }), e => { assert.equal(e.get('newgrf-package-list').children[0].children[2].dataset.status, 'missing'); assert.equal(e.get('newgrf-deps-section').hidden, false); assert.match(e.get('newgrf-summary-size').textContent, /2.0 KiB/); assert.match(e.get('newgrf-summary-storage').textContent, /4.0 KiB/); }],
+            [plan({ items: [{ ...item, status: 'manual_only' }], canProceed: false, blockReason: 'manual_required' }), e => { assert.equal(e.get('newgrf-confirm-btn').disabled, true); assert.match(e.get('newgrf-failure-summary').textContent, /lokal/); }],
+            [plan({ canProceed: false, blockReason: 'build_mismatch', buildCheck: { redirectUrl: '/build/' } }), e => { assert.equal(e.get('newgrf-build-mismatch-banner').hidden, false); assert.equal(e.get('newgrf-build-redirect-link').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
+            [plan({ canProceed: false, blockReason: 'quota_insufficient', quota: { status: 'insufficient', shortfallBytes: 100 } }), e => { assert.equal(e.get('newgrf-quota-banner').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
+        ];
+        for (const [preview, check] of cases) {
+            const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => preview };
+            const finished = env.window.openttdWebShell.openNewGrfJoinDialog(preview.manifest, {}); await tick(); check(env);
+            env.window.openttdWebShell.cancelNewGrfJoin(); assert.equal((await finished).action, 'cancelled');
+        }
+    });
+    test('executes progress and completes', async () => {
+        const env = loadWebShell(); let calls = 0;
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => plan({ totalDownloadCount: 1 }), executeRoomJoin: async (_p, o) => { calls++; o.onProgress({ stage: 'download', percent: null }); assert.equal(env.get('newgrf-progress-bar').value, ''); o.onProgress({ stage: 'download', percent: 50 }); assert.equal(env.get('newgrf-progress-bar').value, 50); return { ok: true }; } };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
+        assert.equal((await done).action, 'completed'); assert.equal(calls, 1); assert.equal(env.get('newgrf-join-dialog').open, false); assert.equal(env.get('newgrf-progress-bar').attributes.tabindex, undefined);
+    });
+    test('button and Escape abort active work', async () => {
+        for (const escape of [false, true]) {
+            const env = loadWebShell(); let signal;
+            env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: (_p, o) => new Promise(resolve => { signal = o.signal; signal.addEventListener('abort', () => resolve({ cancelled: true, stage: 'cancelled' })); }) };
+            const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); const executing = env.window.openttdWebShell.confirmNewGrfJoin();
+            let prevented = false; if (escape) env.get('newgrf-join-dialog').dispatch('cancel', { preventDefault() { prevented = true; } }); else env.get('newgrf-cancel-btn').dispatch('click');
+            assert.equal(signal.aborted, true); if (escape) assert.equal(prevented, true); await executing; assert.equal((await done).action, 'cancelled');
+        }
+    });
+    test('failure preserves downloads, manual import and retry prepares again', async () => {
+        const env = loadWebShell(); let prepares = 0, runs = 0, event;
+        env.window.addEventListener('openttd:request-manual-newgrf-import', ev => { event = ev; });
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => { prepares++; return plan(); }, executeRoomJoin: async () => ++runs === 1 ? { stage: 'download_failed', error: 'failed', downloadedPackages: [item], failedPackages: [{ ...item, reason: 'network' }] } : { ok: true } };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
+        assert.equal(env.get('newgrf-progress-section').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /gagal disiapkan/); assert.equal(env.get('newgrf-preserved-note').hidden, false); assert.match(env.get('newgrf-failed-list').children[0].textContent, /Train.*network/);
+        env.get('newgrf-manual-import-btn').dispatch('click'); assert.equal(event.detail.failedPackages.length, 1); assert.equal(env.get('newgrf-manual-hint').hidden, false);
+        env.get('newgrf-retry-btn').dispatch('click'); await tick(); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().phase, 'consent'); assert.equal(prepares, 2); assert.equal(runs, 1); await env.window.openttdWebShell.confirmNewGrfJoin(); assert.equal((await done).action, 'completed'); assert.equal(runs, 2);
+    });
+    test('changed generation requires review and re-consent', async () => {
+        const env = loadWebShell(); const updated = plan({ items: [item], totalDownloadCount: 1 });
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: async () => ({ stage: 'world_generation_changed', previousGeneration: 2, currentGeneration: 3, latestPlan: updated }) };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
+        assert.equal(env.get('newgrf-generation-banner').hidden, false); assert.match(env.get('newgrf-consent-note').textContent, /Preset room berubah/); env.get('newgrf-review-updated-btn').dispatch('click'); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().plan, updated); assert.equal(env.get('newgrf-confirm-btn').textContent, 'Unduh & Gabung'); env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+    });
+    test('consent notes reflect preview and active states', async () => {
+        for (const [preview, phrase] of [
+            [plan(), /Semua paket NewGRF sudah siap/],
+            [plan({ totalDownloadCount: 1 }), /Dengan menekan Unduh/],
+            [plan({ blockReason: 'manual_required', canProceed: false }), /tidak dapat diunduh otomatis/],
+            [plan({ blockReason: 'quota_insufficient', canProceed: false }), /Ruang penyimpanan browser tidak mencukupi/],
+        ]) {
+            const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => preview };
+            const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick();
+            assert.match(env.get('newgrf-consent-note').textContent, phrase);
+            env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+        }
+        const env = loadWebShell(); let signal;
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: (_p, o) => new Promise(resolve => { signal = o.signal; signal.addEventListener('abort', () => resolve({ cancelled: true })); }) };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); const run = env.window.openttdWebShell.confirmNewGrfJoin();
+        assert.match(env.get('newgrf-consent-note').textContent, /sinkronisasi sedang berjalan/);
+        env.window.openttdWebShell.cancelNewGrfJoin(); assert.match(env.get('newgrf-consent-note').textContent, /Membatalkan unduhan/); await run; await done;
+    });
+    test('flush failure does not claim downloaded packages were persisted', async () => {
+        const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: async () => ({ stage: 'flush_failed', downloadedPackages: [item] }) };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
+        assert.equal(env.get('newgrf-preserved-note').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /Gagal menyinkronkan/);
+        env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+    });
+    test('force close aborts execution and queued close cannot cancel immediate reopen', async () => {
+        const env = loadWebShell(); let signal;
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: (_p, o) => new Promise(resolve => { signal = o.signal; o.onProgress({ stage: 'flushing', cancellable: false }); signal.addEventListener('abort', () => resolve({ cancelled: true })); }) };
+        const dialog = env.get('newgrf-join-dialog'); const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); const run = env.window.openttdWebShell.confirmNewGrfJoin();
+        dialog.close(); assert.equal(signal.aborted, true); assert.equal((await done).action, 'cancelled'); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().phase, 'idle'); await run;
+        const next = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); dialog.dispatch('close'); await tick(); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().phase, 'consent');
+        env.window.openttdWebShell.cancelNewGrfJoin(); assert.equal((await next).action, 'cancelled');
+    });
+    test('cancelling preparation aborts lookup signal', async () => {
+        const env = loadWebShell(); let signal;
+        env.window.openttdNewGRF = { prepareRoomJoin: (_m, o) => new Promise(resolve => { signal = o.signal; signal.addEventListener('abort', () => resolve(plan())); }) };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); env.window.openttdWebShell.cancelNewGrfJoin();
+        assert.equal(signal.aborted, true); assert.equal((await done).action, 'cancelled');
+    });
+    test('isolates SDL events and canvas focus', async () => {
+        const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => plan() };
+        const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick();
+        for (const type of ['keydown', 'keyup', 'keypress', 'mousedown', 'mouseup', 'wheel']) { let stopped = false, prevented = false; env.get('newgrf-join-dialog').dispatch(type, { stopPropagation() { stopped = true; }, preventDefault() { prevented = true; } }); assert.equal(stopped, true); assert.equal(prevented, false); }
+        env.get('canvas').dispatch('click'); assert.equal(env.get('canvas').focused, false); env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
 });

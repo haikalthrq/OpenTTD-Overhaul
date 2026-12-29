@@ -2636,7 +2636,347 @@ Module.preRun.push(function() {
         return { ok: true, summary: summary, items: items };
     }
 
+    function roomAbortError() {
+        var err = new Error('Operation aborted');
+        err.name = 'AbortError';
+        return err;
+    }
+
+    function roomCheckAbort(signal) {
+        if (signal && signal.aborted) throw roomAbortError();
+    }
+
+    function roomDelay(ms, signal) {
+        return new Promise(function(resolve, reject) {
+            if (signal && signal.aborted) return reject(roomAbortError());
+            var timer = setTimeout(done, ms);
+            function done() {
+                if (signal) signal.removeEventListener('abort', aborted);
+                resolve();
+            }
+            function aborted() {
+                clearTimeout(timer);
+                signal.removeEventListener('abort', aborted);
+                reject(roomAbortError());
+            }
+            if (signal) signal.addEventListener('abort', aborted, { once: true });
+        });
+    }
+
+    function safeRoomPath(path) {
+        if (typeof path !== 'string' || path.charAt(0) !== '/' || /\/\/|\.\.|\\|[\u0000-\u001f\u007f]|%2e|%2f|%5c/i.test(path)) return false;
+        try {
+            var decoded = decodeURIComponent(path);
+            return !/\/\/|\\|[\u0000-\u001f\u007f]/.test(decoded) && decoded.split('/').indexOf('..') === -1;
+        } catch (_err) { return false; }
+    }
+
+    function roomTimeout(value, fallback) {
+        return Number.isFinite(value) && value >= 0 ? value : fallback;
+    }
+
+    var CONTENT_STATE_UNSELECTED = 0;
+    var CONTENT_STATE_SELECTED = 1;
+    var CONTENT_STATE_AUTOSELECTED = 2;
+    var CONTENT_STATE_ALREADY_HERE = 3;
+    var CONTENT_STATE_DOES_NOT_EXIST = 4;
+    var CONTENT_STATE_INVALID = 5;
+    var MAX_REDISTRIBUTABLE_BYTES = 128 * 1024 * 1024;
+
+    async function roomLookup(targets, options) {
+        var api = window.openttdNewGRF;
+        roomCheckAbort(options.signal);
+        if (!api.lookupMissingNewGRFs(targets)) throw new Error('BaNaNaS lookup could not be started');
+        var start = Date.now(), changed = start, previous = null, st;
+        try {
+            while (true) {
+                roomCheckAbort(options.signal);
+                st = api.getContentStatus();
+                var progress = JSON.stringify([st.lookup_received, st.lookup_matched_count, st.unresolved_dependencies, st.items]);
+                if (progress !== previous) { previous = progress; changed = Date.now(); }
+                if (!st.lookup_active || st.disconnected || st.last_error || Date.now() - start >= roomTimeout(options.lookupTimeoutMs, 15000) ||
+                    (st.connected && st.lookup_received > 0 && Date.now() - changed >= roomTimeout(options.lookupQuietMs, 2500))) return st;
+                await roomDelay(50, options.signal);
+            }
+        } catch (err) {
+            if (err.name === 'AbortError') api.cancelContentDownload();
+            throw err;
+        }
+    }
+
+    function roomContentMatch(item, ci) {
+        return ci && String(ci.grfid || '').toLowerCase() === item.grfid && String(ci.engine_md5 || '').toLowerCase() === item.engine_md5;
+    }
+
+    async function checkRoomQuota(downloadBytes, options) {
+        if (downloadBytes === undefined) downloadBytes = 0;
+        if (!Number.isFinite(downloadBytes) || downloadBytes < 0) throw new TypeError('downloadBytes must be a non-negative finite number');
+        var headroom = options && Number.isFinite(options.saveHeadroomBytes) && options.saveHeadroomBytes >= 0 ? options.saveHeadroomBytes : 32 * 1024 * 1024;
+        var required = downloadBytes > 0 ? downloadBytes * 2 + headroom : 0;
+        var result = { status: 'unavailable', usageBytes: null, quotaBytes: null, availableBytes: null, downloadBytes: downloadBytes, requiredBytes: required, saveHeadroomBytes: headroom, shortfallBytes: 0 };
+        try {
+            if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
+                var estimate = await navigator.storage.estimate();
+                if (estimate && Number.isFinite(estimate.usage) && Number.isFinite(estimate.quota)) {
+                    result.usageBytes = estimate.usage; result.quotaBytes = estimate.quota;
+                    result.availableBytes = Math.max(0, estimate.quota - estimate.usage);
+                    result.shortfallBytes = Math.max(0, required - result.availableBytes);
+                    result.status = result.availableBytes >= required ? 'ok' : 'insufficient';
+                }
+            }
+        } catch (_err) { /* Storage estimates are advisory. */ }
+        return result;
+    }
+
+    async function prepareRoomJoin(manifest, options) {
+        options = options || {};
+        var api = window.openttdNewGRF, canonical = validateNewGrfManifest(manifest);
+        var active = typeof options.activeBuildId === 'string' ? options.activeBuildId : getBuildId();
+        var matched = canonical.build_id === active;
+        var redirect = !matched && safeRoomPath(options.buildRedirectBase) ? options.buildRedirectBase.replace(/\/+$/, '') + '/' + encodeURIComponent(canonical.build_id) + '/' : null;
+        var buildCheck = { matched: matched, expectedBuildId: canonical.build_id, actualBuildId: active, redirectUrl: redirect };
+        if (!matched) return { ok: false, manifest: canonical, buildCheck: buildCheck, classification: null, items: [], dependencies: [], totalDownloadCount: 0, totalDownloadBytes: 0, quota: await api.checkStorageQuota(0, options), canProceed: false, blockReason: 'build_mismatch', error: 'Room requires build ' + canonical.build_id + ' (active build is ' + active + ')' };
+        roomCheckAbort(options.signal);
+        await api.waitForInitialSync();
+        var start = Date.now();
+        while (true) {
+            roomCheckAbort(options.signal);
+            if (getLocalNewGrfs().scan_completed === true) break;
+            if (Date.now() - start >= roomTimeout(options.scanTimeoutMs, 10000)) throw new Error('Local NewGRF scan timed out');
+            await roomDelay(25, options.signal);
+        }
+        var classification = classifyNewGrfManifest(canonical);
+        var items = classification.items.map(function(item) { return Object.assign({}, item, { resolvedBytes: item.canAutoDownload ? item.download_bytes : 0, bananasResolved: false, bananasMissing: false, bananasContentId: null, bananasFilename: null, bananasFilesize: null, bananasDependencies: [] }); });
+        var targets = items.filter(function(item) { return item.canAutoDownload && item.source === 'bananas'; });
+        var dependencies = [], lookupError = null;
+        if (!options.skipBaNaNaSLookup && targets.length) {
+            var st = await roomLookup(targets, options), content = Array.isArray(st.items) ? st.items : [], matchedContent = [];
+            targets.forEach(function(item) {
+                var ci = content.find(function(candidate) { return roomContentMatch(item, candidate) && candidate.state !== CONTENT_STATE_DOES_NOT_EXIST && candidate.state !== CONTENT_STATE_INVALID && (candidate.filesize > 0 || candidate.selected === true || candidate.state === CONTENT_STATE_SELECTED || candidate.state === CONTENT_STATE_AUTOSELECTED || candidate.state === CONTENT_STATE_ALREADY_HERE); });
+                if (!ci) { item.bananasMissing = true; return; }
+                matchedContent.push(ci); item.bananasResolved = true; item.bananasContentId = ci.id; item.bananasFilename = ci.filename;
+                item.bananasFilesize = ci.filesize; item.bananasDependencies = Array.isArray(ci.dependencies) ? ci.dependencies.slice() : [];
+                item.resolvedBytes = typeof ci.filesize === 'number' && ci.filesize > 0 ? ci.filesize : item.download_bytes;
+            });
+            var visited = new Set(), queue = [];
+            matchedContent.forEach(function(ci) { if (Array.isArray(ci.dependencies)) queue.push.apply(queue, ci.dependencies); });
+            while (queue.length) {
+                var id = queue.shift(); if (visited.has(id)) continue; visited.add(id);
+                var dep = content.find(function(ci) { return ci.id === id; });
+                if (!dep) continue;
+                if (Array.isArray(dep.dependencies)) queue.push.apply(queue, dep.dependencies);
+                if (!targets.some(function(item) { return roomContentMatch(item, dep); }) && dep.state !== CONTENT_STATE_DOES_NOT_EXIST && dep.state !== CONTENT_STATE_INVALID && dep.state !== CONTENT_STATE_ALREADY_HERE && (dep.selected === true || dep.state === CONTENT_STATE_SELECTED || dep.state === CONTENT_STATE_AUTOSELECTED || dep.filesize > 0)) dependencies.push(dep);
+            }
+            if (st.last_error || (st.disconnected && matchedContent.length < targets.length) || (!st.connected && st.lookup_received === 0) || st.unresolved_dependencies > 0) lookupError = st.last_error || (st.unresolved_dependencies > 0 ? 'BaNaNaS dependency lookup did not finish (' + st.unresolved_dependencies + ' unresolved)' : st.disconnected ? 'BaNaNaS lookup disconnected' : 'BaNaNaS lookup timed out before connecting');
+        }
+        var downloadable = items.filter(function(item) { return item.canAutoDownload && !item.bananasMissing; });
+        var count = downloadable.length + dependencies.length;
+        var bytes = downloadable.reduce(function(sum, item) { return sum + item.resolvedBytes; }, 0) + dependencies.reduce(function(sum, item) { return sum + (Number.isFinite(item.filesize) && item.filesize > 0 ? item.filesize : 0); }, 0);
+        var quota = await api.checkStorageQuota(bytes, options), reason = null, error = null;
+        if (lookupError) { reason = 'lookup_failed'; error = lookupError; }
+        else if (classification.summary.manual_only || classification.summary.invalid_local || items.some(function(item) { return item.bananasMissing; })) { reason = 'manual_required'; error = 'One or more required NewGRFs cannot be downloaded automatically and require manual import or repair.'; }
+        else if (count && window.openttd_fs_tab_locked) { reason = 'tab_locked'; error = 'Another tab holds the save writer lock; reload to download NewGRFs.'; }
+        else if (count && quota.status === 'insufficient') { reason = 'quota_insufficient'; error = 'Insufficient browser storage quota for required NewGRFs and save headroom.'; }
+        return { ok: !reason, manifest: canonical, buildCheck: buildCheck, classification: classification, items: items, dependencies: dependencies, totalDownloadCount: count, totalDownloadBytes: bytes, quota: quota, canProceed: !reason, blockReason: reason, error: error };
+    }
+
+    function validateRoomTar(bytes) {
+        var offset = 0, count = 0;
+        while (offset + 512 <= bytes.byteLength) {
+            var header = bytes.subarray(offset, offset + 512);
+            if (isAllZeroBlock(header)) {
+                for (var z = offset; z < bytes.byteLength; z++) if (bytes[z] !== 0) throw new Error('Invalid TAR trailing data');
+                if (!count) throw new Error('Empty TAR archive');
+                return;
+            }
+            if (++count > MAX_TAR_HEADERS) throw new Error('Too many TAR headers');
+            var magic = readAsciiZ(header, 257, 6), size = parseOctalField(header, 124, 12);
+            if ((magic !== 'ustar' && magic !== 'ustar ') || !hasValidTarChecksum(header) || size === null) throw new Error('Invalid TAR header');
+            var name = readAsciiZ(header, 0, 100), prefix = readAsciiZ(header, 345, 155), full = prefix ? prefix + '/' + name : name;
+            if (!full || full.charAt(0) === '/' || /[\\:\u0000-\u001f\u007f]/.test(full) || full.split('/').indexOf('..') !== -1) throw new Error('Unsafe TAR path');
+            if (header[156] === 49 || header[156] === 50) throw new Error('TAR links are not allowed');
+            if (header[156] !== 0 && header[156] !== 48 && header[156] !== 53) throw new Error('Unsupported TAR entry type');
+            offset += 512 + Math.ceil(size / 512) * 512;
+            if (offset > bytes.byteLength) throw new Error('Truncated TAR archive');
+        }
+        if (!count || offset !== bytes.byteLength) throw new Error('Truncated or empty TAR archive');
+    }
+
+    async function executeRoomJoin(planOrManifest, options) {
+        options = options || {};
+        var api = window.openttdNewGRF, signal = options.signal, downloaded = [], failed = [], bytesDone = 0;
+        var plan, fetcher = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+        function emit(stage, message, extra) {
+            if (typeof options.onProgress !== 'function') return;
+            var effectiveBytes = extra && typeof extra.bytesDownloaded === 'number' ? extra.bytesDownloaded : bytesDone;
+            var effectiveTotal = extra && typeof extra.totalBytes === 'number' ? extra.totalBytes : (plan ? plan.totalDownloadBytes : 0);
+            var percent = effectiveTotal > 0 ? Math.min(100, Math.round(effectiveBytes * 100 / effectiveTotal)) : (stage === 'completed' ? 100 : null);
+            var event = Object.assign({ stage: stage, message: message || '', bytesDownloaded: bytesDone, totalBytes: plan ? plan.totalDownloadBytes : 0, filesCompleted: downloaded.length, totalFiles: plan ? plan.totalDownloadCount : 0, currentPackage: null, percent: percent, cancellable: false }, extra || {});
+            try { options.onProgress(event); } catch (_err) { /* UI callbacks must not interrupt installation. */ }
+        }
+        function failure(item, reason, retry) { failed.push({ grfid: item.grfid, engine_md5: item.engine_md5, name: item.name, source: item.source, reason: reason, canRetry: retry }); }
+        function result(stage, error, extra) { return Object.assign({ ok: false, cancelled: false, stage: stage, error: error, plan: plan, downloadedPackages: downloaded, failedPackages: failed }, extra || {}); }
+        function clamp(value, fallback, min, max) { return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value))) : fallback; }
+        var retries = clamp(options.maxRetries, 2, 0, 5), concurrency = clamp(options.maxConcurrency, 2, 1, 4), delay = clamp(options.retryBaseDelayMs, 250, 0, 5000);
+        try {
+        roomCheckAbort(signal);
+        emit('preparing');
+        plan = planOrManifest && (planOrManifest.classification || planOrManifest.buildCheck) ? planOrManifest : await api.prepareRoomJoin(planOrManifest, options);
+        roomCheckAbort(signal);
+        if (!plan.canProceed) return result(plan.blockReason || 'blocked', plan.error || 'Room join blocked');
+        emit('checking_quota');
+        var quota = await api.checkStorageQuota(plan.totalDownloadBytes, options);
+        roomCheckAbort(signal);
+        if (plan.totalDownloadCount > 0 && quota.status === 'insufficient') return result('quota_insufficient', 'Insufficient browser storage quota.');
+        var redist = plan.items.filter(function(item) { return item.canAutoDownload && item.source === 'redistributable'; });
+        var bananas = plan.items.filter(function(item) { return item.canAutoDownload && item.source === 'bananas' && !item.bananasMissing; });
+        async function downloadOne(item) {
+            if (!item.archive_url || !item.sha256 || !safeRoomPath(item.archive_url)) { failure(item, 'Missing redistributable archive_url or sha256', false); return; }
+            var extMatch = item.archive_url.split(/[?#]/)[0].match(/\.(tar|grf)$/i);
+            if (!extMatch) { failure(item, 'Unsupported archive extension', false); return; }
+            var ext = '.' + extMatch[1].toLowerCase(), data, err;
+            for (var attempt = 0; attempt <= retries; attempt++) {
+                try {
+                    roomCheckAbort(signal);
+                    if (!fetcher) throw new Error('Fetch is unavailable');
+                    var controller = new AbortController(), timedOut = false;
+                    var onAbort = function() { controller.abort(); };
+                    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+                    var timer = setTimeout(function() { timedOut = true; controller.abort(); }, roomTimeout(options.downloadTimeoutMs, 120000));
+                    var response;
+                    try {
+                        try { response = await fetcher(item.archive_url, { credentials: 'same-origin', redirect: 'error', signal: controller.signal }); }
+                        catch (fetchError) { fetchError.transient = true; throw fetchError; }
+                        if (response.status !== 200) { var httpError = new Error('HTTP ' + response.status); httpError.transient = response.status === 408 || response.status === 429 || response.status >= 500 && response.status <= 599; throw httpError; }
+                        if (!isTrustedHydrationResponse(response, item.archive_url)) { var responseError = new Error('Untrusted download response'); responseError.transient = false; throw responseError; }
+                        var length = response.headers && response.headers.get('content-length');
+                        if (length && Number(length) > MAX_REDISTRIBUTABLE_BYTES) { var limitError = new Error('Redistributable exceeds maximum size'); limitError.transient = false; throw limitError; }
+                        data = new Uint8Array(await response.arrayBuffer());
+                        if (data.byteLength > MAX_REDISTRIBUTABLE_BYTES) { var sizeLimitError = new Error('Redistributable exceeds maximum size'); sizeLimitError.transient = false; throw sizeLimitError; }
+                        if (data.byteLength !== item.download_bytes) { var sizeError = new Error(item.download_bytes === 0 ? 'Downloaded non-empty payload for zero-byte manifest entry' : 'Downloaded size mismatch (expected ' + item.download_bytes + ' bytes, got ' + data.byteLength + ')'); sizeError.transient = false; throw sizeError; }
+                    } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); }
+                    roomCheckAbort(signal);
+                    if (await computeSha256Hex(data) !== item.sha256) { var hashError = new Error('SHA-256 mismatch'); hashError.transient = false; throw hashError; }
+                    if (ext === '.tar') validateRoomTar(data); else if (data.byteLength < 8) { var grfError = new Error('GRF payload is too short'); grfError.transient = false; throw grfError; }
+                    var root = content_download_dir + '/newgrf', staging = root + '/.staging';
+                    var rootCheck = assertNoSymlinkDirs(root), stageCheck = assertNoSymlinkDirs(staging);
+                    if (!rootCheck.ok) throw rootCheck.error; if (!stageCheck.ok) throw stageCheck.error;
+                    ensureDir(root); ensureDir(staging);
+                    var key = item.grfid + '-' + item.engine_md5.slice(0, 8), part = staging + '/' + key + ext + '.part', finalPath;
+                    var staged = writeFileExclusive(part, data);
+                    if (!staged.ok) throw staged.error;
+                    try {
+                        roomCheckAbort(signal);
+                        finalPath = root + '/' + key + ext;
+                        try {
+                            var existing = statNoFollow(finalPath);
+                            if (isLinkStat(existing) || !isFileStat(existing)) throw new Error('Existing NewGRF path is not a regular file');
+                            FS.unlink(finalPath);
+                        } catch (existingError) { if (!isEnoentError(existingError)) throw existingError; }
+                        if (typeof FS.rename === 'function') FS.rename(part, finalPath);
+                        else { var written = writeFileExclusive(finalPath, data); if (!written.ok) throw written.error; }
+                    } finally { try { FS.unlink(part); } catch (_cleanupError) {} }
+                    downloaded.push({ grfid: item.grfid, engine_md5: item.engine_md5, name: item.name, source: item.source, bytes: data.byteLength, path: finalPath });
+                    bytesDone += data.byteLength; emit('downloading', '', { cancellable: true, currentPackage: item.name || item.grfid }); return;
+                } catch (caught) {
+                    err = caught;
+                    if (signal && signal.aborted) return;
+                    var transient = caught.transient === true || (caught.transient === undefined && (caught.name === 'TypeError' || caught.name === 'AbortError' || timedOut));
+                    if (!transient || attempt === retries) { failure(item, caught.message || String(caught), transient); emit('downloading', '', { cancellable: true, currentPackage: item.name || item.grfid }); return; }
+                    try { await roomDelay(delay * Math.pow(2, attempt), signal); } catch (_abort) { return; }
+                }
+            }
+        }
+        var index = 0;
+        async function worker() { while (index < redist.length && !(signal && signal.aborted)) await downloadOne(redist[index++]); }
+        await Promise.all(Array.from({ length: Math.min(concurrency, redist.length) }, worker));
+        if (bananas.length && !(signal && signal.aborted)) {
+            var st, contentStart, bananaError = null;
+            try {
+                for (var attempt = 0; attempt <= retries; attempt++) {
+                    if (options.skipBaNaNaSLookup || attempt > 0 || bananas.some(function(item) { return !item.bananasResolved; })) await roomLookup(bananas, options);
+                    roomCheckAbort(signal);
+                    var beforeGen = (api.getContentStatus && api.getContentStatus().download_generation) || 0;
+                    contentStart = api.startContentDownload({ useFallback: options.useFallback !== false });
+                    if (!contentStart || !contentStart.started) throw new Error('BaNaNaS download could not be started' + (contentStart && contentStart.error ? ': ' + contentStart.error : ''));
+                    var expectedGen = contentStart && typeof contentStart.download_generation === 'number' ? contentStart.download_generation : null;
+                    var lastProgressAt = Date.now(), lastBytes = 0, lastFiles = 0, staleDisconnect = false;
+                    while (true) {
+                        if (signal && signal.aborted) { api.cancelContentDownload(); break; }
+                        st = api.getContentStatus();
+                        staleDisconnect = expectedGen !== null && typeof st.download_generation === 'number' && st.download_generation < expectedGen;
+                        if ((st.bytes_downloaded || 0) > lastBytes || (st.files_completed || 0) > lastFiles) { lastProgressAt = Date.now(); lastBytes = st.bytes_downloaded || 0; lastFiles = st.files_completed || 0; }
+                        var activeItem = Array.isArray(st.items) && st.items.find(function(ci) { return ci.selected === true || ci.state === CONTENT_STATE_SELECTED || ci.state === CONTENT_STATE_AUTOSELECTED; });
+                        emit('downloading', '', { cancellable: true, currentPackage: activeItem && (activeItem.name || activeItem.filename || activeItem.grfid) || null, bytesDownloaded: bytesDone + (st.bytes_downloaded || 0), filesCompleted: downloaded.length + (st.files_completed || 0) });
+                        if (!st.download_active && !staleDisconnect || st.disconnected && !staleDisconnect || st.last_error && !staleDisconnect) break;
+                        if (Date.now() - lastProgressAt >= roomTimeout(options.downloadTimeoutMs, 120000)) { api.cancelContentDownload(); bananaError = 'BaNaNaS download stalled (timed out waiting for progress)'; break; }
+                        try { await roomDelay(50, signal); } catch (_abort) { api.cancelContentDownload(); break; }
+                    }
+                    if (signal && signal.aborted) break;
+                    if (!bananaError && st.disconnected && !staleDisconnect && !st.cancelled && st.files_completed < st.total_files && attempt < retries) { await roomDelay(delay * Math.pow(2, attempt), signal); continue; }
+                    break;
+                }
+            } catch (err) { if (err.name === 'AbortError' && !(signal && signal.aborted)) throw err; if (!(signal && signal.aborted)) bananaError = err.message || String(err); }
+            var completed = st && !bananaError && !st.last_error && !st.disconnected && !st.cancelled && st.files_completed >= st.total_files;
+            bananas.forEach(function(item) {
+                var ci = st && Array.isArray(st.items) && st.items.find(function(entry) { return roomContentMatch(item, entry); });
+                if (completed || ci && ci.state === CONTENT_STATE_ALREADY_HERE) downloaded.push({ grfid: item.grfid, engine_md5: item.engine_md5, name: item.name, source: item.source, bytes: item.resolvedBytes, path: ci && ci.filename || item.bananasFilename });
+                else if (!(signal && signal.aborted)) failure(item, bananaError || st && st.last_error || 'BaNaNaS download incomplete', true);
+            });
+        } else if (signal && signal.aborted) {
+            try { api.cancelContentDownload(); } catch (_err) {}
+        }
+        if (downloaded.length) {
+            emit('flushing');
+            try { await api.flushStorage(); } catch (err) { if (signal && signal.aborted || err.name === 'AbortError') throw err; return result('flush_failed', err.message || String(err), { cancelled: Boolean(signal && signal.aborted) }); }
+        }
+        if (signal && signal.aborted || failed.length) {
+            if (downloaded.length) { try { await api.rescanNewGRFs({ timeoutMs: options.rescanTimeoutMs }); } catch (_err) { if (_err.name === 'AbortError') throw _err; } }
+            if (signal && signal.aborted) { emit('cancelled'); return result('cancelled', 'Download cancelled by user.', { cancelled: true }); }
+            emit('failed'); return result('download_failed', failed.length + ' NewGRF package(s) failed to download.', { canRetry: true, canManualImport: true });
+        }
+        if (downloaded.length) { emit('rescanning'); await api.rescanNewGRFs({ timeoutMs: options.rescanTimeoutMs }); }
+        emit('verifying');
+        var verification = classifyNewGrfManifest(plan.manifest);
+        verification.items.forEach(function(item) { if (item.status !== 'installed') failure(item, 'Exact GRFID+MD5 not present after rescan (' + item.status + ')', true); });
+        if (failed.length) { emit('failed'); return result('verification_failed', 'One or more NewGRFs failed post-download GRFID/MD5 verification.', { verification: verification, canRetry: true, canManualImport: true }); }
+        roomCheckAbort(signal);
+        if ((options.connectionString || typeof options.requestJoinSession === 'function') && downloaded.length && typeof options.fetchLatestManifest !== 'function' && typeof options.manifestUrl !== 'string' && options.skipGenerationCheck !== true) { emit('failed'); return result('generation_check_required', 'Cannot verify latest room world_generation before joining; provide fetchLatestManifest or manifestUrl.', { verification: verification }); }
+        if (typeof options.fetchLatestManifest === 'function' || typeof options.manifestUrl === 'string') {
+            var latestRaw;
+            if (typeof options.fetchLatestManifest === 'function') latestRaw = await options.fetchLatestManifest(plan.manifest.room_id);
+            else {
+                if (!safeRoomPath(options.manifestUrl) || !fetcher) throw new Error('Invalid manifest URL');
+                var response = await fetcher(options.manifestUrl, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: signal });
+                if (!isTrustedHydrationResponse(response, options.manifestUrl)) throw new Error('Untrusted manifest response');
+                latestRaw = await response.json();
+            }
+            var latest = validateNewGrfManifest(latestRaw);
+            if (latest.world_generation !== plan.manifest.world_generation || latest.preset_revision !== plan.manifest.preset_revision || latest.build_id !== plan.manifest.build_id) {
+                var latestPlan = await api.prepareRoomJoin(latest, options);
+                emit('failed'); return result('world_generation_changed', 'Room preset changed during download (world generation ' + plan.manifest.world_generation + ' -> ' + latest.world_generation + ').', { previousGeneration: plan.manifest.world_generation, currentGeneration: latest.world_generation, latestManifest: latest, latestPlan: latestPlan, verification: verification });
+            }
+        }
+        roomCheckAbort(signal);
+        emit('connecting');
+        var params = { connectionString: options.connectionString || '', clientName: options.clientName || '', serverPassword: options.serverPassword || '' };
+        if (typeof options.requestJoinSession === 'function') Object.assign(params, await options.requestJoinSession({ manifest: plan.manifest, plan: plan }));
+        roomCheckAbort(signal);
+        if (params.connectionString && !await api.connectGame(params.connectionString, { clientName: params.clientName, serverPassword: params.serverPassword })) { emit('failed'); return result('connect_failed', 'OpenTTD could not start the multiplayer connection.', { verification: verification }); }
+        roomCheckAbort(signal);
+        emit('completed');
+        return { ok: true, cancelled: false, stage: 'completed', connected: Boolean(params.connectionString), downloadedPackages: downloaded, failedPackages: [], verification: verification, plan: plan };
+        } catch (err) {
+            if ((signal && signal.aborted) || err.name === 'AbortError') { emit('cancelled'); return result('cancelled', 'Download cancelled by user.', { cancelled: true }); }
+            throw err;
+        }
+    }
+
     window.openttdNewGRF = {
+        getActiveBuildId: getBuildId,
+        checkStorageQuota: checkRoomQuota,
+        prepareRoomJoin: prepareRoomJoin,
+        executeRoomJoin: executeRoomJoin,
         isAvailable: function() {
             return runtimeReady === true && typeof Module.cwrap === 'function' && newGrfBridgeNames.every(function(name) {
                 return typeof Module['_' + name] === 'function';

@@ -2959,3 +2959,182 @@ describe('os/emscripten/pre.js window.openttdNewGRF API (Phase D1)', () => {
         await assert.rejects(initialLoadFailedEnv.window.openttdNewGRF.flushStorage());
     });
 });
+
+describe('os/emscripten/pre.js Phase D2 1-click resolver', () => {
+    const entry = (id, source = 'bananas', extra = {}) => ({ grfid: id, engine_md5: '1'.repeat(32), params: [], source, download_bytes: 20, license_ref: 'test', ...extra });
+    const manifest = (newgrfs = [], extra = {}) => ({ schema: 1, room_id: 'room', build_id: 'dev', world_generation: 1, preset_revision: 'rev', newgrfs, ...extra });
+    function boot(options = {}) {
+        const bridge = makeNewGrfBridgeExports();
+        const mem = options.mem || createMockMemFs();
+        const env = loadPreJs({ memFs: mem, cryptoImpl: webcrypto, bridgeExports: bridge.exports, navigatorImpl: options.navigator || { locks: createMockLockManager() } });
+        env.runPreRun(); env.syncfsCalls[0].finish(null); env.runPostRun();
+        return { env, api: env.window.openttdNewGRF, bridge, mem };
+    }
+    async function hash(bytes) { return Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes)).toString('hex'); }
+    function response(url, bytes, status = 200) { return { status, url: new URL(url, 'http://localhost/openttd.html').href, redirected: false, type: 'basic', headers: { get: () => 'application/octet-stream' }, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }; }
+    async function redistributable(id, bytes, url = `/${id}.tar`) { return entry(id, 'redistributable', { archive_url: url, sha256: await hash(bytes), download_bytes: bytes.byteLength }); }
+    function installMocks(api, bridge, entries, calls) {
+        api.flushStorage = async () => { calls.push('flush'); };
+        api.rescanNewGRFs = async () => { calls.push('rescan'); bridge.setLocal({ scan_completed: true, scan_in_progress: false, scan_generation: 5, grfs: entries }); };
+        api.connectGame = async () => { calls.push('connect'); return true; };
+    }
+    test('quota handles sufficient, insufficient, unavailable and invalid inputs', async () => {
+        const { api } = boot({ navigator: { storage: { estimate: async () => ({ usage: 40, quota: 150 }) } } });
+        assert.equal((await api.checkStorageQuota(20, { saveHeadroomBytes: 10 })).status, 'ok');
+        const q = await api.checkStorageQuota(60, { saveHeadroomBytes: 10 });
+        assert.equal(q.status, 'insufficient'); assert.equal(q.requiredBytes, 130); assert.equal(q.shortfallBytes, 20);
+        assert.equal((await boot().api.checkStorageQuota(1)).status, 'unavailable');
+        await assert.rejects(api.checkStorageQuota(-1), /downloadBytes/);
+    });
+    test('build mismatch, empty preset, and quota and lock gates', async () => {
+        const { api, env } = boot({ navigator: { storage: { estimate: async () => ({ usage: 5, quota: 5 }) } } });
+        const mismatch = await api.prepareRoomJoin(manifest([], { build_id: 'v2' }), { buildRedirectBase: '/builds/' });
+        assert.equal(mismatch.blockReason, 'build_mismatch'); assert.equal(mismatch.buildCheck.redirectUrl, '/builds/v2/');
+        assert.equal((await api.prepareRoomJoin(manifest())).canProceed, true);
+        const m = manifest([entry('aabbccdd')]);
+        env.window.openttd_fs_tab_locked = true;
+        assert.equal((await api.prepareRoomJoin(m, { skipBaNaNaSLookup: true })).blockReason, 'tab_locked');
+        env.window.openttd_fs_tab_locked = false;
+        assert.equal((await api.prepareRoomJoin(m, { skipBaNaNaSLookup: true })).blockReason, 'quota_insufficient');
+    });
+    test('lookup resolves transitive dependencies and blocks missing, manual and invalid entries', async () => {
+        const { api, bridge } = boot();
+        const a = entry('aabbccdd'), b = entry('11223344');
+        api.lookupMissingNewGRFs = () => true;
+        api.getContentStatus = () => ({ lookup_active: false, items: [
+            { ...a, id: 1, filesize: 50, state: 0, dependencies: [2] },
+            { id: 2, filesize: 30, state: 2, dependencies: [3, 4] },
+            { id: 3, filesize: 10, state: 0, dependencies: [] },
+            { id: 4, filesize: 40, state: 3, dependencies: [] },
+        ] });
+        let plan = await api.prepareRoomJoin(manifest([a]));
+        assert.equal(plan.canProceed, true); assert.equal(plan.totalDownloadCount, 3); assert.equal(plan.totalDownloadBytes, 90); assert.equal(plan.quota.downloadBytes, 90); assert.equal(plan.dependencies.length, 2);
+        plan = await api.prepareRoomJoin(manifest([a, b]));
+        assert.equal(plan.blockReason, 'manual_required'); assert.equal(plan.items[1].bananasMissing, true);
+        assert.equal((await api.prepareRoomJoin(manifest([entry('22334455', 'private')]))).blockReason, 'manual_required');
+        bridge.setLocal({ scan_completed: true, grfs: [{ grfid: a.grfid, engine_md5: a.engine_md5, invalid: true }] });
+        assert.equal((await api.prepareRoomJoin(manifest([a]))).blockReason, 'manual_required');
+    });
+    test('retries transient responses, preserves old versions, flushes, verifies and connects', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'content/a.grf', bytes: '12345678' }]);
+        const a = await redistributable('aabbccdd', bytes);
+        const root = '/home/web_user/.openttd/content_download/newgrf';
+        const mem = createMockMemFs({ [`${root}/aabbccdd-22222222.tar`]: 'older version' });
+        const { api, bridge } = boot({ mem }); const calls = [];
+        installMocks(api, bridge, [a], calls);
+        let requests = 0;
+        const result = await api.executeRoomJoin(manifest([a]), { retryBaseDelayMs: 0, skipGenerationCheck: true, fetchImpl: async (url) => response(url, bytes, ++requests === 1 ? 503 : 200), requestJoinSession: async () => { calls.push('ticket'); return { connectionString: 'server' }; } });
+        assert.equal(result.ok, true); assert.equal(requests, 2);
+        assert.deepEqual(calls, ['flush', 'rescan', 'ticket', 'connect']);
+        assert.ok(mem.files.has(`${root}/aabbccdd-22222222.tar`)); assert.ok(mem.files.has(`${root}/aabbccdd-11111111.tar`));
+    });
+    test('rejects unsafe tar paths and links without writing', async () => {
+        for (const tar of [makeUstarTarBytes([{ name: '../evil.grf', bytes: 'x' }]), makeUstarTarBytes([{ name: 'link', bytes: '', typeFlag: 50 }])]) {
+            const a = await redistributable('aabbccdd', tar), { api, mem } = boot();
+            const result = await api.executeRoomJoin(manifest([a]), { fetchImpl: async (url) => response(url, tar) });
+            assert.equal(result.stage, 'download_failed'); assert.equal(result.downloadedPackages.length, 0);
+            assert.equal([...mem.files.keys()].some((name) => name.endsWith('.tar')), false);
+        }
+    });
+    test('bounded concurrent downloads retain successful packages on 404', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'safe.grf', bytes: '12345678' }]);
+        const a = await redistributable('aabbccdd', bytes), b = await redistributable('11223344', bytes);
+        const { api, bridge } = boot(); const calls = []; installMocks(api, bridge, [a], calls);
+        let running = 0, peak = 0;
+        const result = await api.executeRoomJoin(manifest([a, b]), { maxConcurrency: 2, fetchImpl: async (url) => { running++; peak = Math.max(peak, running); await new Promise((r) => setTimeout(r, 5)); running--; return response(url, bytes, url.includes('11223344') ? 404 : 200); } });
+        assert.equal(peak, 2); assert.equal(result.stage, 'download_failed');
+        assert.equal(result.downloadedPackages[0].grfid, a.grfid); assert.equal(result.failedPackages[0].grfid, b.grfid);
+        assert.deepEqual(calls, ['flush', 'rescan']);
+    });
+    test('cancellation during BaNaNaS download invokes cancel', async () => {
+        const { api } = boot(); const ctrl = new AbortController(); let cancels = 0;
+        api.lookupMissingNewGRFs = () => true;
+        api.getContentStatus = () => ({ lookup_active: false, download_active: true, total_files: 1, files_completed: 0, items: [] });
+        api.startContentDownload = () => ({ started: true }); api.cancelContentDownload = () => { cancels++; return true; };
+        const plan = await api.prepareRoomJoin(manifest([entry('aabbccdd')]), { skipBaNaNaSLookup: true });
+        const result = await api.executeRoomJoin(plan, { skipBaNaNaSLookup: true, signal: ctrl.signal, onProgress: (ev) => { if (ev.stage === 'downloading') ctrl.abort(); } });
+        assert.equal(result.stage, 'cancelled'); assert.equal(result.cancelled, true); assert.equal(cancels, 1);
+    });
+    test('changed generation and failed verification prevent connecting', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'safe.grf', bytes: '12345678' }]); const a = await redistributable('aabbccdd', bytes);
+        for (const change of [true, false]) {
+            const { api, bridge } = boot(); const calls = []; installMocks(api, bridge, change ? [a] : [], calls);
+            const result = await api.executeRoomJoin(manifest([a]), { fetchImpl: async (url) => response(url, bytes), connectionString: 'server', fetchLatestManifest: async () => manifest([a], { world_generation: 2 }) });
+            assert.equal(result.stage, change ? 'world_generation_changed' : 'verification_failed');
+            assert.equal(calls.includes('connect'), false);
+            if (change) { assert.equal(result.latestManifest.world_generation, 2); assert.ok(result.latestPlan); }
+        }
+    });
+    test('lookup reports never-connected and unresolved dependency failures', async () => {
+        const { api } = boot(); api.lookupMissingNewGRFs = () => true;
+        api.getContentStatus = () => ({ lookup_active: false, connected: false, lookup_received: 0, items: [] });
+        assert.equal((await api.prepareRoomJoin(manifest([entry('aabbccdd')]))).blockReason, 'lookup_failed');
+        api.getContentStatus = () => ({ lookup_active: false, connected: true, lookup_received: 1, unresolved_dependencies: 1, items: [] });
+        assert.equal((await api.prepareRoomJoin(manifest([entry('aabbccdd')]))).blockReason, 'lookup_failed');
+    });
+    test('BaNaNaS progress ignores old disconnect and preserves only installed items on failure', async () => {
+        const { api, bridge } = boot(); const a = entry('aabbccdd'), b = entry('11223344'); const calls = [], events = [];
+        installMocks(api, bridge, [a], calls); let step = 0;
+        api.getContentStatus = () => { step++; if (step === 1) return { download_generation: 1 }; if (step === 2) return { download_generation: 1, disconnected: true, download_active: true, bytes_downloaded: 0, files_completed: 0, total_files: 2, items: [] }; if (step === 3) return { download_generation: 2, download_active: true, bytes_downloaded: 20, files_completed: 0, total_files: 2, items: [] }; return { download_generation: 2, disconnected: true, download_active: false, bytes_downloaded: 40, files_completed: 1, total_files: 2, items: [{ ...a, state: 3 }, { ...b, state: 2 }] }; };
+        api.startContentDownload = () => ({ started: true, download_generation: 2 });
+        const plan = await api.prepareRoomJoin(manifest([a, b]), { skipBaNaNaSLookup: true });
+        api.lookupMissingNewGRFs = () => true;
+        // Skip the extra lookup while exercising the prepared plan.
+        plan.items.forEach(item => { item.bananasResolved = true; });
+        const result = await api.executeRoomJoin(plan, { maxRetries: 0, onProgress: ev => events.push(ev) });
+        assert.equal(result.stage, 'download_failed'); assert.equal(result.downloadedPackages.length, 1); assert.equal(result.downloadedPackages[0].grfid, a.grfid);
+        assert.ok(calls.includes('flush')); assert.ok(events.some(ev => ev.percent === 50)); assert.ok(events.some(ev => ev.percent === 100));
+    });
+    test('stalled BaNaNaS transfer is cancelled and start errors are visible', async () => {
+        const { api } = boot(); const plan = await api.prepareRoomJoin(manifest([entry('aabbccdd')]), { skipBaNaNaSLookup: true }); plan.items[0].bananasResolved = true;
+        let cancels = 0; api.getContentStatus = () => ({ download_active: true, files_completed: 0, total_files: 1, items: [] }); api.cancelContentDownload = () => { cancels++; };
+        api.startContentDownload = () => ({ started: true });
+        let result = await api.executeRoomJoin(plan, { maxRetries: 0, downloadTimeoutMs: 0 });
+        assert.equal(cancels, 1); assert.match(result.failedPackages[0].reason, /stalled/);
+        api.startContentDownload = () => ({ started: false, error: 'dependencies_unresolved' });
+        result = await api.executeRoomJoin(plan, { maxRetries: 0 }); assert.match(result.failedPackages[0].reason, /dependencies_unresolved/);
+    });
+    test('generation check is required and manifest fetch is hardened; late abort returns cancellation', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'a.grf', bytes: '12345678' }]), a = await redistributable('aabbccdd', bytes);
+        for (const mode of ['required', 'manifest', 'abort', 'ticket']) {
+            const { api, bridge } = boot(); const calls = []; installMocks(api, bridge, [a], calls); const ctrl = new AbortController(); let manifestOptions;
+            const options = { connectionString: 'server', signal: ctrl.signal, fetchImpl: async (url, opts) => { if (url === '/manifest') { manifestOptions = opts; return { ...response(url, bytes), json: async () => manifest([a]) }; } return response(url, bytes); } };
+            if (mode === 'manifest') options.manifestUrl = '/manifest';
+            if (mode === 'abort') options.fetchLatestManifest = async () => { ctrl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); };
+            if (mode === 'ticket') { options.fetchLatestManifest = async () => manifest([a]); options.requestJoinSession = async () => { ctrl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }; }
+            const result = await api.executeRoomJoin(manifest([a]), options);
+            if (mode === 'required') { assert.equal(result.stage, 'generation_check_required'); assert.ok(!calls.includes('connect')); }
+            if (mode === 'manifest') { assert.equal(result.ok, true); assert.equal(manifestOptions.cache, 'no-store'); assert.equal(manifestOptions.redirect, 'error'); }
+            if (mode === 'abort' || mode === 'ticket') { assert.equal(result.stage, 'cancelled'); assert.equal(result.cancelled, true); assert.equal(result.ok, false); }
+        }
+    });
+    test('redistributable validates response and size and replaces only the same version', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'a.grf', bytes: '12345678' }]), a = await redistributable('aabbccdd', bytes); const root = '/home/web_user/.openttd/content_download/newgrf';
+        for (const mode of ['hash', 'redirect', 'html', 'size', 'replace']) {
+            const mem = createMockMemFs({ [`${root}/aabbccdd-11111111.tar`]: 'old same', [`${root}/aabbccdd-22222222.tar`]: 'old other' }); const { api, bridge } = boot({ mem }); installMocks(api, bridge, [a], []); let opts;
+            const item = { ...a, ...(mode === 'hash' ? { sha256: '0'.repeat(64) } : {}), ...(mode === 'size' ? { download_bytes: bytes.length + 1 } : {}) };
+            const result = await api.executeRoomJoin(manifest([item]), { fetchImpl: async (url, options) => { opts = options; const res = response(url, bytes); if (mode === 'redirect') res.redirected = true; if (mode === 'html') res.headers = { get: () => 'text/html' }; return res; } });
+            assert.equal(opts.redirect, 'error'); assert.equal(opts.credentials, 'same-origin');
+            if (mode === 'replace') { assert.equal(result.ok, true); assert.ok(mem.files.has(`${root}/aabbccdd-22222222.tar`)); assert.equal([...mem.files.keys()].some(path => /11111111-\d+\.tar$/.test(path)), false); }
+            else assert.equal(result.stage, 'download_failed');
+        }
+    });
+
+    test('changed generation looks up fresh BaNaNaS dependencies', async () => {
+        const bytes = makeUstarTarBytes([{ name: 'a.grf', bytes: '12345678' }]), a = await redistributable('aabbccdd', bytes), b = entry('11223344');
+        const { api, bridge } = boot(); installMocks(api, bridge, [a], []); let lookups = 0;
+        api.lookupMissingNewGRFs = () => { lookups++; return true; };
+        api.getContentStatus = () => ({ lookup_active: false, connected: true, lookup_received: 1, items: [{ ...b, id: 1, state: 1, filesize: 25, dependencies: [2] }, { id: 2, state: 2, filesize: 15 }] });
+        const result = await api.executeRoomJoin(manifest([a]), { fetchImpl: async url => response(url, bytes), fetchLatestManifest: async () => manifest([a, b], { world_generation: 2 }) });
+        assert.equal(result.stage, 'world_generation_changed'); assert.equal(lookups, 1); assert.equal(result.latestPlan.dependencies.length, 1); assert.equal(result.latestPlan.totalDownloadBytes, 40);
+    });
+    test('BaNaNaS progress resets the stall timer', async () => {
+        const { api, bridge } = boot(), a = entry('aabbccdd'); installMocks(api, bridge, [a], []);
+        const plan = await api.prepareRoomJoin(manifest([a]), { skipBaNaNaSLookup: true }); plan.items[0].bananasResolved = true;
+        let reads = 0, cancels = 0; api.startContentDownload = () => ({ started: true }); api.cancelContentDownload = () => { cancels++; };
+        api.getContentStatus = () => { reads++; return { download_active: reads < 4, bytes_downloaded: Math.min(20, (reads - 1) * 10), files_completed: reads < 4 ? 0 : 1, total_files: 1, items: [{ ...a, state: reads < 4 ? 2 : 3 }] }; };
+        const result = await api.executeRoomJoin(plan, { downloadTimeoutMs: 80, maxRetries: 0 });
+        assert.equal(result.ok, true); assert.equal(cancels, 0);
+    });
+
+});
