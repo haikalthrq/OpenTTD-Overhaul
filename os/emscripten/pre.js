@@ -2896,7 +2896,6 @@ Module.preRun.push(function() {
                 for (var attempt = 0; attempt <= retries; attempt++) {
                     if (options.skipBaNaNaSLookup || attempt > 0 || bananas.some(function(item) { return !item.bananasResolved; })) await roomLookup(bananas, options);
                     roomCheckAbort(signal);
-                    var beforeGen = (api.getContentStatus && api.getContentStatus().download_generation) || 0;
                     contentStart = api.startContentDownload({ useFallback: options.useFallback !== false });
                     if (!contentStart || !contentStart.started) throw new Error('BaNaNaS download could not be started' + (contentStart && contentStart.error ? ': ' + contentStart.error : ''));
                     var expectedGen = contentStart && typeof contentStart.download_generation === 'number' ? contentStart.download_generation : null;
@@ -2941,7 +2940,7 @@ Module.preRun.push(function() {
         verification.items.forEach(function(item) { if (item.status !== 'installed') failure(item, 'Exact GRFID+MD5 not present after rescan (' + item.status + ')', true); });
         if (failed.length) { emit('failed'); return result('verification_failed', 'One or more NewGRFs failed post-download GRFID/MD5 verification.', { verification: verification, canRetry: true, canManualImport: true }); }
         roomCheckAbort(signal);
-        if ((options.connectionString || typeof options.requestJoinSession === 'function') && downloaded.length && typeof options.fetchLatestManifest !== 'function' && typeof options.manifestUrl !== 'string' && options.skipGenerationCheck !== true) { emit('failed'); return result('generation_check_required', 'Cannot verify latest room world_generation before joining; provide fetchLatestManifest or manifestUrl.', { verification: verification }); }
+        if ((options.connectionString || typeof options.requestJoinSession === 'function') && typeof options.fetchLatestManifest !== 'function' && typeof options.manifestUrl !== 'string' && options.skipGenerationCheck !== true) { emit('failed'); return result('generation_check_required', 'Cannot verify latest room world_generation before joining; provide fetchLatestManifest or manifestUrl.', { verification: verification }); }
         if (typeof options.fetchLatestManifest === 'function' || typeof options.manifestUrl === 'string') {
             var latestRaw;
             if (typeof options.fetchLatestManifest === 'function') latestRaw = await options.fetchLatestManifest(plan.manifest.room_id);
@@ -2972,11 +2971,135 @@ Module.preRun.push(function() {
         }
     }
 
+    var newGrfImportQueue = Promise.resolve();
+    var NEWGRF_LOCAL_DIR = personal_dir + '/newgrf';
+    var NEWGRF_LOCAL_STAGING = NEWGRF_LOCAL_DIR + '/.staging';
+
+    async function importLocalNewGRF(filename, bytes, options) {
+        options = options || {};
+        if (window.openttd_fs_load_failed) return { ok: false, code: 'load_failed', error: 'Penyimpanan browser awal gagal dimuat; impor dinonaktifkan untuk melindungi save lama.' };
+        if (window.openttd_fs_tab_locked) return { ok: false, code: 'tab_locked', error: 'Tab lain sedang memegang kunci penyimpanan; muat ulang tab ini untuk mengimpor NewGRF.' };
+        if (syncfsInitialInFlight || !runtimeReady || !window.openttdNewGRF.isAvailable()) return { ok: false, code: 'not_ready', error: 'Runtime OpenTTD atau penyimpanan browser belum siap.' };
+        if (typeof filename !== 'string' || !(filename = filename.trim()) || filename.length > 128 || /[\/\\\u0000-\u001f\u007f]/.test(filename) || filename.indexOf('..') !== -1 || !/^.+\.(grf|tar)$/i.test(filename)) {
+            return { ok: false, code: 'invalid_name', error: 'Nama file harus berupa .grf atau .tar yang valid tanpa karakter jalur.' };
+        }
+        var data;
+        try {
+            if (bytes instanceof ArrayBuffer && bytes.byteLength >= 8 && bytes.byteLength <= MAX_IMPORT_BYTES) data = new Uint8Array(bytes.slice(0));
+            else if (ArrayBuffer.isView(bytes) && bytes.byteLength >= 8 && bytes.byteLength <= MAX_IMPORT_BYTES) data = new Uint8Array(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+        } catch (_err) {}
+        if (!data || data.byteLength < 8 || data.byteLength > MAX_IMPORT_BYTES) return { ok: false, code: 'invalid_payload', error: 'File NewGRF harus berukuran antara 8 byte dan 128 MiB.' };
+        var ext = filename.slice(-4), stem = filename.slice(0, -4);
+        if (ext.toLowerCase() === '.tar') {
+            try { validateRoomTar(data); } catch (err) { return { ok: false, code: 'invalid_tar', error: 'Arsip TAR tidak valid atau mengandung jalur tidak aman: ' + safeErrorMessage(err) }; }
+        }
+        var quota = await checkRoomQuota(data.byteLength, options);
+        if (quota.status === 'insufficient') return { ok: false, code: 'quota_insufficient', quota: quota, error: 'Penyimpanan browser tidak mencukupi (termasuk cadangan simpanan) untuk mengimpor file ini.' };
+        var sha256;
+        try { sha256 = await computeSha256Hex(data); }
+        catch (err) { return { ok: false, code: 'hash_failed', error: safeErrorMessage(err) }; }
+        var before = null;
+        if (options.manifest !== undefined) {
+            try { before = classifyNewGrfManifest(options.manifest); } catch (_err) {}
+        }
+        var part = NEWGRF_LOCAL_STAGING + '/' + stem + '-' + Date.now() + ext + '.part';
+        var partPending = false, partCreatedIno, finalPath, finalName, createdIno, reused = false, rollbackNote = '';
+        try {
+            var dirCheck = assertNoSymlinkDirs(NEWGRF_LOCAL_DIR);
+            if (!dirCheck.ok) throw dirCheck.error;
+            ensureDir(NEWGRF_LOCAL_DIR);
+            var entries = FS.readdir(NEWGRF_LOCAL_DIR);
+            for (var i = 0; i < entries.length; i++) {
+                var name = entries[i];
+                if (name.slice(0, stem.length) !== stem || name.slice(-ext.length) !== ext) continue;
+                var suffix = name.slice(stem.length, name.length - ext.length);
+                if (suffix !== '' && !/^-\d+$/.test(suffix)) continue;
+                var candidate = NEWGRF_LOCAL_DIR + '/' + name;
+                var st = statNoFollow(candidate);
+                if (!isLinkStat(st) && isFileStat(st) && st.size === data.byteLength && await computeSha256Hex(readFileRange(candidate, 0, data.byteLength)) === sha256) {
+                    reused = true; finalName = name; finalPath = candidate; break;
+                }
+            }
+            if (!reused) {
+                dirCheck = assertNoSymlinkDirs(NEWGRF_LOCAL_STAGING);
+                if (!dirCheck.ok) throw dirCheck.error;
+                ensureDir(NEWGRF_LOCAL_STAGING);
+                var stageResult = writeFileExclusive(part, data);
+                if (!stageResult.ok) { rollbackNote = stageResult.rollbackNote || ''; throw stageResult.error; }
+                partPending = true; partCreatedIno = stageResult.ino;
+                var created = false;
+                for (var attempt = 0; attempt < MAX_CREATE_RETRIES; attempt++) {
+                    finalName = stem + (attempt ? '-' + attempt : '') + ext;
+                    finalPath = NEWGRF_LOCAL_DIR + '/' + finalName;
+                    try { statNoFollow(finalPath); continue; }
+                    catch (statErr) { if (!isEnoentError(statErr)) throw statErr; }
+                    if (typeof FS.rename === 'function') {
+                        try {
+                            FS.rename(part, finalPath);
+                            partPending = false;
+                            createdIno = statNoFollow(finalPath).ino;
+                            created = true; break;
+                        } catch (renameErr) { if (!isEexistError(renameErr)) throw renameErr; }
+                    }
+                    var written = writeFileExclusive(finalPath, data);
+                    if (written.ok) { createdIno = written.ino; created = true; break; }
+                    rollbackNote = written.rollbackNote || '';
+                    if (!written.eexist) throw written.error;
+                }
+                if (!created) throw new Error('No available NewGRF filename');
+            }
+        } catch (err) {
+            return { ok: false, code: 'storage_failed', error: 'Gagal menulis NewGRF ke penyimpanan browser: ' + safeErrorMessage(err) + rollbackNote };
+        } finally {
+            if (partPending) safeRollbackImportedFile(part, partCreatedIno, data);
+        }
+        if (!reused) {
+            try { await window.openttdNewGRF.flushStorage(); }
+            catch (err) {
+                var flushRollbackNote = safeRollbackImportedFile(finalPath, createdIno, data);
+                return { ok: false, code: 'flush_failed', error: 'Gagal menyimpan NewGRF ke penyimpanan browser: ' + safeErrorMessage(err) + flushRollbackNote };
+            }
+        }
+        var localNewGRFs;
+        try { localNewGRFs = await window.openttdNewGRF.rescanNewGRFs({ timeoutMs: options.rescanTimeoutMs }); }
+        catch (err) { return { ok: false, persisted: true, reused: reused, code: 'rescan_failed', filename: finalName, path: finalPath, sizeBytes: data.byteLength, sha256: sha256, error: 'File berhasil disimpan ke penyimpanan browser, tetapi pemindaian ulang NewGRF gagal: ' + safeErrorMessage(err) }; }
+        var classification = null, matchedCount = 0, newlyMatchedCount = 0, matchedManifest = false;
+        if (options.manifest !== undefined) {
+            try {
+                classification = classifyNewGrfManifest(options.manifest);
+                matchedCount = classification.summary.installed;
+                newlyMatchedCount = classification.items.filter(function(item, index) { return item.status === 'installed' && before && before.items[index].status !== 'installed'; }).length;
+                var canonicalManifest = validateNewGrfManifest(options.manifest);
+                var importedName = finalName.toLowerCase();
+                var matchesImportedFile = reused && Array.isArray(localNewGRFs.grfs) && localNewGRFs.grfs.some(function(local) {
+                    if (!local || local.invalid === true) return false;
+                    var fromFile = [local.filename, local.full_filename].some(function(name) {
+                        if (typeof name !== 'string') return false;
+                        var path = name.replace(/\\/g, '/').toLowerCase();
+                        return path.split('/').pop() === importedName || (importedName.slice(-4) === '.tar' && ('/' + path).indexOf('/' + importedName + '/') !== -1);
+                    });
+                    return fromFile && canonicalManifest.newgrfs.some(function(entry) {
+                        return String(local.grfid || '').toLowerCase() === entry.grfid && String(local.engine_md5 || '').toLowerCase() === entry.engine_md5;
+                    });
+                });
+                matchedManifest = newlyMatchedCount > 0 || matchesImportedFile;
+            } catch (_err) {}
+        }
+        var result = { ok: true, reused: reused, filename: finalName, path: finalPath, sizeBytes: data.byteLength, sha256: sha256, localNewGRFs: localNewGRFs, classification: classification, matchedCount: matchedCount, matchedManifest: matchedManifest };
+        if (before && before.summary.installed < before.summary.total && !matchedManifest) result.warning = 'File tersimpan secara lokal, tetapi tidak cocok dengan GRFID/MD5 paket yang dibutuhkan preset room ini.';
+        return result;
+    }
+
     window.openttdNewGRF = {
         getActiveBuildId: getBuildId,
         checkStorageQuota: checkRoomQuota,
         prepareRoomJoin: prepareRoomJoin,
         executeRoomJoin: executeRoomJoin,
+        importLocalNewGRF: function(filename, bytes, options) {
+            var result = newGrfImportQueue.then(function() { return importLocalNewGRF(filename, bytes, options); });
+            newGrfImportQueue = result.then(function() {}, function() {});
+            return result;
+        },
         isAvailable: function() {
             return runtimeReady === true && typeof Module.cwrap === 'function' && newGrfBridgeNames.every(function(name) {
                 return typeof Module['_' + name] === 'function';

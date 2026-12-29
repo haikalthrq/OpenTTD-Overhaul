@@ -3075,7 +3075,7 @@ describe('os/emscripten/pre.js Phase D2 1-click resolver', () => {
     test('BaNaNaS progress ignores old disconnect and preserves only installed items on failure', async () => {
         const { api, bridge } = boot(); const a = entry('aabbccdd'), b = entry('11223344'); const calls = [], events = [];
         installMocks(api, bridge, [a], calls); let step = 0;
-        api.getContentStatus = () => { step++; if (step === 1) return { download_generation: 1 }; if (step === 2) return { download_generation: 1, disconnected: true, download_active: true, bytes_downloaded: 0, files_completed: 0, total_files: 2, items: [] }; if (step === 3) return { download_generation: 2, download_active: true, bytes_downloaded: 20, files_completed: 0, total_files: 2, items: [] }; return { download_generation: 2, disconnected: true, download_active: false, bytes_downloaded: 40, files_completed: 1, total_files: 2, items: [{ ...a, state: 3 }, { ...b, state: 2 }] }; };
+        api.getContentStatus = () => { step++; if (step === 1) return { download_generation: 1, disconnected: true, download_active: true, bytes_downloaded: 0, files_completed: 0, total_files: 2, items: [] }; if (step === 2) return { download_generation: 2, download_active: true, bytes_downloaded: 20, files_completed: 0, total_files: 2, items: [] }; return { download_generation: 2, disconnected: true, download_active: false, bytes_downloaded: 40, files_completed: 1, total_files: 2, items: [{ ...a, state: 3 }, { ...b, state: 2 }] }; };
         api.startContentDownload = () => ({ started: true, download_generation: 2 });
         const plan = await api.prepareRoomJoin(manifest([a, b]), { skipBaNaNaSLookup: true });
         api.lookupMissingNewGRFs = () => true;
@@ -3137,4 +3137,110 @@ describe('os/emscripten/pre.js Phase D2 1-click resolver', () => {
         assert.equal(result.ok, true); assert.equal(cancels, 0);
     });
 
+});
+
+describe('os/emscripten/pre.js Phase D3 local NewGRF fallback importer', () => {
+    const root = '/home/web_user/.openttd/newgrf';
+    const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const entry = { grfid: 'aabbccdd', engine_md5: '1'.repeat(32), params: [], source: 'private', download_bytes: 8, license_ref: 'test' };
+    const manifest = { schema: 1, room_id: 'room', build_id: 'dev', world_generation: 1, preset_revision: 'rev', newgrfs: [entry] };
+    function boot(storage) {
+        const bridge = makeNewGrfBridgeExports(), mem = createMockMemFs();
+        const env = loadPreJs({ memFs: mem, cryptoImpl: webcrypto, bridgeExports: bridge.exports, navigatorImpl: { locks: createMockLockManager(), storage } });
+        env.runPreRun(); env.syncfsCalls[0].finish(null); env.runPostRun();
+        const api = env.window.openttdNewGRF;
+        api.flushStorage = async () => {};
+        api.rescanNewGRFs = async () => bridge.getLocal();
+        return { env, api, bridge, mem };
+    }
+    test('imports and classifies a local GRF after flush and rescan', async () => {
+        const { api, bridge, mem } = boot(), calls = [];
+        assert.equal(api.classifyManifest(manifest).summary.manual_only, 1);
+        api.flushStorage = async () => { calls.push('flush'); };
+        api.rescanNewGRFs = async () => { calls.push('rescan'); bridge.setLocal({ scan_completed: true, grfs: [entry] }); return bridge.getLocal(); };
+        const result = await api.importLocalNewGRF(' custom.grf ', bytes, { manifest });
+        assert.equal(result.ok, true); assert.equal(result.path, `${root}/custom.grf`);
+        assert.equal(result.sha256, Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes)).toString('hex'));
+        assert.equal(result.sizeBytes, 8); assert.equal(result.matchedCount, 1); assert.equal(result.classification.summary.installed, 1);
+        assert.deepEqual(calls, ['flush', 'rescan']); assert.ok(mem.files.has(result.path));
+        assert.equal([...mem.files.keys()].some(path => path.endsWith('.part')), false);
+    });
+    test('rejects insufficient quota before creating files', async () => {
+        const { api, mem } = boot({ estimate: async () => ({ usage: 0, quota: 1024 }) });
+        const result = await api.importLocalNewGRF('a.grf', bytes);
+        assert.equal(result.code, 'quota_insufficient'); assert.equal(result.ok, false);
+        assert.equal(mem.files.size, 0);
+    });
+    test('reuses identical files without staging or flushing and reports persisted rescan errors', async () => {
+        const { api, mem } = boot();
+        const first = await api.importLocalNewGRF('a.grf', bytes);
+        let flushes = 0; api.flushStorage = async () => { flushes++; };
+        const second = await api.importLocalNewGRF('a.grf', bytes);
+        assert.equal(second.reused, true); assert.equal(second.filename, first.filename);
+        assert.equal(flushes, 0); assert.equal(mem.files.size, 1);
+        api.rescanNewGRFs = async () => { throw new Error('scan error'); };
+        const failed = await api.importLocalNewGRF('b.grf', bytes);
+        assert.equal(failed.ok, false); assert.equal(failed.persisted, true); assert.equal(failed.code, 'rescan_failed');
+        assert.match(failed.error, /scan error/); assert.equal(flushes, 1);
+    });
+    test('renames staging file into place', async () => {
+        const { api, mem, env } = boot(); const moves = [];
+        env.window.FS.rename = (from, to) => { moves.push([from, to]); mem.files.set(to, mem.files.get(from)); mem.files.delete(from); };
+        const result = await api.importLocalNewGRF('a.grf', bytes);
+        assert.equal(result.ok, true); assert.equal(moves.length, 1);
+        assert.match(moves[0][0], /\/\.staging\/.*\.part$/); assert.equal(moves[0][1], `${root}/a.grf`);
+    });
+    test('warns when the imported file does not satisfy the manifest', async () => {
+        const { api } = boot();
+        const result = await api.importLocalNewGRF('unrelated.grf', bytes, { manifest });
+        assert.equal(result.ok, true); assert.equal(result.matchedManifest, false); assert.ok(result.warning);
+    });
+    test('unrelated reimport does not match another installed manifest entry', async () => {
+        const { api, bridge } = boot();
+        const required = { ...manifest, newgrfs: [entry, { ...entry, grfid: '11223344' }] };
+        bridge.setLocal({ scan_completed: true, grfs: [{ ...entry, filename: 'a.grf' }, { ...entry, grfid: '55667788', filename: 'x.grf' }] });
+        const first = await api.importLocalNewGRF('x.grf', bytes, { manifest: required });
+        const second = await api.importLocalNewGRF('x.grf', bytes, { manifest: required });
+        for (const result of [first, second]) { assert.equal(result.matchedManifest, false); assert.ok(result.warning); }
+        assert.equal(second.reused, true);
+    });
+    test('accepts valid TAR and rejects traversal and links before writing', async () => {
+        const valid = boot();
+        assert.equal((await valid.api.importLocalNewGRF('content.tar', makeUstarTarBytes([{ name: 'dir/a.grf', bytes: '12345678' }]))).ok, true);
+        for (const tar of [makeUstarTarBytes([{ name: '../escape.grf', bytes: 'x' }]), makeUstarTarBytes([{ name: 'link', bytes: '', typeFlag: 50 }])]) {
+            const { api, mem } = boot();
+            assert.equal((await api.importLocalNewGRF('bad.tar', tar)).code, 'invalid_tar');
+            assert.equal([...mem.files.keys()].some(path => path.startsWith(root + '/')), false);
+        }
+    });
+    test('validates names and payload sizes', async () => {
+        const { api } = boot();
+        for (const name of ['../evil.grf', 'foo.zip', 'a/b.grf', '.grf', 'a\\b.grf']) assert.equal((await api.importLocalNewGRF(name, bytes)).code, 'invalid_name');
+        for (const payload of [new Uint8Array(), new Uint8Array(7), new Uint8Array(128 * 1024 * 1024 + 1), null]) assert.equal((await api.importLocalNewGRF('a.grf', payload)).code, 'invalid_payload');
+    });
+    test('serializes concurrent imports and preserves collisions', async () => {
+        const { api, mem } = boot(), other = new Uint8Array([8, 7, 6, 5, 4, 3, 2, 1]);
+        const [first, second] = await Promise.all([api.importLocalNewGRF('custom.grf', bytes), api.importLocalNewGRF('custom.grf', other)]);
+        assert.equal(first.filename, 'custom.grf'); assert.equal(second.filename, 'custom-1.grf');
+        assert.deepEqual([...mem.files.get(first.path).bytes], [...bytes]); assert.deepEqual([...mem.files.get(second.path).bytes], [...other]);
+    });
+    test('gates failed load, lock, and runtime readiness', async () => {
+        const { api, env } = boot();
+        env.window.openttd_fs_tab_locked = true; assert.equal((await api.importLocalNewGRF('a.grf', bytes)).code, 'tab_locked');
+        env.window.openttd_fs_load_failed = true; assert.equal((await api.importLocalNewGRF('a.grf', bytes)).code, 'load_failed');
+        env.window.openttd_fs_load_failed = false; env.window.openttd_fs_tab_locked = false; api.isAvailable = () => false;
+        assert.equal((await api.importLocalNewGRF('a.grf', bytes)).code, 'not_ready');
+    });
+    test('rolls back a file if flush fails', async () => {
+        const { api, mem } = boot(); api.flushStorage = async () => { throw new Error('sync error'); };
+        const result = await api.importLocalNewGRF('a.grf', bytes);
+        assert.equal(result.code, 'flush_failed'); assert.match(result.error, /sync error/); assert.equal(mem.files.has(`${root}/a.grf`), false);
+    });
+    test('requires generation check when an installed preset needs no downloads', async () => {
+        const { api, bridge } = boot(); bridge.setLocal({ scan_completed: true, grfs: [entry] });
+        for (let i = 0; i < 2; i++) {
+            const result = await api.executeRoomJoin(manifest, { connectionString: 'server' });
+            assert.equal(result.stage, 'generation_check_required'); assert.equal(result.downloadedPackages.length, 0);
+        }
+    });
 });

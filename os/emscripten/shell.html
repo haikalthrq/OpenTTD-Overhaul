@@ -278,7 +278,12 @@
       #newgrf-package-list::-webkit-scrollbar { width: 10px; }
       #newgrf-package-list::-webkit-scrollbar-track { background: #18212b; }
       #newgrf-package-list::-webkit-scrollbar-thumb { background: #7c90a8; border-radius: 6px; }
+      .newgrf-success-banner { background: #173329; border-color: #3f9c6d; color: #c7f9de; }
       #newgrf-failure-section { border-color: #a9444e; background: #2c1c20; }
+      .newgrf-manual-box { background: #1b212b; border: 1px solid #415066; border-radius: 6px; margin-top: 10px; padding: 10px 12px; }
+      .newgrf-manual-box h3 { font-size: 13px; margin: 0 0 6px; }
+      .newgrf-manual-box input[type="file"] { min-block-size: 32px; max-width: 100%; padding: 5px; color: #eef3fa; background: #121821; border: 1px solid #8ea5c0; border-radius: 4px; }
+
       #newgrf-join-dialog .newgrf-banner:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
       #newgrf-join-dialog button, #newgrf-join-dialog a.btn-secondary { min-block-size: 32px; }
       #newgrf-join-dialog :focus-visible { outline: 2px solid #7ec0ff; outline-offset: 2px; }
@@ -643,20 +648,34 @@
     </dialog>
     <dialog id="newgrf-join-dialog" aria-labelledby="newgrf-dialog-title" closedby="closerequest">
       <div id="newgrf-sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-      <div class="dialog-header"><div><h1 id="newgrf-dialog-title">NewGRF Sync &mdash; Unduh &amp; Gabung</h1><p id="newgrf-room-meta" class="newgrf-room-meta"></p></div><button type="button" id="newgrf-close-btn" class="btn-secondary btn-small">Tutup</button></div>
+      <div class="dialog-header"><div><h1 id="newgrf-dialog-title">Sinkronisasi NewGRF &mdash; Unduh &amp; Gabung</h1><p id="newgrf-room-meta" class="newgrf-room-meta"></p></div><button type="button" id="newgrf-close-btn" class="btn-secondary btn-small">Tutup</button></div>
       <div class="dialog-body">
+        <div id="newgrf-import-success-banner" class="notice-box newgrf-success-banner" hidden><span id="newgrf-import-success-text"></span></div>
         <div id="newgrf-build-mismatch-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-build-mismatch-text"></span> <a id="newgrf-build-redirect-link" class="btn-secondary btn-small" hidden>Buka Build Cocok</a></div>
         <div id="newgrf-tab-lock-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-tab-lock-text"></span></div>
         <div id="newgrf-quota-banner" class="newgrf-banner notice-box" hidden><span id="newgrf-quota-text"></span></div>
         <div id="newgrf-generation-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-generation-text"></span> <button type="button" id="newgrf-review-updated-btn" class="btn-primary btn-small">Tinjau Preset Baru</button></div>
-        <section id="newgrf-failure-section" class="dialog-section" hidden><p id="newgrf-failure-summary" class="feedback" data-kind="error" role="alert"></p><p id="newgrf-preserved-note" class="save-row-meta" hidden></p><ul id="newgrf-failed-list" class="warning-list"></ul><div class="button-row"><button type="button" id="newgrf-retry-btn" class="btn-primary btn-small">Coba Lagi</button><button type="button" id="newgrf-manual-import-btn" class="btn-secondary btn-small">Impor Lokal (.grf/.tar)</button></div><p id="newgrf-manual-hint" class="save-row-meta" hidden></p></section>
+        <section id="newgrf-failure-section" class="dialog-section" hidden><p id="newgrf-failure-summary" class="feedback" data-kind="error" role="alert"></p><p id="newgrf-preserved-note" class="save-row-meta" hidden></p><ul id="newgrf-failed-list" class="warning-list"></ul><div class="button-row"><button type="button" id="newgrf-retry-btn" class="btn-primary btn-small">Coba Lagi</button><button type="button" id="newgrf-manual-import-btn" class="btn-secondary btn-small" aria-expanded="false" aria-controls="newgrf-manual-import-section">Impor Lokal (.grf/.tar)</button></div><p id="newgrf-manual-hint" class="save-row-meta" hidden></p>
+          <div id="newgrf-manual-import-section" class="newgrf-manual-box" hidden>
+            <form id="newgrf-manual-import-form" aria-labelledby="newgrf-manual-import-heading">
+              <h3 id="newgrf-manual-import-heading">Impor NewGRF Lokal (.grf / .tar)</h3>
+              <p id="newgrf-manual-privacy-note" class="save-row-meta">File hanya disimpan di penyimpanan browser lokal kamu dan tidak pernah diunggah ke server atau publik.</p>
+              <div class="form-row">
+                <label for="newgrf-manual-file-input">Pilih file NewGRF (<code>.grf</code> atau <code>.tar</code>, maks. 128 MiB per file)</label>
+                <p id="newgrf-manual-file-help" class="save-row-meta">Pilih satu atau lebih file <code>.grf</code>/<code>.tar</code> yang kamu miliki secara sah untuk melengkapi preset ruang ini.</p>
+                <input type="file" id="newgrf-manual-file-input" name="newgrf_files" accept=".grf,.tar" multiple aria-describedby="newgrf-manual-file-help">
+              </div>
+              <div class="button-row"><button type="submit" id="newgrf-manual-submit-btn" class="btn-primary btn-small">Impor ke Penyimpanan Browser</button></div>
+              <p id="newgrf-manual-import-feedback" class="feedback" hidden></p>
+            </form>
+          </div></section>
         <section id="newgrf-progress-section" class="dialog-section" hidden><label id="newgrf-progress-label" for="newgrf-progress-bar">Memeriksa paket NewGRF&hellip;</label><progress id="newgrf-progress-bar" class="newgrf-progress" max="100"></progress><p id="newgrf-progress-detail" class="save-row-meta"></p></section>
         <section id="newgrf-summary-section" class="dialog-section"><h2>Ringkasan</h2><dl class="kv-grid"><dt>Paket</dt><dd id="newgrf-summary-packages"></dd><dt>Unduhan</dt><dd id="newgrf-summary-size"></dd><dt>Penyimpanan</dt><dd id="newgrf-summary-storage"></dd><dt>Sumber &amp; lisensi</dt><dd id="newgrf-summary-sources"></dd></dl></section>
         <section id="newgrf-packages-section" class="dialog-section"><h2>NewGRF <span id="newgrf-packages-count"></span></h2><ul id="newgrf-package-list" class="newgrf-list"></ul><p id="newgrf-scroll-hint" class="save-row-meta" hidden></p></section>
         <section id="newgrf-deps-section" class="dialog-section" hidden><h2>Dependensi Tambahan (BaNaNaS)</h2><ul id="newgrf-deps-list" class="newgrf-list newgrf-deps-list"></ul></section>
       </div>
       <div id="newgrf-scroll-cue" class="newgrf-scroll-cue" aria-hidden="true" hidden>&#8595; Gulir ke bawah untuk melihat bagian lainnya</div>
-      <div class="dialog-footer newgrf-footer"><p id="newgrf-consent-note" class="save-row-meta">Dengan menekan Unduh &amp; Gabung, paket NewGRF yang tercantum akan diunduh ke penyimpanan browser lokal sebelum masuk ke room.</p><div class="newgrf-actions"><button type="button" id="newgrf-cancel-btn" class="btn-secondary" autofocus>Batal</button><button type="button" id="newgrf-confirm-btn" class="btn-primary">Unduh &amp; Gabung</button></div></div>
+      <div class="dialog-footer newgrf-footer"><p id="newgrf-consent-note" class="save-row-meta">Dengan menekan Unduh &amp; Gabung, paket NewGRF yang tercantum akan diunduh ke penyimpanan browser lokal sebelum masuk ke ruang.</p><div class="newgrf-actions"><button type="button" id="newgrf-cancel-btn" class="btn-secondary" autofocus>Batal</button><button type="button" id="newgrf-confirm-btn" class="btn-primary">Unduh &amp; Gabung</button></div></div>
     </dialog>
     <div>
       <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
