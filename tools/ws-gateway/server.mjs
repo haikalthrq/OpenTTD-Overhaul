@@ -290,12 +290,29 @@ function normalizeAllowedOrigins(input) {
 
 function validateOptions(options = {}) {
     const merged = { ...DEFAULT_OPTIONS, ...options };
+    const resolveTarget = merged.resolveTarget === undefined ? null : merged.resolveTarget;
+    if (resolveTarget !== null && typeof resolveTarget !== 'function') {
+        throw new Error('Invalid resolveTarget: expected function or null');
+    }
     if (typeof merged.listenHost !== 'string' || merged.listenHost.trim() === '') {
         throw new Error('Invalid listenHost');
     }
-    if (typeof merged.targetHost !== 'string' || merged.targetHost.trim() === '') {
+    const targetHostProvided = merged.targetHost !== undefined && merged.targetHost !== null;
+    const targetPortProvided = merged.targetPort !== undefined && merged.targetPort !== null;
+    if ((resolveTarget === null || targetHostProvided) && (typeof merged.targetHost !== 'string' || merged.targetHost.trim() === '')) {
         throw new Error('Invalid targetHost');
     }
+    if (resolveTarget === null && !targetPortProvided) {
+        throw new Error('Invalid targetPort: expected integer in 1..65535');
+    }
+    const wsPathPrefix = merged.wsPathPrefix === undefined ? null : merged.wsPathPrefix;
+    if (wsPathPrefix !== null && (
+        typeof wsPathPrefix !== 'string' ||
+        !wsPathPrefix.startsWith('/') ||
+        !wsPathPrefix.endsWith('/') ||
+        wsPathPrefix.startsWith('//') ||
+        /[\s?#\u0000-\u001f\u007f]/.test(wsPathPrefix)
+    )) throw new Error('Invalid wsPathPrefix');
     if (
         typeof merged.wsPath !== 'string' ||
         !merged.wsPath.startsWith('/') ||
@@ -312,6 +329,16 @@ function validateOptions(options = {}) {
     }
 
     const allowedOrigins = normalizeAllowedOrigins(merged.allowedOrigins);
+    const allowedTargetHostsInput = merged.allowedTargetHosts === undefined
+        ? (resolveTarget ? ['127.0.0.1', '::1', 'localhost'] : [])
+        : merged.allowedTargetHosts;
+    if (!Array.isArray(allowedTargetHostsInput) || allowedTargetHostsInput.some((host) => typeof host !== 'string' || host.trim() === '')) {
+        throw new Error('Invalid allowedTargetHosts: expected an array of non-empty hosts');
+    }
+    const allowedTargetHosts = Array.from(new Set(allowedTargetHostsInput.map((host) => host.trim().toLowerCase())));
+    if (resolveTarget && allowedTargetHosts.length === 0) {
+        throw new Error('Invalid allowedTargetHosts: must contain at least one host when resolveTarget is specified');
+    }
     const maxBufferedBytes = parsePositiveInt(merged.maxBufferedBytes, 'maxBufferedBytes');
     const maxFrameBytes = parsePositiveInt(merged.maxFrameBytes, 'maxFrameBytes');
     if (maxBufferedBytes < maxFrameBytes) {
@@ -321,8 +348,11 @@ function validateOptions(options = {}) {
         listenHost: merged.listenHost.trim(),
         listenPort: parsePort(merged.listenPort, 'listenPort', true),
         wsPath: merged.wsPath,
-        targetHost: merged.targetHost.trim(),
-        targetPort: parsePort(merged.targetPort, 'targetPort', false),
+        wsPathPrefix,
+        targetHost: targetHostProvided ? merged.targetHost.trim() : null,
+        targetPort: targetPortProvided ? parsePort(merged.targetPort, 'targetPort', false) : null,
+        resolveTarget,
+        allowedTargetHosts: Object.freeze(allowedTargetHosts),
         allowedOrigins: Object.freeze(allowedOrigins),
         maxConnections: parsePositiveInt(merged.maxConnections, 'maxConnections'),
         maxBufferedBytes,
@@ -348,7 +378,17 @@ function validateOptions(options = {}) {
         throw new Error('Invalid onBackpressureEvent option: expected function or null');
     }
 
-    return { config, tlsCert, tlsKey, log, onBackpressureEvent };
+    const firstClientPacketFilter = merged.firstClientPacketFilter === undefined ? null : merged.firstClientPacketFilter;
+    if (firstClientPacketFilter !== null && typeof firstClientPacketFilter !== 'function') {
+        throw new Error('Invalid firstClientPacketFilter option: expected function or null');
+    }
+
+    const clientPacketFilter = merged.clientPacketFilter === undefined ? null : merged.clientPacketFilter;
+    if (clientPacketFilter !== null && typeof clientPacketFilter !== 'function') {
+        throw new Error('Invalid clientPacketFilter option: expected function or null');
+    }
+
+    return { config, tlsCert, tlsKey, log, onBackpressureEvent, firstClientPacketFilter, clientPacketFilter };
 }
 
 function extractRequestPath(urlStr) {
@@ -360,6 +400,25 @@ function extractRequestPath(urlStr) {
     }
     const qIdx = urlStr.indexOf('?');
     return qIdx === -1 ? urlStr : urlStr.slice(0, qIdx);
+}
+
+function matchesGatewayPath(reqPath, config) {
+    return config.wsPathPrefix
+        ? reqPath.startsWith(config.wsPathPrefix) && reqPath.length > config.wsPathPrefix.length
+        : reqPath === config.wsPath;
+}
+
+function safeResolvedMeta(meta) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+    const result = {};
+    if (typeof meta.roomId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(meta.roomId)) result.roomId = meta.roomId;
+    if (meta.purpose === 'query' || meta.purpose === 'join') result.purpose = meta.purpose;
+    if (typeof meta.role === 'string' && /^(?:room_owner|server_admin|player|spectator)$/.test(meta.role)) result.role = meta.role;
+    return result;
+}
+
+function safeResolverReason(reason, fallback) {
+    return typeof reason === 'string' && /^[a-z0-9_]{1,64}$/.test(reason) ? reason : fallback;
 }
 
 function splitHeaderTokens(headerValue) {
@@ -440,7 +499,7 @@ function sendHttpResponse(res, statusCode, statusText, extraHeaders = {}) {
 }
 
 export function createGatewayServer(options = {}) {
-    const { config, tlsCert, tlsKey, log, onBackpressureEvent } = validateOptions(options);
+    const { config, tlsCert, tlsKey, log, onBackpressureEvent, firstClientPacketFilter, clientPacketFilter } = validateOptions(options);
     const allowedOriginsSet = new Set(config.allowedOrigins);
     const maxOutboundWireBytes = config.maxBufferedBytes + Math.max(4096, config.maxBufferedBytes);
     const maxPendingClientBytes = config.maxBufferedBytes + MAX_CLIENT_FRAME_HEADER_BYTES;
@@ -553,7 +612,7 @@ export function createGatewayServer(options = {}) {
             return;
         }
         const reqPath = extractRequestPath(req.url);
-        if (reqPath !== config.wsPath) {
+        if (!reqPath || !matchesGatewayPath(reqPath, config)) {
             sendHttpResponse(res, 404, 'Not Found');
             return;
         }
@@ -573,7 +632,7 @@ export function createGatewayServer(options = {}) {
         if (socket && !socket.destroyed) socket.destroy();
     });
 
-    server.on('upgrade', (req, wsSocket, head) => {
+    async function handleUpgrade(req, wsSocket, head) {
         clearPreUpgrade(wsSocket);
         if (wsSocket && wsSocket._parent) clearPreUpgrade(wsSocket._parent);
         wsSocket.on('error', () => {
@@ -591,7 +650,7 @@ export function createGatewayServer(options = {}) {
         }
 
         const reqPath = extractRequestPath(req.url);
-        if (reqPath !== config.wsPath) {
+        if (!reqPath || !matchesGatewayPath(reqPath, config)) {
             rejectUpgrade(wsSocket, 404, 'Not Found', 'path_not_found');
             return;
         }
@@ -639,6 +698,88 @@ export function createGatewayServer(options = {}) {
             return;
         }
 
+        let targetHost = config.targetHost;
+        let targetPort = config.targetPort;
+        let targetMeta = {};
+        const resolvedTargetMode = typeof config.resolveTarget === 'function';
+        if (resolvedTargetMode) {
+            const rawUrl = req.url;
+            if (
+                typeof rawUrl !== 'string' ||
+                !rawUrl.startsWith('/') ||
+                rawUrl.startsWith('//') ||
+                /[\s\u0000-\u001f\u007f]/.test(rawUrl)
+            ) {
+                rejectUpgrade(wsSocket, 400, 'Bad Request', 'invalid_request_url');
+                return;
+            }
+            let queryParams;
+            try {
+                queryParams = new URL(rawUrl, 'http://gateway.invalid').searchParams;
+            } catch {
+                rejectUpgrade(wsSocket, 400, 'Bad Request', 'invalid_request_url');
+                return;
+            }
+
+            const resolverSlot = {};
+            let resolverCancelled = false;
+            inFlightSlots.add(resolverSlot);
+            pendingSockets.add(wsSocket);
+            const cancelResolve = () => {
+                resolverCancelled = true;
+                inFlightSlots.delete(resolverSlot);
+                pendingSockets.delete(wsSocket);
+            };
+            wsSocket.once('close', cancelResolve);
+            if (wsSocket.destroyed || closing) cancelResolve();
+
+            const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : null;
+            let resolved;
+            let resolverFailed = false;
+            if (!resolverCancelled) {
+                try {
+                    resolved = await config.resolveTarget({
+                        reqPath,
+                        queryParams,
+                        origin,
+                        headers: req.headers,
+                        remoteAddress: wsSocket.remoteAddress || null,
+                    });
+                } catch {
+                    resolverFailed = true;
+                }
+            }
+            wsSocket.removeListener('close', cancelResolve);
+            pendingSockets.delete(wsSocket);
+            inFlightSlots.delete(resolverSlot);
+            if (resolverCancelled || wsSocket.destroyed || closing) return;
+            if (resolverFailed) {
+                rejectUpgrade(wsSocket, 500, 'Internal Server Error', 'target_resolver_error');
+                return;
+            }
+            if (!resolved || resolved.ok !== true) {
+                const statusCode = Number.isInteger(resolved?.statusCode) && resolved.statusCode >= 400 && resolved.statusCode <= 599
+                    ? resolved.statusCode
+                    : 403;
+                const statusText = typeof resolved?.statusText === 'string' && /^[A-Za-z][A-Za-z -]{0,63}$/.test(resolved.statusText)
+                    ? resolved.statusText
+                    : 'Forbidden';
+                rejectUpgrade(wsSocket, statusCode, statusText, safeResolverReason(resolved?.reason, 'ticket_rejected'));
+                return;
+            }
+            if (
+                typeof resolved.host !== 'string' ||
+                !config.allowedTargetHosts.includes(resolved.host.toLowerCase()) ||
+                !Number.isInteger(resolved.port) || resolved.port < 1 || resolved.port > 65535
+            ) {
+                rejectUpgrade(wsSocket, 502, 'Bad Gateway', 'disallowed_target');
+                return;
+            }
+            targetHost = resolved.host;
+            targetPort = resolved.port;
+            targetMeta = safeResolvedMeta(resolved.meta);
+        }
+
         const offerBinarySubprotocol = hasHeaderToken(
             req.headers['sec-websocket-protocol'],
             'binary',
@@ -650,10 +791,11 @@ export function createGatewayServer(options = {}) {
         const remoteAddress = wsSocket.remoteAddress || null;
         pendingSockets.add(wsSocket);
 
-        // Anti-SSRF: target is strictly fixed from static configuration.
+        // Fixed-target mode preserves the configured destination. Resolver mode has
+        // already checked the result against its explicit loopback host allowlist.
         const tcpSocket = net.createConnection({
-            host: config.targetHost,
-            port: config.targetPort,
+            host: targetHost,
+            port: targetPort,
         });
         pendingSockets.add(tcpSocket);
         if (typeof wsSocket.setNoDelay === 'function') wsSocket.setNoDelay(true);
@@ -800,10 +942,17 @@ export function createGatewayServer(options = {}) {
             emitLog('info', 'connection_opened', {
                 connId,
                 remoteAddress,
-                path: config.wsPath,
+                path: config.wsPathPrefix || config.wsPath,
                 subprotocol: offerBinarySubprotocol ? 'binary' : null,
                 activeConnections: activeSessions.size + 1,
             });
+            if (resolvedTargetMode) {
+                emitLog('info', 'upgrade_accepted', {
+                    connId,
+                    remoteAddress,
+                    meta: targetMeta,
+                });
+            }
 
             const initialBytes =
                 pendingClientQueue.length > 0 ? pendingClientQueue.read(pendingClientQueue.length) : null;
@@ -816,11 +965,17 @@ export function createGatewayServer(options = {}) {
                 wsSocket,
                 tcpSocket,
                 head: initialBytes,
+                targetMeta,
+                resolvedTargetMode,
+                firstClientPacketFilter,
+                clientPacketFilter,
             });
         });
-    });
+    }
 
-    function attachSession({ connId, startMs, remoteAddress, wsSocket, tcpSocket, head }) {
+    server.on('upgrade', handleUpgrade);
+
+    function attachSession({ connId, startMs, remoteAddress, wsSocket, tcpSocket, head, targetMeta = {}, resolvedTargetMode = false, firstClientPacketFilter = null, clientPacketFilter = null }) {
         let closed = false;
         let connBytesClientToTarget = 0;
         let connBytesTargetToClient = 0;
@@ -837,6 +992,13 @@ export function createGatewayServer(options = {}) {
         let outboundPendingFrames = 0;
         let outboundPendingWireBytes = 0;
         let outboundFlushEpoch = 0;
+        let firstClientPacketValidated = firstClientPacketFilter === null;
+        const firstClientPacketBuffer = firstClientPacketFilter ? Buffer.alloc(64) : null;
+        let firstClientPacketLength = 0;
+        const pktHeader = Buffer.alloc(3);
+        let pktHeaderLen = 0;
+        let pktRemainingBody = 0;
+        let pktIndex = 0;
 
         // RFC 6455 parser state (fixed metadata scratch kept separate from payload budget)
         const queue = new ByteQueue();
@@ -1040,6 +1202,14 @@ export function createGatewayServer(options = {}) {
                 durationMs: Date.now() - startMs,
                 activeConnections: activeSessions.size,
             });
+            if (resolvedTargetMode) {
+                emitLog(errorCode ? 'warn' : 'info', 'session_closed', {
+                    connId,
+                    remoteAddress,
+                    reason,
+                    meta: targetMeta,
+                });
+            }
         }
 
         const session = {
@@ -1113,6 +1283,35 @@ export function createGatewayServer(options = {}) {
         function writeToTcp(payload) {
             if (payload.length === 0) return;
             if (closed || tcpSocket.destroyed || !tcpSocket.writable) return;
+            if (!firstClientPacketValidated) {
+                const available = firstClientPacketBuffer.length - firstClientPacketLength;
+                const copyLength = Math.min(available, payload.length);
+                if (copyLength > 0) {
+                    payload.copy(firstClientPacketBuffer, firstClientPacketLength, 0, copyLength);
+                    firstClientPacketLength += copyLength;
+                }
+                if (firstClientPacketLength < 3) return;
+                let verdict;
+                try {
+                    verdict = firstClientPacketFilter(firstClientPacketBuffer.subarray(0, firstClientPacketLength), targetMeta);
+                } catch {
+                    verdict = null;
+                }
+                if (!verdict || verdict.ok !== true) {
+                    closeSession({
+                        wsCode: verdict?.wsCode ?? 1008,
+                        wsReason: verdict?.reason ?? 'policy violation',
+                        sendClose: true,
+                        destroyWsImmediately: false,
+                        reason: verdict?.reason ?? 'packet_policy_violation',
+                    });
+                    return;
+                }
+                firstClientPacketValidated = true;
+                const buffered = firstClientPacketBuffer.subarray(0, firstClientPacketLength);
+                const remainder = payload.subarray(copyLength);
+                payload = remainder.length > 0 ? Buffer.concat([buffered, remainder]) : buffered;
+            }
             if (queue.length + tcpSocket.writableLength + payload.length > config.maxBufferedBytes) {
                 closeSession({
                     wsCode: 1013,
@@ -1131,8 +1330,58 @@ export function createGatewayServer(options = {}) {
             }
         }
 
+        function writeFilteredPackets(data) {
+            let offset = 0;
+            while (!closed && offset < data.length) {
+                if (pktRemainingBody > 0) {
+                    const take = Math.min(pktRemainingBody, data.length - offset);
+                    writeToTcp(data.subarray(offset, offset + take));
+                    offset += take;
+                    pktRemainingBody -= take;
+                    continue;
+                }
+                const copyLength = Math.min(3 - pktHeaderLen, data.length - offset);
+                data.copy(pktHeader, pktHeaderLen, offset, offset + copyLength);
+                pktHeaderLen += copyLength;
+                offset += copyLength;
+                if (pktHeaderLen < 3) break;
+
+                const pktLen = pktHeader.readUInt16LE(0);
+                if (pktLen < 3) {
+                    closeSession({ wsCode: 1002, wsReason: 'malformed packet', sendClose: true, destroyWsImmediately: false, reason: 'malformed_openttd_packet' });
+                    return;
+                }
+                let verdict;
+                try { verdict = clientPacketFilter(Buffer.from(pktHeader), targetMeta, pktIndex); } catch { verdict = null; }
+                if (!verdict || verdict.ok !== true) {
+                    closeSession({
+                        wsCode: verdict?.wsCode ?? 1008,
+                        wsReason: verdict?.reason ?? 'policy violation',
+                        sendClose: true,
+                        destroyWsImmediately: false,
+                        reason: verdict?.reason ?? 'packet_policy_violation',
+                    });
+                    return;
+                }
+                pktIndex += 1;
+                writeToTcp(Buffer.from(pktHeader));
+                pktRemainingBody = pktLen - 3;
+                pktHeaderLen = 0;
+            }
+        }
+
         function dispatchFrame(frameOpcode, frameFin, payload) {
             if (frameOpcode === OP_CLOSE) {
+                if (!firstClientPacketValidated) {
+                    closeSession({
+                        wsCode: 1008,
+                        wsReason: 'policy violation',
+                        sendClose: true,
+                        destroyWsImmediately: false,
+                        reason: 'packet_policy_violation',
+                    });
+                    return;
+                }
                 if (payload.length === 1) {
                     protocolError(1002, 'invalid close payload', 'invalid_close_length');
                     return;
@@ -1180,7 +1429,8 @@ export function createGatewayServer(options = {}) {
                 if (!frameFin) {
                     inFragment = true;
                 }
-                writeToTcp(payload);
+                if (clientPacketFilter) writeFilteredPackets(payload);
+                else writeToTcp(payload);
                 return;
             }
 
@@ -1192,7 +1442,8 @@ export function createGatewayServer(options = {}) {
                 if (frameFin) {
                     inFragment = false;
                 }
-                writeToTcp(payload);
+                if (clientPacketFilter) writeFilteredPackets(payload);
+                else writeToTcp(payload);
                 return;
             }
 
@@ -1628,6 +1879,7 @@ export function createGatewayServer(options = {}) {
         listen,
         close,
         getStats,
+        handleUpgrade,
     };
 }
 

@@ -281,7 +281,125 @@ var openttdGatewayConfig = (function() {
         gateway: gateway,
         logicalServer: logicalServer,
         matchesConfiguredServer: matchesConfiguredServer,
+        parseServer: parseServer,
+        validateGateway: validateGateway,
     };
+})();
+
+var openttdRoomSession = (function() {
+    var activeSession = null;
+
+    function resolveGatewayWsBaseUrl(rawUrl) {
+        if (typeof rawUrl !== 'string' || !rawUrl || /[\u0000-\u001f\u007f\s]/.test(rawUrl)) {
+            throw new TypeError('gatewayBaseUrl must be a valid WebSocket URL or same-origin path');
+        }
+        if (rawUrl.charAt(0) === '/') {
+            if (rawUrl.slice(0, 2) === '//' || rawUrl.indexOf('\\') !== -1 || rawUrl.indexOf('?') !== -1 || rawUrl.indexOf('#') !== -1 || rawUrl.indexOf('..') !== -1) {
+                throw new TypeError('gatewayBaseUrl path is invalid');
+            }
+            var decodedPath;
+            try { decodedPath = decodeURIComponent(rawUrl); } catch (_decodeErr) { throw new TypeError('gatewayBaseUrl path is invalid'); }
+            if (decodedPath.slice(0, 2) === '//' || /[\u0000-\u001f\u007f?#\\]/.test(decodedPath) || decodedPath.indexOf('..') !== -1) {
+                throw new TypeError('gatewayBaseUrl path is invalid');
+            }
+            if (typeof location === 'undefined' || !location || !location.host) {
+                throw new TypeError('gatewayBaseUrl path requires a page host');
+            }
+            var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            try {
+                return new URL(scheme + location.host + rawUrl).toString();
+            } catch (_err) {
+                throw new TypeError('gatewayBaseUrl path is invalid');
+            }
+        }
+        var validated = openttdGatewayConfig.validateGateway(rawUrl);
+        if (!validated) throw new TypeError('gatewayBaseUrl must be a valid WebSocket URL');
+        var parsed;
+        try {
+            parsed = new URL(validated);
+        } catch (_err) {
+            throw new TypeError('gatewayBaseUrl must be a valid WebSocket URL');
+        }
+        if (parsed.search !== '' || parsed.hash !== '') throw new TypeError('gatewayBaseUrl must not contain a query or fragment');
+        return parsed.toString();
+    }
+
+    function setSession(opts) {
+        opts = opts || {};
+        if (typeof opts.roomId !== 'string' || !/^[a-zA-Z0-9_-]{4,64}$/.test(opts.roomId)) {
+            throw new TypeError('roomId is invalid');
+        }
+        var gatewayBaseUrl = resolveGatewayWsBaseUrl(opts.gatewayBaseUrl);
+        var logicalServer = openttdGatewayConfig.parseServer(opts.logicalServer || '127.0.0.1:3979');
+        if (!logicalServer) throw new TypeError('logicalServer is invalid');
+        var queryTicket = opts.queryTicket;
+        var joinTicket = opts.joinTicket;
+        if (queryTicket !== undefined && (typeof queryTicket !== 'string' || queryTicket.length === 0)) {
+            throw new TypeError('queryTicket must be a non-empty string');
+        }
+        if (joinTicket !== undefined && (typeof joinTicket !== 'string' || joinTicket.length === 0)) {
+            throw new TypeError('joinTicket must be a non-empty string');
+        }
+        if (!queryTicket && !joinTicket) throw new TypeError('at least one room ticket is required');
+        activeSession = {
+            roomId: opts.roomId,
+            gatewayBaseUrl: gatewayBaseUrl,
+            logicalServer: logicalServer,
+            queryTicket: queryTicket || null,
+            joinTicket: joinTicket || null,
+            pendingJoin: false,
+        };
+        return getStatus();
+    }
+
+    function clearSession() {
+        activeSession = null;
+    }
+
+    function markPendingJoin() {
+        if (activeSession) activeSession.pendingJoin = true;
+    }
+
+    function consumeSocketUrl(host, port, proto) {
+        if (!activeSession || proto !== 'tcp') return undefined;
+        if (!openttdGatewayConfig.matchesConfiguredServer(host, port, activeSession.logicalServer)) return undefined;
+        if (activeSession.pendingJoin) {
+            activeSession.pendingJoin = false;
+            if (activeSession.joinTicket) {
+                var jt = activeSession.joinTicket;
+                activeSession.joinTicket = null;
+                return activeSession.gatewayBaseUrl + '?purpose=join&ticket=' + encodeURIComponent(jt);
+            }
+            return null;
+        }
+        if (activeSession.queryTicket) {
+            var qt = activeSession.queryTicket;
+            activeSession.queryTicket = null;
+            return activeSession.gatewayBaseUrl + '?purpose=query&ticket=' + encodeURIComponent(qt);
+        }
+        return null;
+    }
+
+    function getStatus() {
+        return {
+            active: Boolean(activeSession),
+            roomId: activeSession ? activeSession.roomId : null,
+            logicalServer: activeSession ? activeSession.logicalServer.display : null,
+            hasQueryTicket: Boolean(activeSession && activeSession.queryTicket),
+            hasJoinTicket: Boolean(activeSession && activeSession.joinTicket),
+            pendingJoin: Boolean(activeSession && activeSession.pendingJoin),
+        };
+    }
+
+    var api = {
+        setSession: setSession,
+        clearSession: clearSession,
+        markPendingJoin: markPendingJoin,
+        consumeSocketUrl: consumeSocketUrl,
+        getStatus: getStatus,
+    };
+    if (typeof window !== 'undefined' && window) window.openttdRoomSession = api;
+    return api;
 })();
 
 Module['websocket'] = { url: function(host, port, proto) {
@@ -289,6 +407,9 @@ Module['websocket'] = { url: function(host, port, proto) {
     if (host == "content.openttd.org" && port == 3978 && proto == "tcp") {
         return "wss://bananas-server.openttd.org/";
     }
+
+    var ticketedUrl = openttdRoomSession.consumeSocketUrl(host, port, proto);
+    if (ticketedUrl !== undefined) return ticketedUrl;
 
     if (openttdGatewayConfig.gateway) {
         if (typeof console !== 'undefined' && console && typeof console.log === 'function') {
@@ -3149,6 +3270,9 @@ Module.preRun.push(function() {
             await window.openttdNewGRF.waitForInitialSync();
             if (!connectionString || typeof connectionString !== 'string') throw new TypeError('connectionString must be a non-empty string');
             if (!window.openttdNewGRF.ensureClientName(options.clientName || '')) return false;
+            if (typeof window !== 'undefined' && window.openttdRoomSession && typeof window.openttdRoomSession.markPendingJoin === 'function') {
+                window.openttdRoomSession.markPendingJoin();
+            }
             return getNewGrfBridge('em_openttd_connect_game', 'number', ['string', 'string', 'string'])(connectionString, options.clientName || '', options.serverPassword || '') === 1;
         },
         getNetworkStatus: function() {

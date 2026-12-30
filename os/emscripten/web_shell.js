@@ -72,6 +72,11 @@
     var lastAnnouncedRelease = false;
     var swRegistration = null;
     var swRegisterStarted = false;
+    var activeRoomCtx = null;
+    var activeRoomManifest = null;
+    var roomDisconnectTimer = null;
+    var roomEverConnected = false;
+    var roomRejoinRunning = false;
     var lastOfflineStatus = {
         swActive: false,
         engineReady: false,
@@ -88,6 +93,329 @@
             return null;
         }
         return document.getElementById(id);
+    }
+
+    function parseRoomLaunchHash(hashStr) {
+        if (typeof hashStr !== 'string') return null;
+        var match = /^#room=([a-zA-Z0-9_-]{4,64})$/.exec(hashStr);
+        return match ? match[1] : null;
+    }
+
+    function safeRoomApiBase(raw) {
+        if (raw === undefined || raw === null || raw === '') return '';
+        if (typeof raw !== 'string' || raw.charAt(0) !== '/' || raw.slice(0, 2) === '//') return null;
+        if (/[\u0000-\u001f\u007f\s?#\\]/.test(raw) || raw.indexOf('://') !== -1) return null;
+        var decoded;
+        try { decoded = decodeURIComponent(raw); } catch (_err) { return null; }
+        if (decoded.slice(0, 2) === '//' || /[\u0000-\u001f\u007f?#\\]/.test(decoded)) return null;
+        var segments = decoded.split('/');
+        if (segments.some(function(segment) { return segment === '..' || segment === '.'; })) return null;
+        return raw.replace(/\/+$/, '');
+    }
+
+    function readLobbyHandoff(roomId) {
+        var handoff = null;
+        var savedSession = null;
+        try {
+            if (typeof window === 'undefined' || !window || !window.sessionStorage) {
+                return { roomId: roomId, roomName: '', apiBase: '', inviteToken: null, authToken: null, playerName: '' };
+            }
+            var handoffRaw = window.sessionStorage.getItem('openttd.lobby.handoff');
+            var sessionRaw = window.sessionStorage.getItem('openttd.lobby.session');
+            if (handoffRaw) handoff = JSON.parse(handoffRaw);
+            if (sessionRaw) savedSession = JSON.parse(sessionRaw);
+        } catch (_err) {
+            handoff = null;
+            savedSession = null;
+        }
+        var matchesRoom = Boolean(handoff && handoff.roomId === roomId);
+        var apiBase = matchesRoom ? safeRoomApiBase(handoff.apiBase) : '';
+        if (apiBase === null) apiBase = '';
+        return {
+            roomId: roomId,
+            roomName: matchesRoom && typeof handoff.roomName === 'string' ? handoff.roomName : '',
+            apiBase: apiBase,
+            inviteToken: matchesRoom && typeof handoff.inviteToken === 'string' && handoff.inviteToken ? handoff.inviteToken : null,
+            authToken: savedSession && typeof savedSession.token === 'string' && savedSession.token ? savedSession.token : null,
+            playerName: matchesRoom && typeof handoff.playerName === 'string' ? handoff.playerName : '',
+        };
+    }
+
+    function roomApiHeaders(ctx) {
+        var headers = { 'Content-Type': 'application/json' };
+        if (ctx && typeof ctx.authToken === 'string' && ctx.authToken) headers.Authorization = 'Bearer ' + ctx.authToken;
+        if (ctx && typeof ctx.inviteToken === 'string' && ctx.inviteToken) headers['X-Room-Invite'] = ctx.inviteToken;
+        return headers;
+    }
+
+    function roomFetcher(ctx) {
+        if (ctx && typeof ctx.fetcher === 'function') return ctx.fetcher;
+        return typeof fetch === 'function' ? fetch : null;
+    }
+
+    async function readRoomResponseJson(response) {
+        try { return await response.json(); } catch (_err) { return null; }
+    }
+
+    async function fetchLatestRoomManifest(ctx) {
+        var fetcher = roomFetcher(ctx);
+        if (!fetcher) throw new Error('Layanan jaringan browser tidak tersedia.');
+        var safeBase = safeRoomApiBase(ctx.apiBase);
+        if (safeBase === null) throw new Error('Alamat layanan ruang tidak valid.');
+        var url = safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/manifest';
+        var response = await fetcher(url, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: roomApiHeaders(ctx),
+        });
+        if (!response || !response.ok) {
+            var errorData = response ? await readRoomResponseJson(response) : null;
+            throw new Error(response && response.status === 503
+                ? 'Ruang sedang disiapkan atau dibangunkan. Coba lagi sebentar.'
+                : (errorData && typeof errorData.error === 'string' ? errorData.error : 'Gagal memuat manifest ruang.'));
+        }
+        return response.json();
+    }
+
+    function setRoomHudState(state) {
+        var hud = getEl('save-hud');
+        var badge = getEl('room-conn-badge');
+        if (!hud) return;
+        var savesButton = getEl('saves-open-btn');
+        var lobbyLink = getEl('lobby-return-link');
+        if (state === null) {
+            if (hud.removeAttribute) hud.removeAttribute('data-room-mode');
+            else if (hud.dataset) delete hud.dataset.roomMode;
+            if (badge) badge.hidden = true;
+            if (savesButton) savesButton.textContent = 'Saves';
+            return;
+        }
+        if (state !== 'connecting' && state !== 'connected' && state !== 'disconnected') return;
+        if (hud.dataset) hud.dataset.roomMode = 'true';
+        if (badge) {
+            badge.hidden = false;
+            if (badge.dataset) badge.dataset.state = state;
+            badge.textContent = state === 'connected' ? 'Terhubung' : state === 'disconnected' ? 'Terputus' : 'Menghubungkan…';
+        }
+        if (savesButton) savesButton.textContent = 'Simpanan';
+        if (lobbyLink) {
+            lobbyLink.hidden = false;
+            lobbyLink.textContent = 'Lobi';
+        }
+    }
+
+    async function requestFreshRoomSession(ctx, manifest) {
+        var fetcher = roomFetcher(ctx);
+        if (!fetcher) throw new Error('Layanan jaringan browser tidak tersedia.');
+        var safeBase = safeRoomApiBase(ctx.apiBase);
+        if (safeBase === null) throw new Error('Alamat layanan ruang tidak valid.');
+        if (!ctx.authToken) {
+            var authResponse = await fetcher(safeBase + '/api/auth/session', {
+                method: 'POST',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ display_name: ctx.playerName || 'Pemain Web' }),
+            });
+            var authData = authResponse && authResponse.ok ? await readRoomResponseJson(authResponse) : null;
+            if (!authResponse || !authResponse.ok || !authData || typeof authData.token !== 'string' || !authData.token) {
+                throw new Error(authData && typeof authData.error === 'string' ? authData.error : 'Gagal membuat sesi pemain.');
+            }
+            ctx.authToken = authData.token;
+            try {
+                if (typeof window !== 'undefined' && window && window.sessionStorage) {
+                    window.sessionStorage.setItem('openttd.lobby.session', JSON.stringify({ token: authData.token, user: authData.user }));
+                }
+            } catch (_storageErr) {}
+        }
+        var response = await fetcher(safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/sessions', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: roomApiHeaders(ctx),
+            body: JSON.stringify({ expected_build_id: manifest.build_id, expected_world_generation: manifest.world_generation }),
+        });
+        var data = response && response.ok ? await readRoomResponseJson(response) : null;
+        if (response && response.status === 503) throw new Error('Ruang sedang disiapkan atau dibangunkan. Coba lagi sebentar.');
+        if (!response || !response.ok || !data) {
+            var errorData = data || (response ? await readRoomResponseJson(response) : null);
+            throw new Error(errorData && typeof errorData.error === 'string' ? errorData.error : 'Gagal meminta tiket sesi ruang.');
+        }
+        if (!window.openttdRoomSession || typeof window.openttdRoomSession.setSession !== 'function') {
+            throw new Error('Router koneksi ruang tidak tersedia.');
+        }
+        var connectionString = data && data.role === 'spectator' ? '127.0.0.1:3979#255' : '127.0.0.1:3979';
+        window.openttdRoomSession.setSession({
+            roomId: ctx.roomId,
+            gatewayBaseUrl: data.gateway_ws_url,
+            queryTicket: data.query_ticket,
+            joinTicket: data.join_ticket,
+            logicalServer: '127.0.0.1:3979',
+        });
+        return { connectionString: connectionString, clientName: ctx.playerName || '' };
+    }
+
+    function showRoomDisconnectBanner(message) {
+        var banner = getEl('room-disconnect-banner');
+        var text = getEl('room-disconnect-text');
+        if (text && typeof message === 'string') text.textContent = message;
+        if (banner) banner.hidden = false;
+        if (message) announce(message);
+    }
+
+    function hideRoomDisconnectBanner() {
+        var banner = getEl('room-disconnect-banner');
+        if (banner) banner.hidden = true;
+    }
+
+    function isNetworkStatusConnected(status) {
+        if (!status || typeof status !== 'object') return false;
+        if (typeof status.connected === 'boolean') return status.connected;
+        return status.networking === true && Number(status.own_client_id) > 0 && status.game_mode === 1;
+    }
+
+    function stopRoomDisconnectMonitor() {
+        if (roomDisconnectTimer !== null) {
+            clearInterval(roomDisconnectTimer);
+            roomDisconnectTimer = null;
+        }
+        roomEverConnected = false;
+    }
+
+    function hasActiveRoomSession() {
+        var roomSession = typeof window !== 'undefined' && window ? window.openttdRoomSession : null;
+        if (!activeRoomCtx || !activeRoomManifest || !roomSession || typeof roomSession.getStatus !== 'function') return false;
+        try { return roomSession.getStatus().active === true; } catch (_err) { return false; }
+    }
+
+    function startRoomDisconnectMonitor() {
+        stopRoomDisconnectMonitor();
+        if (!hasActiveRoomSession()) return;
+        function checkRoomConnection() {
+            if (!hasActiveRoomSession()) {
+                stopRoomDisconnectMonitor();
+                return;
+            }
+            if (!window.openttdNewGRF || typeof window.openttdNewGRF.getNetworkStatus !== 'function') return;
+            var status;
+            try { status = window.openttdNewGRF.getNetworkStatus(); } catch (_err) { return; }
+            var isConnected = isNetworkStatusConnected(status);
+            if (isConnected) {
+                roomEverConnected = true;
+                setRoomHudState('connected');
+                hideRoomDisconnectBanner();
+            } else if (roomEverConnected) {
+                stopRoomDisconnectMonitor();
+                setRoomHudState('disconnected');
+                showRoomDisconnectBanner('Server ruang mengakhiri atau menonaktifkan sesi sementara. Kamu dapat mencoba bergabung kembali atau kembali ke lobi.');
+            }
+        }
+        checkRoomConnection();
+        if (roomDisconnectTimer === null && typeof setInterval === 'function') roomDisconnectTimer = setInterval(checkRoomConnection, 300);
+    }
+
+    function buildRoomJoinOptions(ctx, extraOptions) {
+        var callbacks = {
+            fetchLatestManifest: function() { return fetchLatestRoomManifest(ctx); },
+            requestJoinSession: function(joinRequest) { return requestFreshRoomSession(ctx, joinRequest.manifest); },
+        };
+        return Object.assign({}, extraOptions || {}, callbacks);
+    }
+
+    async function waitForNewGrfBridge(timeoutMs) {
+        timeoutMs = typeof timeoutMs === 'number' ? timeoutMs : 60000;
+        var startedAt = Date.now();
+        while (true) {
+            var bridge = typeof window !== 'undefined' && window ? window.openttdNewGRF : null;
+            if (bridge && typeof bridge.prepareRoomJoin === 'function') {
+                if (typeof bridge.waitForInitialSync === 'function') await bridge.waitForInitialSync();
+                return bridge;
+            }
+            if (Date.now() - startedAt >= timeoutMs) throw new Error('Runtime OpenTTD belum siap tepat waktu.');
+            await new Promise(function(resolve) { setTimeout(resolve, 50); });
+        }
+    }
+
+    async function startLobbyRoomJoin(roomId, overrideHandoff, options) {
+        options = options || {};
+        if (typeof roomId !== 'string' || !/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
+            showRoomDisconnectBanner('Tautan ruang tidak valid. Kembali ke Lobby untuk membuka undangan yang benar.');
+            return null;
+        }
+        var ctx = readLobbyHandoff(roomId);
+        if (overrideHandoff && typeof overrideHandoff === 'object') ctx = Object.assign(ctx, overrideHandoff, { roomId: roomId });
+        var validatedBase = safeRoomApiBase(ctx.apiBase);
+        if (validatedBase === null) {
+            showRoomDisconnectBanner('Alamat layanan ruang tidak valid. Kembali ke Lobby untuk membuka undangan yang benar.');
+            return null;
+        }
+        ctx.apiBase = validatedBase;
+        if (typeof options.fetchImpl === 'function') ctx.fetcher = options.fetchImpl;
+        else if (typeof options.fetch === 'function') ctx.fetcher = options.fetch;
+        stopRoomDisconnectMonitor();
+        setRoomHudState('connecting');
+        activeRoomCtx = ctx;
+        activeRoomManifest = null;
+        try {
+            await waitForNewGrfBridge(options.bridgeWaitTimeoutMs);
+            var manifest = await fetchLatestRoomManifest(ctx);
+            activeRoomManifest = manifest;
+            var result = await openNewGrfJoinDialog(manifest, buildRoomJoinOptions(ctx, options.joinOptions));
+            if (result && (result.outcome === 'completed' || result.action === 'completed') && result.result && result.result.connected) {
+                if (result.result.plan && result.result.plan.manifest) activeRoomManifest = result.result.plan.manifest;
+                hideRoomDisconnectBanner();
+                startRoomDisconnectMonitor();
+            }
+            return result;
+        } catch (err) {
+            showRoomDisconnectBanner('Gagal memuat manifest ruang. Periksa tautan undangan atau kembali ke Lobby.' + (err && err.message ? ' ' + err.message : ''));
+            return null;
+        }
+    }
+
+    async function rejoinCurrentRoom(options) {
+        options = options || {};
+        if (roomRejoinRunning || !hasActiveRoomSession()) return null;
+        roomRejoinRunning = true;
+        setRoomHudState('connecting');
+        var button = getEl('btn-room-rejoin');
+        var originalText = button ? button.textContent : '';
+        if (button) { button.disabled = true; button.textContent = 'Menghubungkan…'; }
+        try {
+            if (typeof options.fetchImpl === 'function') activeRoomCtx.fetcher = options.fetchImpl;
+            else if (typeof options.fetch === 'function') activeRoomCtx.fetcher = options.fetch;
+            var latestManifest = await fetchLatestRoomManifest(activeRoomCtx);
+            var generationChanged = activeRoomManifest && (
+                latestManifest.world_generation !== activeRoomManifest.world_generation ||
+                latestManifest.build_id !== activeRoomManifest.build_id
+            );
+            activeRoomManifest = latestManifest;
+            if (generationChanged) {
+                var changedResult = await openNewGrfJoinDialog(latestManifest, buildRoomJoinOptions(activeRoomCtx, options.joinOptions));
+                if (changedResult && (changedResult.outcome === 'completed' || changedResult.action === 'completed') && changedResult.result && changedResult.result.connected) {
+                    hideRoomDisconnectBanner();
+                    startRoomDisconnectMonitor();
+                }
+                return changedResult;
+            }
+            var params = await requestFreshRoomSession(activeRoomCtx, latestManifest);
+            if (!window.openttdNewGRF || typeof window.openttdNewGRF.connectGame !== 'function') throw new Error('Layanan koneksi ruang tidak tersedia.');
+            var connected = await window.openttdNewGRF.connectGame(params.connectionString, { clientName: params.clientName });
+            if (!connected) throw new Error('OpenTTD tidak dapat memulai koneksi ulang.');
+            hideRoomDisconnectBanner();
+            startRoomDisconnectMonitor();
+            return { outcome: 'completed', result: { connected: true } };
+        } catch (err) {
+            var message = err && err.message ? err.message : 'Gagal meminta tiket baru untuk bergabung ulang.';
+            var text = getEl('room-disconnect-text');
+            setRoomHudState('disconnected');
+            if (text) text.textContent = message;
+            showRoomDisconnectBanner(message);
+            return null;
+        } finally {
+            roomRejoinRunning = false;
+            if (button) { button.disabled = false; button.textContent = originalText || 'Gabung Kembali'; }
+        }
     }
 
     function formatBytes(bytes) {
@@ -1319,6 +1647,22 @@
                 });
             });
         }
+        var roomBanner = getEl('room-disconnect-banner');
+        if (roomBanner && typeof roomBanner.addEventListener === 'function') {
+            ['keydown', 'keyup', 'keypress', 'mousedown', 'mouseup', 'wheel'].forEach(function(evtName) {
+                roomBanner.addEventListener(evtName, function(ev) {
+                    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+                });
+            });
+        }
+        var roomRejoinBtn = getEl('btn-room-rejoin');
+        if (roomRejoinBtn && typeof roomRejoinBtn.addEventListener === 'function') {
+            roomRejoinBtn.addEventListener('click', function() { rejoinCurrentRoom(); });
+        }
+        var roomDismissBtn = getEl('btn-room-dismiss-banner');
+        if (roomDismissBtn && typeof roomDismissBtn.addEventListener === 'function') {
+            roomDismissBtn.addEventListener('click', hideRoomDisconnectBanner);
+        }
         var refreshBtn = getEl('btn-refresh-saves');
         if (refreshBtn && typeof refreshBtn.addEventListener === 'function') {
             refreshBtn.addEventListener('click', function() {
@@ -1414,11 +1758,22 @@
         bindEvents();
         registerServiceWorker();
         refresh();
+        var currentLocation = typeof location !== 'undefined' && location ? location : null;
+        var launchRoomId = currentLocation ? parseRoomLaunchHash(currentLocation.hash) : null;
+        var lobbyLink = getEl('lobby-return-link');
+        if (lobbyLink && currentLocation && (String(currentLocation.pathname || '').indexOf('/builds/') === 0 || launchRoomId)) {
+            lobbyLink.hidden = false;
+            lobbyLink.textContent = 'Lobi';
+        }
+        if (launchRoomId) startLobbyRoomJoin(launchRoomId);
     }
 
     if (typeof window !== 'undefined' && window) {
         window.openttdWebShell = {
             openNewGrfJoinDialog: openNewGrfJoinDialog,
+            parseRoomLaunchHash: parseRoomLaunchHash,
+            startLobbyRoomJoin: startLobbyRoomJoin,
+            rejoinCurrentRoom: rejoinCurrentRoom,
             handleManualNewGrfImport: handleManualNewGrfImport,
             confirmNewGrfJoin: confirmNewGrfJoin,
             cancelNewGrfJoin: cancelNewGrfJoin,
