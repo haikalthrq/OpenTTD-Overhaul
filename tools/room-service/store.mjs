@@ -37,7 +37,7 @@ export function sanitizePublicError(rawError) {
     const value = String(rawError);
     const hasFilesystemPath = /(?:^|[\s("'])(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\/.test(value);
     const hasStackTrace = /(?:^|\n)\s*at\s+[^\n]+|(?:^|\n)\s*[A-Za-z]*Error:\s*/.test(value);
-    if (hasFilesystemPath || hasStackTrace) return 'Terjadi gangguan internal server ruang. Hubungi pengelola ruang.';
+    if (hasFilesystemPath || hasStackTrace) return 'Internal server error. Please contact the server administrator.';
     return value.slice(0, 160);
 }
 

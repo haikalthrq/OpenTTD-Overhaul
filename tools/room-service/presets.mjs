@@ -18,21 +18,21 @@ function freezeDeep(value) {
 const presetSeeds = [
     {
         id: 'p0-vanilla', preset_revision: 'p0-v1',
-        name: 'JGRPP Standar (Tanpa NewGRF)',
-        description: 'Permainan standar JGRPP tanpa NewGRF tambahan.',
+        name: 'JGRPP Standard (No NewGRF)',
+        description: 'Default JGRPP 0.74.0 ruleset without extra NewGRF packages.',
         newgrfs: [], total_download_bytes: 0,
     },
     {
         id: 'p1-ogfx-rv', preset_revision: 'p1-v1',
         name: 'OpenGFX+ Road Vehicles',
-        description: 'Menambahkan kendaraan jalan OpenGFX+.',
+        description: 'Verified BaNaNaS road vehicle enhancement matching OpenGFX.',
         newgrfs: [{ grfid: '4f472b32', engine_md5: 'b46f2d7781158dd122f2e4b2afc9f38f', params: [], source: 'bananas', download_bytes: 110834, license_ref: 'GPL-2.0-only (BaNaNaS)', name: 'OpenGFX+ Road Vehicles' }],
         total_download_bytes: 110834,
     },
     {
         id: 'p2-multi-trucks', preset_revision: 'p2-v1',
-        name: 'Objek ISR & Truk CZTR',
-        description: 'Objek bergaya ISR/DWE dan set truk CZTR.',
+        name: 'ISR Objects & CZTR Trucks',
+        description: 'ISR/DWE-style station objects and CZTR 32bpp truck set.',
         newgrfs: [
             { grfid: '504a0013', engine_md5: '8c19753cb66905e869534611828c2654', params: [], source: 'bananas', download_bytes: 1267711, license_ref: 'GPL-2.0-only (BaNaNaS)', name: 'ISR/DWE-style Objects' },
             { grfid: '4d490203', engine_md5: '2607a7620a7d12da457763d798d5d790', params: [], source: 'bananas', download_bytes: 22850005, license_ref: 'BaNaNaS verified', name: 'CZTR Truck set' },

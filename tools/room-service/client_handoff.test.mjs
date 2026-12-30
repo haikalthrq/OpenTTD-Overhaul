@@ -312,6 +312,22 @@ describe('lobby handoff and room rejoin', () => {
         assert.equal(env.connectCalls[0].connectionString, '127.0.0.1:3979');
     });
 
+    test('preserves manifest 503 detail in the disconnect message', async () => {
+        const roomId = 'rm_0123456789abcdef';
+        const env = loadWebShell({
+            fetchImpl: async (url) => url.endsWith('/manifest')
+                ? makeResponse(503, { error: 'Server is starting or waking up. Please try again shortly.' })
+                : makeResponse(404, { error: 'unknown endpoint' }),
+            sessionValues: {
+                'openttd.lobby.handoff': JSON.stringify({ roomId, apiBase: '', inviteToken: 'invite-secret', playerName: 'Mira' }),
+            },
+        });
+
+        const result = await env.window.openttdWebShell.startLobbyRoomJoin(roomId);
+        assert.equal(result, null);
+        assert.match(env.get('room-disconnect-text').textContent, /Server is starting or waking up/);
+    });
+
     test('disconnect monitor follows the live network status bridge payload', async () => {
         const roomId = 'rm_0123456789abcdef';
         const fetchImpl = async (url) => {
@@ -334,24 +350,24 @@ describe('lobby handoff and room rejoin', () => {
 
         const launchPromise = env.window.openttdWebShell.startLobbyRoomJoin(roomId);
         assert.equal(env.get('save-hud').dataset.roomMode, 'true');
-        assert.equal(env.get('room-conn-badge').textContent, 'Menghubungkan…');
+        assert.equal(env.get('room-conn-badge').textContent, 'Connecting…');
         await waitFor(() => env.window.openttdWebShell.getNewGrfJoinState().phase === 'consent');
         env.get('newgrf-confirm-btn').dispatch('click');
         const result = await launchPromise;
 
         assert.equal(result.action, 'completed');
         assert.equal(env.get('save-hud').dataset.roomMode, 'true');
-        assert.equal(env.get('room-conn-badge').textContent, 'Terhubung');
+        assert.equal(env.get('room-conn-badge').textContent, 'Online');
         assert.equal(env.get('room-conn-badge').dataset.state, 'connected');
-        assert.equal(env.get('saves-open-btn').textContent, 'Simpanan');
+        assert.equal(env.get('saves-open-btn').textContent, 'Saves');
         assert.equal(env.get('room-disconnect-banner').hidden, true);
         assert.equal(env.intervalCallbacks.size, 1);
         bridgeStatus = { networking: false, game_mode: 0, own_client_id: 0 };
         for (const poll of [...env.intervalCallbacks.values()]) poll();
         assert.equal(env.get('room-disconnect-banner').hidden, false);
-        assert.equal(env.get('room-conn-badge').textContent, 'Terputus');
+        assert.equal(env.get('room-conn-badge').textContent, 'Disconnected');
         assert.equal(env.get('room-conn-badge').dataset.state, 'disconnected');
-        assert.match(env.get('room-disconnect-text').textContent, /Server ruang|Koneksi ke ruang terputus/i);
+        assert.match(env.get('room-disconnect-text').textContent, /The server ended or paused this session/i);
     });
 
     test('waits for the asynchronously loaded NewGRF bridge and its initial sync before joining', async () => {
@@ -460,7 +476,7 @@ describe('lobby handoff and room rejoin', () => {
         env.networkState.connected = false;
         for (const poll of [...env.intervalCallbacks.values()]) poll();
         assert.equal(env.get('room-disconnect-banner').hidden, false);
-        assert.match(env.get('room-disconnect-text').textContent, /Server ruang|Koneksi ke ruang terputus/i);
+        assert.match(env.get('room-disconnect-text').textContent, /The server ended or paused this session/i);
 
         await env.window.openttdWebShell.rejoinCurrentRoom();
         assert.equal(sessionNumber, 2);

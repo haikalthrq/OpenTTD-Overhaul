@@ -287,7 +287,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         );
         assert.match(SHELL_HTML_SOURCE, /Last synced \(this session\)/);
         assert.match(SHELL_HTML_SOURCE, /GPLv2/);
-        assert.match(SHELL_HTML_SOURCE, /Offline Status/);
+        assert.match(SHELL_HTML_SOURCE, /Offline status/);
 
         // Visual polish scroll affordances (V-M01, V-L01).
         assert.match(SHELL_HTML_SOURCE, /\.saves-list\s*\{[^}]*scrollbar-gutter:\s*stable/);
@@ -514,6 +514,7 @@ describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
         };
 
         const env = loadWebShell({ storageApi });
+        assert.equal(env.get('storage-persisted-text').textContent, 'Browser may remove saved games');
         const list = env.get('saves-list');
         assert.equal(list.children.length, 1);
         const row = list.children[0];
@@ -853,7 +854,7 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         assert.ok(markup.indexOf('id="newgrf-failure-section"') < markup.indexOf('id="newgrf-summary-section"'));
         assert.ok(markup.indexOf('id="newgrf-progress-section"') < markup.indexOf('id="newgrf-summary-section"'));
         assert.match(markup, /aria-labelledby="newgrf-dialog-title" closedby="closerequest"/);
-        assert.match(markup, /Sinkronisasi NewGRF &mdash; Unduh &amp; Gabung/);
+        assert.match(markup, /NewGRF synchronization/);
         assert.doesNotMatch(markup, /role="dialog"|aria-modal=/);
         assert.match(markup, /<label[^>]*for="newgrf-progress-bar"/);
         assert.match(markup, /<progress id="newgrf-progress-bar"[^>]*><\/progress>/);
@@ -872,16 +873,16 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         env.window.openttdNewGRF = { prepareRoomJoin: async () => plan({ canProceed: false, blockReason: 'manual_required', error: 'Manual import required' }) };
         const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick();
         assert.equal(env.get('newgrf-scroll-cue').hidden, false);
-        assert.equal(env.get('newgrf-failure-summary').textContent, 'Satu atau beberapa NewGRF yang diperlukan tidak dapat diunduh secara otomatis dan harus diimpor secara manual atau diperbaiki.');
+        assert.equal(env.get('newgrf-failure-summary').textContent, 'One or more required NewGRFs cannot be downloaded automatically and must be imported locally or fixed.');
         body.scrollTop = 300; body.dispatch('scroll');
         assert.equal(env.get('newgrf-scroll-cue').hidden, true);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('renders empty, package, manual, build and quota previews', async () => {
         const cases = [
-            [plan(), e => { assert.equal(e.get('newgrf-confirm-btn').textContent, 'Gabung Ruang'); assert.match(e.get('newgrf-package-list').children[0].textContent, /Tidak ada NewGRF/); }],
-            [plan({ items: [item], dependencies: [{ name: 'Dependency' }], totalDownloadCount: 1, totalDownloadBytes: 2048 }), e => { assert.equal(e.get('newgrf-package-list').children[0].children[2].dataset.status, 'missing'); assert.equal(e.get('newgrf-deps-section').hidden, false); assert.match(e.get('newgrf-summary-size').textContent, /2.0 KiB/); assert.match(e.get('newgrf-summary-storage').textContent, /4.0 KiB.*cadangan simpanan/); assert.equal(e.get('newgrf-room-meta').textContent, 'Ruang room · Generasi Dunia #2 · Revisi Preset 3'); }],
-            [plan({ items: [{ ...item, source: 'private', status: 'manual_only' }], canProceed: false, blockReason: 'manual_required' }), e => { assert.equal(e.get('newgrf-confirm-btn').disabled, true); assert.match(e.get('newgrf-summary-sources').textContent, /privat/); assert.match(e.get('newgrf-package-list').children[0].children[3].textContent, /privat/); assert.equal(e.get('newgrf-failure-summary').textContent, 'Satu atau beberapa NewGRF yang diperlukan tidak dapat diunduh secara otomatis dan harus diimpor secara manual atau diperbaiki.'); }],
+            [plan(), e => { assert.equal(e.get('newgrf-confirm-btn').textContent, 'Join game'); assert.equal(e.get('newgrf-summary-size').textContent, 'No download required'); assert.match(e.get('newgrf-package-list').children[0].textContent, /No NewGRFs required for this server/); }],
+            [plan({ items: [item], dependencies: [{ name: 'Dependency' }], totalDownloadCount: 1, totalDownloadBytes: 2048 }), e => { assert.equal(e.get('newgrf-package-list').children[0].children[2].dataset.status, 'missing'); assert.equal(e.get('newgrf-deps-section').hidden, false); assert.match(e.get('newgrf-summary-size').textContent, /2.0 KiB/); assert.match(e.get('newgrf-summary-storage').textContent, /2\.0 KiB available of 4\.0 KiB.*including save headroom/); assert.equal(e.get('newgrf-room-meta').textContent, 'Server room · World Generation #2 · Preset Revision 3'); }],
+            [plan({ items: [{ ...item, source: 'private', status: 'manual_only' }], canProceed: false, blockReason: 'manual_required' }), e => { assert.equal(e.get('newgrf-confirm-btn').disabled, true); assert.match(e.get('newgrf-summary-sources').textContent, /private/); assert.match(e.get('newgrf-package-list').children[0].children[3].textContent, /private/); assert.equal(e.get('newgrf-failure-summary').textContent, 'One or more required NewGRFs cannot be downloaded automatically and must be imported locally or fixed.'); }],
             [plan({ canProceed: false, blockReason: 'build_mismatch', buildCheck: { redirectUrl: '/build/' } }), e => { assert.equal(e.get('newgrf-build-mismatch-banner').hidden, false); assert.equal(e.get('newgrf-build-redirect-link').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
             [plan({ canProceed: false, blockReason: 'quota_insufficient', quota: { status: 'insufficient', shortfallBytes: 100 } }), e => { assert.equal(e.get('newgrf-quota-banner').hidden, false); assert.equal(e.get('newgrf-confirm-btn').disabled, true); }],
         ];
@@ -911,7 +912,7 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         env.window.addEventListener('openttd:request-manual-newgrf-import', ev => { event = ev; });
         env.window.openttdNewGRF = { prepareRoomJoin: async () => { prepares++; return plan(); }, executeRoomJoin: async () => ++runs === 1 ? { stage: 'download_failed', error: 'failed', downloadedPackages: [item], failedPackages: [{ ...item, reason: 'network' }] } : { ok: true } };
         const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
-        assert.equal(env.get('newgrf-progress-section').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /gagal disiapkan/); assert.equal(env.get('newgrf-preserved-note').hidden, false); assert.match(env.get('newgrf-failed-list').children[0].textContent, /Train.*network/);
+        assert.equal(env.get('newgrf-progress-section').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /packages failed to prepare/); assert.equal(env.get('newgrf-preserved-note').hidden, false); assert.match(env.get('newgrf-failed-list').children[0].textContent, /Train.*network/);
         env.get('newgrf-manual-import-btn').dispatch('click'); assert.equal(event.detail.failedPackages.length, 1); assert.equal(env.get('newgrf-manual-hint').hidden, false);
         env.get('newgrf-retry-btn').dispatch('click'); await tick(); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().phase, 'consent'); assert.equal(prepares, 2); assert.equal(runs, 1); await env.window.openttdWebShell.confirmNewGrfJoin(); assert.equal((await done).action, 'completed'); assert.equal(runs, 2);
     });
@@ -919,14 +920,14 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         const env = loadWebShell(); const updated = plan({ items: [item], totalDownloadCount: 1 });
         env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: async () => ({ stage: 'world_generation_changed', previousGeneration: 2, currentGeneration: 3, latestPlan: updated }) };
         const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
-        assert.equal(env.get('newgrf-generation-banner').hidden, false); assert.match(env.get('newgrf-consent-note').textContent, /Preset room berubah/); env.get('newgrf-review-updated-btn').dispatch('click'); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().plan, updated); assert.equal(env.get('newgrf-confirm-btn').textContent, 'Unduh & Gabung'); env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+        assert.equal(env.get('newgrf-generation-banner').hidden, false); assert.match(env.get('newgrf-consent-note').textContent, /Server preset changed during download/); env.get('newgrf-review-updated-btn').dispatch('click'); assert.equal(env.window.openttdWebShell.getNewGrfJoinState().plan, updated); assert.equal(env.get('newgrf-confirm-btn').textContent, 'Download & Join'); env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('consent notes reflect preview and active states', async () => {
         for (const [preview, phrase] of [
-            [plan(), /Semua paket NewGRF sudah siap/],
-            [plan({ totalDownloadCount: 1 }), /Dengan menekan Unduh/],
-            [plan({ blockReason: 'manual_required', canProceed: false }), /tidak dapat diunduh otomatis/],
-            [plan({ blockReason: 'quota_insufficient', canProceed: false }), /Ruang penyimpanan browser tidak mencukupi/],
+            [plan(), /All required NewGRF packages are ready\. Click Join game to connect immediately\./],
+            [plan({ totalDownloadCount: 1 }), /By clicking Download & Join/],
+            [plan({ blockReason: 'manual_required', canProceed: false }), /cannot be downloaded automatically/],
+            [plan({ blockReason: 'quota_insufficient', canProceed: false }), /Browser storage is insufficient/],
         ]) {
             const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => preview };
             const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick();
@@ -936,13 +937,13 @@ describe('os/emscripten/web_shell.js NewGRF 1-click consent modal (Phase D2)', (
         const env = loadWebShell(); let signal;
         env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: (_p, o) => new Promise(resolve => { signal = o.signal; signal.addEventListener('abort', () => resolve({ cancelled: true })); }) };
         const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); const run = env.window.openttdWebShell.confirmNewGrfJoin();
-        assert.match(env.get('newgrf-consent-note').textContent, /sinkronisasi sedang berjalan/);
-        env.window.openttdWebShell.cancelNewGrfJoin(); assert.match(env.get('newgrf-consent-note').textContent, /Membatalkan unduhan/); await run; await done;
+        assert.match(env.get('newgrf-consent-note').textContent, /Downloading and synchronizing packages/);
+        env.window.openttdWebShell.cancelNewGrfJoin(); assert.match(env.get('newgrf-consent-note').textContent, /Cancelling download and cleaning up temporary files/); await run; await done;
     });
     test('flush failure does not claim downloaded packages were persisted', async () => {
         const env = loadWebShell(); env.window.openttdNewGRF = { prepareRoomJoin: async () => plan(), executeRoomJoin: async () => ({ stage: 'flush_failed', downloadedPackages: [item] }) };
         const done = env.window.openttdWebShell.openNewGrfJoinDialog({}, {}); await tick(); await env.window.openttdWebShell.confirmNewGrfJoin();
-        assert.equal(env.get('newgrf-preserved-note').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /Gagal menyinkronkan/);
+        assert.equal(env.get('newgrf-preserved-note').hidden, true); assert.match(env.get('newgrf-consent-note').textContent, /Failed to sync to browser storage/);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('force close aborts execution and queued close cannot cancel immediate reopen', async () => {
@@ -984,7 +985,7 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
         assert.match(dialog, /<label for="newgrf-manual-file-input">/);
         assert.match(dialog, /accept="\.grf,\.tar" multiple aria-describedby="newgrf-manual-file-help"/);
         assert.match(dialog, /id="newgrf-manual-import-btn"[^>]*aria-expanded="false" aria-controls="newgrf-manual-import-section"/);
-        assert.match(dialog, /tidak pernah diunggah ke server atau publik/);
+        assert.match(dialog, /never uploaded to the server or shared publicly/);
     });
     test('disclosure focuses input and preserves event', async () => {
         const { env, done } = await setup(); let event, events = 0;
@@ -999,7 +1000,7 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
     test('validation focuses input and change clears invalid state', async () => {
         const { env, done } = await setup(); const input = env.get('newgrf-manual-file-input');
         await env.window.openttdWebShell.handleManualNewGrfImport();
-        assert.equal(input.attributes['aria-invalid'], 'true'); assert.equal(input.focused, true); assert.match(env.get('newgrf-manual-import-feedback').textContent, /Pilih minimal satu file/);
+        assert.equal(input.attributes['aria-invalid'], 'true'); assert.equal(input.focused, true); assert.match(env.get('newgrf-manual-import-feedback').textContent, /Select at least one \.grf or \.tar file first/);
         input.dispatch('change'); assert.equal(input.attributes['aria-invalid'], undefined);
         input.files = [file('salah.txt')]; await env.window.openttdWebShell.handleManualNewGrfImport();
         assert.equal(input.attributes['aria-invalid'], 'true'); assert.match(env.get('newgrf-manual-import-feedback').textContent, /salah.txt/);
@@ -1011,16 +1012,16 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
         const { env, done } = await setup({ prepareRoomJoin: async () => { prepares++; return preview(installed); }, importLocalNewGRF: async (name, bytes, options) => { calls++; assert.equal(name, 'kereta.grf'); assert.equal(bytes.length, 8); assert.equal(options.manifest.room_id, 'test'); installed = true; return { ok: true, filename: name }; } });
         env.get('newgrf-manual-import-btn').dispatch('click'); env.get('newgrf-manual-file-input').files = [file()];
         const result = await env.window.openttdWebShell.handleManualNewGrfImport({ preventDefault() {} });
-        assert.equal(result.ok, true); assert.equal(calls, 1); assert.equal(prepares, 2); assert.equal(env.get('newgrf-package-list').children[0].children[2].textContent, 'Terpasang');
-        assert.equal(env.get('newgrf-import-success-banner').hidden, false); assert.match(env.get('newgrf-import-success-text').textContent, /Berhasil mengimpor 1 file/); assert.equal(env.get('newgrf-failure-section').hidden, true); assert.equal(env.get('newgrf-confirm-btn').focused, true);
-        assert.equal(env.get('newgrf-confirm-btn').disabled, false); assert.equal(env.get('newgrf-confirm-btn').textContent, 'Gabung Ruang'); assert.match(env.get('newgrf-sr-status').textContent, /berhasil diimpor/);
+        assert.equal(result.ok, true); assert.equal(calls, 1); assert.equal(prepares, 2); assert.equal(env.get('newgrf-package-list').children[0].children[2].textContent, 'Installed');
+        assert.equal(env.get('newgrf-import-success-banner').hidden, false); assert.match(env.get('newgrf-import-success-text').textContent, /Successfully imported 1 local NewGRF file/); assert.equal(env.get('newgrf-failure-section').hidden, true); assert.equal(env.get('newgrf-confirm-btn').focused, true);
+        assert.equal(env.get('newgrf-confirm-btn').disabled, false); assert.equal(env.get('newgrf-confirm-btn').textContent, 'Join game'); assert.match(env.get('newgrf-sr-status').textContent, /1 file\(s\) imported\./);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('successful import explains remaining downloads', async () => {
         const { env, done } = await setup({ prepareRoomJoin: async () => ({ ...preview(true), totalDownloadCount: 2 }), importLocalNewGRF: async () => ({ ok: true }) });
         env.get('newgrf-manual-file-input').files = [file()];
         await env.window.openttdWebShell.handleManualNewGrfImport();
-        assert.equal(env.get('newgrf-import-success-text').textContent, 'Berhasil mengimpor 1 file NewGRF lokal. Tekan Unduh & Gabung untuk mengunduh 2 paket tersisa.');
+        assert.equal(env.get('newgrf-import-success-text').textContent, 'Successfully imported 1 local NewGRF file(s). Click Download & Join to download the remaining 2 package(s).');
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('pending import blocks retry and confirmation', async () => {
@@ -1039,17 +1040,17 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
         env.get('newgrf-manual-import-btn').dispatch('click'); const input = env.get('newgrf-manual-file-input'); input.files = [file()]; input.value = 'kereta.grf';
         await env.window.openttdWebShell.handleManualNewGrfImport();
         const feedback = env.get('newgrf-manual-import-feedback');
-        assert.equal(input.value, ''); assert.equal(feedback.dataset.kind, 'warn'); assert.equal(feedback.textContent, 'File tersimpan di penyimpanan browser, tetapi pemindaian ulang gagal. Tekan tombol periksa/coba lagi atau impor ulang file yang sama untuk memindai ulang.');
-        assert.doesNotMatch(feedback.textContent, /Tidak ada file yang berhasil diimpor/);
+        assert.equal(input.value, ''); assert.equal(feedback.dataset.kind, 'warn'); assert.equal(feedback.textContent, 'File saved to browser storage, but rescan failed. Click Retry/Check Again or re-import the same file to rescan.');
+        assert.doesNotMatch(feedback.textContent, /No files were imported/);
         env.get('newgrf-retry-btn').dispatch('click'); await tick();
         assert.deepEqual(calls, ['prepare', 'rescan', 'prepare']);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('unmatched imported file warning stays visible while packages remain missing', async () => {
-        const { env, done } = await setup({ importLocalNewGRF: async () => ({ ok: true, warning: 'File tidak cocok dengan manifest.' }) });
+        const { env, done } = await setup({ importLocalNewGRF: async () => ({ ok: true, warning: 'File does not match the manifest.' }) });
         env.get('newgrf-manual-import-btn').dispatch('click'); env.get('newgrf-manual-file-input').files = [file()];
         await env.window.openttdWebShell.handleManualNewGrfImport();
-        assert.equal(env.get('newgrf-manual-import-section').hidden, false); assert.equal(env.get('newgrf-manual-import-feedback').dataset.kind, 'warn'); assert.match(env.get('newgrf-manual-import-feedback').textContent, /File tidak cocok dengan manifest/);
+        assert.equal(env.get('newgrf-manual-import-section').hidden, false); assert.equal(env.get('newgrf-manual-import-feedback').dataset.kind, 'warn'); assert.match(env.get('newgrf-manual-import-feedback').textContent, /File does not match the manifest/);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
     test('cancel during multi-file import stops remaining files and cleanly reopens', async () => {
@@ -1064,13 +1065,13 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
         env.window.openttdWebShell.cancelNewGrfJoin(); await next;
     });
     test('import errors and read-only lock remain in dialog', async () => {
-        let calls = 0; const { env, done } = await setup({ importLocalNewGRF: async () => { calls++; return { ok: false, error: 'File rusak.' }; } });
+        let calls = 0; const { env, done } = await setup({ importLocalNewGRF: async () => { calls++; return { ok: false, error: 'File is corrupt.' }; } });
         env.get('newgrf-manual-import-btn').dispatch('click'); env.get('newgrf-manual-file-input').files = [file()];
         await env.window.openttdWebShell.handleManualNewGrfImport();
-        assert.equal(env.get('newgrf-manual-import-feedback').textContent, 'Tidak ada file yang berhasil diimpor. Gagal: kereta.grf: File rusak.');
+        assert.equal(env.get('newgrf-manual-import-feedback').textContent, 'No files were imported. Failed: kereta.grf: File is corrupt.');
         assert.equal(env.get('newgrf-manual-import-feedback').dataset.kind, 'error'); assert.equal(env.get('newgrf-join-dialog').open, true);
         env.window.openttd_fs_tab_locked = true; await env.window.openttdWebShell.handleManualNewGrfImport();
-        assert.equal(calls, 1); assert.match(env.get('newgrf-manual-import-feedback').textContent, /terkunci/); assert.equal(env.get('newgrf-manual-submit-btn').disabled, true);
+        assert.equal(calls, 1); assert.match(env.get('newgrf-manual-import-feedback').textContent, /locked/); assert.equal(env.get('newgrf-manual-submit-btn').disabled, true);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
     });
 });

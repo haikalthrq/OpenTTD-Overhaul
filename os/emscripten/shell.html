@@ -208,7 +208,6 @@
         text-decoration: none;
       }
       .hud-link:hover { color: #ffffff; text-decoration: underline; }
-      .hud-link:focus-visible { border-radius: 3px; outline: 2px solid #8fc8ff; outline-offset: 3px; }
 
       #room-disconnect-banner:not([hidden]) {
         position: fixed;
@@ -297,7 +296,6 @@
         padding: 3px 10px;
       }
       #saves-open-btn:hover { background: #41516b; }
-      #saves-open-btn:focus-visible { outline: 2px solid #7ec0ff; outline-offset: 2px; }
 
       dialog#saves-dialog {
         background: #1f242d;
@@ -351,8 +349,7 @@
       .newgrf-manual-box input[type="file"] { min-block-size: 32px; max-width: 100%; padding: 5px; color: #eef3fa; background: #121821; border: 1px solid #8ea5c0; border-radius: 4px; }
 
       #newgrf-join-dialog .newgrf-banner:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-      #newgrf-join-dialog button, #newgrf-join-dialog a.btn-secondary { min-block-size: 32px; }
-      #newgrf-join-dialog :focus-visible { outline: 2px solid #7ec0ff; outline-offset: 2px; }
+      #newgrf-join-dialog button:not(#newgrf-close-btn), #newgrf-join-dialog a.btn-secondary { min-block-size: 32px; }
       .newgrf-room-meta { color: #b7c2d4; font-size: 12px; margin: 4px 0 0; }
       .newgrf-list { list-style: none; margin: 0; padding: 0; }
       .newgrf-list li { border-top: 1px solid #3b4556; padding: 8px 0; overflow-wrap: anywhere; }
@@ -481,12 +478,6 @@
         cursor: not-allowed;
         opacity: 0.55;
       }
-      dialog#saves-dialog button:focus-visible,
-      dialog#saves-dialog input:focus-visible,
-      dialog#saves-dialog a:focus-visible {
-        outline: 2px solid #7ec0ff;
-        outline-offset: 2px;
-      }
       .dialog-footer a {
         color: #7cc4fa;
         text-decoration: underline;
@@ -596,6 +587,316 @@
         position: relative;
         z-index: 1;
       }
+
+      /* Classic OpenTTD window styling for the browser overlays. */
+      body { font-variant-numeric: tabular-nums; }
+      #save-hud, #saves-dialog, #newgrf-join-dialog, #room-disconnect-banner,
+      #save-hud *, #saves-dialog *, #newgrf-join-dialog *, #room-disconnect-banner * {
+        border-radius: 0;
+        font-family: Tahoma, Arial, Helvetica, sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      #save-hud {
+        align-items: center; background: #949694; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #c8cac8, inset -1px -1px #4a4c4a;
+        box-sizing: border-box; color: #101010; font-size: 11px; gap: 6px;
+        padding: 3px 6px; top: 8px;
+      }
+      #save-hud[data-room-mode="true"] { gap: 6px; padding: 3px 6px; font-size: 11px; }
+      #save-hud[data-room-mode="true"] #room-conn-badge,
+      #save-hud[data-room-mode="true"] #lobby-return-link,
+      #save-hud[data-room-mode="true"] #saves-open-btn { display: inline-flex; }
+      .room-conn-badge { border: 1px solid; font-size: 11px; font-weight: 600; gap: 5px; line-height: 1; padding: 3px 6px; }
+      .room-conn-badge::before { border-radius: 0; height: 6px; width: 6px; }
+      .room-conn-badge[data-state="connected"] { background: #3c6e18; border-color: #8cc048; color: #fcfcfc; }
+      .room-conn-badge[data-state="connecting"] { background: #36546c; border-color: #9cccdc; color: #fcfcfc; }
+      .room-conn-badge[data-state="disconnected"] { background: #a81818; border-color: #fc6458; color: #fcf880; font-weight: 700; }
+      .hud-link { color: #101010; font-weight: 600; text-decoration: underline; }
+      .hud-link:hover { color: #101010; }
+      #saves-open-btn, .btn-secondary, #room-disconnect-banner .btn-secondary {
+        background: #c8ccd0; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
+        color: #101010; cursor: pointer; font-size: 11px; font-weight: 600; padding: 3px 8px;
+      }
+      #saves-open-btn:hover, .btn-secondary:hover:not(:disabled) { background: #dadde0; }
+      #saves-open-btn:active, .btn-secondary:active:not(:disabled) {
+        background: #b0b4b8; box-shadow: inset 1px 1px #686c70, inset -1px -1px #f0f2f4;
+      }
+      .btn-primary {
+        background: #3c6e18; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #8cc048, inset -1px -1px #24420e;
+        color: #fcfcfc; cursor: pointer; font-size: 13px; font-weight: 600; padding: 6px 12px;
+      }
+      .btn-primary:hover:not(:disabled) { background: #4c8420; }
+      .btn-primary:active:not(:disabled) { background: #2f5812; box-shadow: inset 1px 1px #24420e, inset -1px -1px #8cc048; }
+      .btn-primary:disabled, .btn-secondary:disabled { cursor: not-allowed; opacity: .65; }
+      .btn-small { font-size: 11px; padding: 4px 8px; }
+      #save-hud button { font-size: 11px; padding: 2px 7px; }
+
+      dialog#saves-dialog {
+        background: #949694; border: 1px solid #101010;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, .55), inset 1px 1px #c8cac8, inset -1px -1px #4a4c4a;
+        color: #101010;
+      }
+      #saves-dialog .dialog-header {
+        align-items: center; background: #585a58; border-bottom: 1px solid #101010;
+        box-shadow: inset 1px 1px #929492, inset -1px -1px #303230;
+        color: #fcfcfc; gap: 8px; justify-content: flex-start; padding: 4px 6px;
+      }
+      #saves-dialog .dialog-header h1 { color: #fcfcfc; flex: 1; font-size: 14px; text-shadow: 1px 1px 0 #101010; }
+      #saves-close-btn { flex: 0 0 auto; min-width: 22px; padding: 1px 5px; }
+      #saves-dialog .dialog-body { background: #949694; gap: 10px; padding: 10px; }
+      #saves-dialog .dialog-section, #saves-dialog .saves-list, #saves-dialog input[type="file"],
+      #saves-dialog input[type="text"], #saves-dialog input[type="number"] {
+        background: #2e302e; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #181a18, inset -1px -1px #555755; color: #f0f4f0; padding: 10px;
+      }
+      #saves-dialog .dialog-section h2 { color: #f0f4f0; }
+      #saves-dialog .save-row-meta, #saves-dialog .kv-grid dt, #saves-dialog label, #saves-dialog .feedback { color: #c8d2c8; }
+      #saves-dialog .kv-grid dd { color: #f0f4f0; }
+      #saves-dialog .dialog-footer {
+        background: #6e706e; border-top: 1px solid #101010;
+        box-shadow: inset 1px 1px #a0a2a0, inset -1px -1px #383a38;
+        color: #fcfcfc; padding: 8px 10px;
+      }
+      #saves-dialog .dialog-footer a { color: #fcd878; }
+      #saves-dialog .dialog-footer a:hover { color: #ffffff; }
+
+      dialog#newgrf-join-dialog {
+        background: #a48a66; border: 1px solid #101010;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, .55), inset 1px 1px #cfb692, inset -1px -1px #584220;
+        color: #101010;
+      }
+      #newgrf-join-dialog .dialog-header {
+        align-items: center; background: #604420; border-bottom: 1px solid #101010;
+        box-shadow: inset 1px 1px #9c7440, inset -1px -1px #382810;
+        color: #fcfcfc; gap: 8px; justify-content: flex-start; padding: 4px 6px;
+      }
+      #newgrf-close-btn { flex: 0 0 auto; min-width: 22px; padding: 1px 5px; }
+      #newgrf-join-dialog .dialog-header > div { flex: 1; min-width: 0; }
+      #newgrf-join-dialog .dialog-header h1 { color: #fcfcfc; font-size: 14px; text-shadow: 1px 1px 0 #101010; }
+      #newgrf-join-dialog .dialog-body { background: #a48a66; gap: 10px; padding: 10px; scrollbar-color: #cfb692 #362814; }
+      #newgrf-join-dialog .dialog-section, #newgrf-package-list, .newgrf-manual-box,
+      progress.newgrf-progress, #newgrf-join-dialog input[type="file"] {
+        background: #362814; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #20180c, inset -1px -1px #574122; color: #f8f2e4;
+      }
+      #newgrf-join-dialog .dialog-section { padding: 10px; }
+      #newgrf-join-dialog .dialog-section h2 { color: #f8f2e4; }
+      #newgrf-join-dialog .save-row-meta, #newgrf-join-dialog .kv-grid dt, #newgrf-join-dialog label { color: #dfd0b4; }
+      #newgrf-join-dialog .kv-grid dd, #newgrf-join-dialog .feedback { color: #f8f2e4; }
+      #newgrf-room-meta { color: #eadbc0; }
+      #newgrf-package-list { padding: 6px 10px; scrollbar-color: #a48a66 #362814; }
+      #newgrf-package-list li { border-top-color: #584220; }
+      .newgrf-badge { background: #7c5410; color: #fcf0b8; padding: 2px 5px; }
+      .newgrf-badge[data-status="installed"] { background: #2e5c14; color: #e4f8cc; }
+      .newgrf-badge[data-status="missing"] { background: #2a4e6e; color: #e4f2fc; }
+      .newgrf-badge[data-status="different_version"] { background: #7c5410; color: #fcf0b8; }
+      .newgrf-badge[data-status="manual_only"], .newgrf-badge[data-status="invalid_local"] { background: #881818; color: #fcd4d4; }
+      #newgrf-failure-section { background: #362814; border-color: #101010; }
+      .newgrf-success-banner { background: #2e5c14; border-color: #8cc048; color: #e4f8cc; }
+      .newgrf-manual-box { margin-top: 10px; padding: 10px 12px; }
+      .newgrf-manual-box h3 { color: #f8f2e4; }
+      .newgrf-manual-box input[type="file"] { max-width: 100%; padding: 5px; }
+      progress.newgrf-progress { height: 12px; }
+      progress.newgrf-progress::-webkit-progress-bar { background: #362814; }
+      progress.newgrf-progress::-webkit-progress-value, progress.newgrf-progress::-moz-progress-bar { background: #588824; }
+      .newgrf-scroll-cue { background: #4c361a; border-top: 1px solid #101010; color: #fcd878; flex-shrink: 0; padding: 5px 16px; }
+      .newgrf-footer {
+        align-items: center; background: #785c38; border-top: 1px solid #101010;
+        box-shadow: inset 1px 1px #a48a66, inset -1px -1px #4c361a;
+        color: #fcf8f0; gap: 12px; padding: 8px 10px;
+      }
+      .newgrf-footer p { color: #fcf8f0; }
+      .newgrf-actions { display: flex; flex-shrink: 0; gap: 8px; }
+
+      #room-disconnect-banner:not([hidden]) {
+        background: #a81c1c; border: 1px solid #101010;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, .75), 0 0 0 9999px rgba(8, 10, 14, .48);
+        color: #fcfcfc; display: flex; flex-direction: column; gap: 0; padding: 0;
+        width: min(460px, calc(100vw - 32px));
+      }
+      .room-disconnect-header {
+        align-items: center; background: #841010; border-bottom: 1px solid #101010;
+        box-shadow: inset 1px 1px #d85048, inset -1px -1px #4c0404;
+        display: flex; gap: 8px; padding: 4px 6px;
+      }
+      #btn-room-dismiss-banner { flex: 0 0 auto; min-width: 22px; padding: 1px 5px; }
+      .room-disconnect-title { color: #fcfcfc; font-size: 14px; text-shadow: 1px 1px 0 #101010; }
+      .room-disconnect-body { background: #b42020; padding: 14px 16px; }
+      #room-disconnect-banner .room-disconnect-text { color: #fcf880; line-height: 1.5; margin: 0 0 14px; }
+      #room-disconnect-banner .room-disconnect-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      #room-disconnect-banner .btn-secondary { text-decoration: none; }
+
+      /* Keep every browser overlay square and compact like the desktop UI. */
+      #save-hud, #saves-dialog, #newgrf-join-dialog, #room-disconnect-banner,
+      #save-hud *, #saves-dialog *, #newgrf-join-dialog *, #room-disconnect-banner *,
+      #save-hud .offline-hud-badge::before,
+      #saves-dialog .dialog-body::-webkit-scrollbar-thumb,
+      #saves-dialog .dialog-body::-webkit-scrollbar-track,
+      #saves-dialog .saves-list::-webkit-scrollbar-thumb,
+      #saves-dialog .saves-list::-webkit-scrollbar-track,
+      #newgrf-join-dialog .dialog-body::-webkit-scrollbar-thumb,
+      #newgrf-join-dialog #newgrf-package-list::-webkit-scrollbar-thumb,
+      #saves-dialog .dialog-section, #newgrf-join-dialog .dialog-section,
+      #newgrf-join-dialog #newgrf-package-list,
+      #newgrf-join-dialog .newgrf-manual-box,
+      #newgrf-join-dialog progress.newgrf-progress,
+      #newgrf-join-dialog .newgrf-badge,
+      #save-hud #saves-open-btn,
+      #saves-dialog input[type="file"], #newgrf-join-dialog input[type="file"] {
+        border-radius: 0;
+      }
+      dialog#saves-dialog, dialog#newgrf-join-dialog,
+      #room-disconnect-banner:not([hidden]), #save-hud {
+        border-radius: 0;
+      }
+
+      dialog#saves-dialog[open] {
+        display: flex;
+        flex-direction: column;
+        max-height: min(740px, calc(100dvh - 32px));
+        overflow: hidden;
+      }
+      #saves-dialog .dialog-header, #saves-dialog .dialog-footer,
+      #newgrf-join-dialog .dialog-header {
+        flex: 0 0 auto;
+      }
+      #saves-dialog .dialog-header, #newgrf-join-dialog .dialog-header,
+      #room-disconnect-banner .room-disconnect-header {
+        min-height: 28px;
+        padding: 3px 6px;
+        gap: 8px;
+      }
+      #saves-dialog .dialog-header h1, #newgrf-join-dialog .dialog-header h1 {
+        font-size: 13px;
+        line-height: 1.2;
+      }
+      dialog#saves-dialog #saves-close-btn,
+      dialog#newgrf-join-dialog #newgrf-close-btn,
+      #room-disconnect-banner #btn-room-dismiss-banner {
+        width: 22px;
+        height: 22px;
+        min-width: 22px;
+        max-width: 22px;
+        min-height: 22px;
+        max-height: 22px;
+        min-block-size: 22px;
+        padding: 0;
+        flex: 0 0 22px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 14px;
+        line-height: 1;
+        box-sizing: border-box;
+      }
+      #saves-dialog .dialog-body {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: scroll;
+        scrollbar-width: auto;
+        scrollbar-gutter: stable;
+        scrollbar-color: auto;
+        gap: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      #saves-dialog .dialog-body::-webkit-scrollbar { width: 14px; }
+      #saves-dialog .dialog-body::-webkit-scrollbar-track { background: #2e302e; border-left: 1px solid #101010; }
+      #saves-dialog .dialog-body::-webkit-scrollbar-thumb {
+        background: #b0b4b8;
+        border: 1px solid #101010;
+        box-shadow: inset 1px 1px #eef0f2, inset -1px -1px #585c60;
+        border-radius: 0;
+        min-height: 36px;
+      }
+      #saves-dialog .dialog-section { padding: 8px 10px; }
+      #saves-dialog .dialog-section h2 { font-size: 13px; }
+      #saves-dialog .form-row { gap: 3px; margin-bottom: 7px; }
+      #saves-dialog .form-row label { font-size: 12px; }
+      #saves-dialog .dialog-footer {
+        background: #3c3e3c;
+        color: #f4f6f4;
+      }
+      #saves-dialog .dialog-footer a { color: #fcf880; }
+      #newgrf-join-dialog .newgrf-footer {
+        background: #4c361a;
+        color: #fcf8f0;
+      }
+      #newgrf-join-dialog .newgrf-footer p { color: #fcf8f0; }
+      #saves-dialog .feedback[data-kind="ok"], #newgrf-join-dialog .feedback[data-kind="ok"] { color: #86efac; }
+      #saves-dialog .feedback[data-kind="warn"], #newgrf-join-dialog .feedback[data-kind="warn"] { color: #fde68a; }
+      #saves-dialog .feedback[data-kind="error"], #newgrf-join-dialog .feedback[data-kind="error"] { color: #fca5a5; }
+      #saves-dialog .feedback[data-kind="pending"], #newgrf-join-dialog .feedback[data-kind="pending"] { color: #93c5fd; }
+      #newgrf-join-dialog button:not(#newgrf-close-btn), #newgrf-join-dialog a.btn-secondary {
+        min-block-size: 28px;
+        font-size: 12px;
+        padding: 4px 10px;
+      }
+      #saves-dialog input[type="file"]::file-selector-button,
+      #newgrf-join-dialog input[type="file"]::file-selector-button {
+        background: #c8ccd0;
+        color: #101010;
+        border: 1px solid #101010;
+        box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
+        border-radius: 0;
+        font-family: Tahoma, Arial, Helvetica, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 8px;
+        margin-right: 8px;
+        cursor: pointer;
+      }
+      #lobby-return-link.hud-link {
+        background: #c8ccd0;
+        border: 1px solid #101010;
+        box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
+        color: #101010;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.1;
+        padding: 2px 7px;
+        text-decoration: none;
+        align-items: center;
+      }
+      #lobby-return-link.hud-link:hover { background: #dadde0; }
+      #lobby-return-link.hud-link:active {
+        background: #b0b4b8;
+        box-shadow: inset 1px 1px #686c70, inset -1px -1px #f0f2f4;
+      }
+      #room-disconnect-banner:not([hidden]) .room-disconnect-title {
+        font-size: 13px;
+        line-height: 1.2;
+        color: #fcfcfc;
+        text-shadow: 1px 1px 0 #101010;
+      }
+      #room-disconnect-banner:not([hidden]) .room-disconnect-text {
+        color: #fcf880;
+        font-size: 12px;
+        line-height: 1.45;
+        margin: 0 0 12px;
+      }
+      #room-disconnect-banner .room-disconnect-actions .btn-primary,
+      #room-disconnect-banner .room-disconnect-actions .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 28px;
+        padding: 4px 12px;
+        font-size: 12px;
+        line-height: 1.1;
+        box-sizing: border-box;
+        text-decoration: none;
+      }
+      #save-hud:focus-visible, #save-hud :focus-visible,
+      dialog#saves-dialog:focus-visible, dialog#saves-dialog :focus-visible,
+      dialog#newgrf-join-dialog:focus-visible, dialog#newgrf-join-dialog :focus-visible,
+      #room-disconnect-banner:focus-visible, #room-disconnect-banner :focus-visible {
+        outline: 2px solid #fcf880;
+        outline-offset: 1px;
+        box-shadow: 0 0 0 4px #101010;
+      }
     </style>
   </head>
   <body>
@@ -620,29 +921,33 @@
       <span id="save-hud-dot" data-state="loading" aria-hidden="true"></span>
       <span id="save-hud-label">Loading&hellip;</span>
       <span id="offline-hud-badge" class="offline-hud-badge" data-state="unknown" hidden></span>
-      <span id="room-conn-badge" class="room-conn-badge" data-state="connecting" hidden>Menghubungkan&hellip;</span>
-      <a id="lobby-return-link" class="hud-link" href="/" hidden>Lobi</a>
+      <span id="room-conn-badge" class="room-conn-badge" data-state="connecting" hidden>Connecting&hellip;</span>
+      <a id="lobby-return-link" class="hud-link" href="/" hidden>Servers</a>
       <button type="button" id="saves-open-btn">Saves</button>
     </div>
     <div id="sr-status" class="sr-only" aria-live="polite"></div>
     <div id="room-disconnect-banner" role="alert" hidden>
-      <strong class="room-disconnect-title">Koneksi Ruang Terputus</strong>
-      <p id="room-disconnect-text" class="room-disconnect-text">Server ruang mengakhiri atau menonaktifkan sesi sementara. Kamu dapat mencoba bergabung kembali atau kembali ke lobi.</p>
-      <div class="room-disconnect-actions">
-        <button type="button" id="btn-room-rejoin" class="btn-primary">Gabung Kembali</button>
-        <a id="btn-room-back-lobby" class="btn-secondary" href="/">Kembali ke Lobi</a>
-        <button type="button" id="btn-room-dismiss-banner" class="btn-secondary" aria-label="Tutup pemberitahuan">Tutup</button>
+      <div class="room-disconnect-header">
+        <button type="button" id="btn-room-dismiss-banner" class="btn-secondary btn-small" aria-label="Close">×</button>
+        <strong class="room-disconnect-title">Disconnected from server</strong>
+      </div>
+      <div class="room-disconnect-body">
+        <p id="room-disconnect-text" class="room-disconnect-text">The server ended or paused this session. Click Reconnect to rejoin the server, or return to the server list.</p>
+        <div class="room-disconnect-actions">
+          <button type="button" id="btn-room-rejoin" class="btn-primary">Reconnect</button>
+          <a id="btn-room-back-lobby" class="btn-secondary" href="/">Server list</a>
+        </div>
       </div>
     </div>
     <dialog id="saves-dialog" aria-labelledby="saves-dialog-title" closedby="any">
       <div id="dialog-sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       <div class="dialog-header">
+        <button type="button" id="saves-close-btn" class="btn-secondary btn-small" aria-label="Close" autofocus>×</button>
         <h1 id="saves-dialog-title">Local Saves &amp; Storage</h1>
-        <button type="button" id="saves-close-btn" class="btn-secondary btn-small" autofocus>Close</button>
       </div>
       <div class="dialog-body">
         <section class="dialog-section" aria-labelledby="section-storage-heading">
-          <h2 id="section-storage-heading">Storage &amp; Lock Status</h2>
+          <h2 id="section-storage-heading">Storage status</h2>
           <dl class="kv-grid">
             <dt>Save status</dt>
             <dd id="storage-state-text">Loading&hellip;</dd>
@@ -655,10 +960,10 @@
             <dt>Persistent storage</dt>
             <dd id="storage-persisted-text">Checking&hellip;</dd>
           </dl>
-          <button type="button" id="btn-request-persist" class="btn-secondary">Enable Persistent Storage</button>
+          <button type="button" id="btn-request-persist" class="btn-secondary">Enable persistent storage</button>
           <p id="persist-feedback" class="feedback" hidden></p>
           <div class="notice-box" id="eviction-warning">
-            Saves are stored locally in this browser&rsquo;s IndexedDB. Even with persistent storage enabled, browsers can clear site data under disk pressure, in private/incognito sessions, or if the origin changes. Export important saves regularly.
+            Saves are stored in local browser storage. Even with persistent storage enabled, browsers can clear site data under disk pressure, in private/incognito sessions, or if the origin changes. Export important saves regularly.
           </div>
           <div class="notice-box notice-danger" id="tab-lock-banner" hidden>
             <div id="tab-lock-text">Another browser tab holds the save writer lock. This tab is in read-only mode so saves cannot overwrite each other.</div>
@@ -671,7 +976,7 @@
 
         <section class="dialog-section" aria-labelledby="section-saves-heading">
           <div class="section-header-row">
-            <h2 id="section-saves-heading">Local Savegames</h2>
+            <h2 id="section-saves-heading">Local savegames</h2>
             <div>
               <span id="saves-count" class="save-row-meta"></span>
               <button type="button" id="btn-refresh-saves" class="btn-secondary btn-small">Refresh</button>
@@ -683,7 +988,7 @@
         </section>
 
         <section class="dialog-section" aria-labelledby="section-import-heading">
-          <h2 id="section-import-heading">Import Savegame into New Slot</h2>
+          <h2 id="section-import-heading">Import savegame</h2>
           <p id="import-blocked-note" class="feedback" data-kind="error" hidden></p>
           <div class="form-row">
             <label for="import-sav-input">Savegame file (<code>.sav</code>; zstd, lzma, zlib, or uncompressed &mdash; max 128 MiB)</label>
@@ -693,13 +998,13 @@
             <label for="import-meta-input">Optional metadata file (<code>.meta.json</code> / <code>.json</code>)</label>
             <input type="file" id="import-meta-input" accept=".json,.meta.json">
           </div>
-          <button type="button" id="btn-import-save" class="btn-primary">Import into New Slot</button>
+          <button type="button" id="btn-import-save" class="btn-primary">Import into new slot</button>
           <p id="import-status" class="feedback" hidden></p>
           <ul id="import-warnings" class="warning-list" hidden></ul>
         </section>
 
         <section class="dialog-section" aria-labelledby="section-offline-heading">
-          <h2 id="section-offline-heading">Offline Status</h2>
+          <h2 id="section-offline-heading">Offline status</h2>
           <dl class="kv-grid">
             <dt>Network</dt>
             <dd id="offline-network-text">Online</dd>
@@ -725,34 +1030,34 @@
     </dialog>
     <dialog id="newgrf-join-dialog" aria-labelledby="newgrf-dialog-title" closedby="closerequest">
       <div id="newgrf-sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-      <div class="dialog-header"><div><h1 id="newgrf-dialog-title">Sinkronisasi NewGRF &mdash; Unduh &amp; Gabung</h1><p id="newgrf-room-meta" class="newgrf-room-meta"></p></div><button type="button" id="newgrf-close-btn" class="btn-secondary btn-small">Tutup</button></div>
+      <div class="dialog-header"><button type="button" id="newgrf-close-btn" class="btn-secondary btn-small" aria-label="Close">×</button><div><h1 id="newgrf-dialog-title">NewGRF synchronization</h1><p id="newgrf-room-meta" class="newgrf-room-meta"></p></div></div>
       <div class="dialog-body">
         <div id="newgrf-import-success-banner" class="notice-box newgrf-success-banner" hidden><span id="newgrf-import-success-text"></span></div>
-        <div id="newgrf-build-mismatch-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-build-mismatch-text"></span> <a id="newgrf-build-redirect-link" class="btn-secondary btn-small" hidden>Buka Build Cocok</a></div>
+        <div id="newgrf-build-mismatch-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-build-mismatch-text"></span> <a id="newgrf-build-redirect-link" class="btn-secondary btn-small" hidden>Open Matching Build</a></div>
         <div id="newgrf-tab-lock-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-tab-lock-text"></span></div>
         <div id="newgrf-quota-banner" class="newgrf-banner notice-box" hidden><span id="newgrf-quota-text"></span></div>
-        <div id="newgrf-generation-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-generation-text"></span> <button type="button" id="newgrf-review-updated-btn" class="btn-primary btn-small">Tinjau Preset Baru</button></div>
-        <section id="newgrf-failure-section" class="dialog-section" hidden><p id="newgrf-failure-summary" class="feedback" data-kind="error" role="alert"></p><p id="newgrf-preserved-note" class="save-row-meta" hidden></p><ul id="newgrf-failed-list" class="warning-list"></ul><div class="button-row"><button type="button" id="newgrf-retry-btn" class="btn-primary btn-small">Coba Lagi</button><button type="button" id="newgrf-manual-import-btn" class="btn-secondary btn-small" aria-expanded="false" aria-controls="newgrf-manual-import-section">Impor Lokal (.grf/.tar)</button></div><p id="newgrf-manual-hint" class="save-row-meta" hidden></p>
+        <div id="newgrf-generation-banner" class="newgrf-banner notice-box notice-danger" role="alert" hidden><span id="newgrf-generation-text"></span> <button type="button" id="newgrf-review-updated-btn" class="btn-primary btn-small">Review Updated Preset</button></div>
+        <section id="newgrf-failure-section" class="dialog-section" hidden><p id="newgrf-failure-summary" class="feedback" data-kind="error" role="alert"></p><p id="newgrf-preserved-note" class="save-row-meta" hidden></p><ul id="newgrf-failed-list" class="warning-list"></ul><div class="button-row"><button type="button" id="newgrf-retry-btn" class="btn-primary btn-small">Retry</button><button type="button" id="newgrf-manual-import-btn" class="btn-secondary btn-small" aria-expanded="false" aria-controls="newgrf-manual-import-section">Import Local (.grf/.tar)</button></div><p id="newgrf-manual-hint" class="save-row-meta" hidden></p>
           <div id="newgrf-manual-import-section" class="newgrf-manual-box" hidden>
             <form id="newgrf-manual-import-form" aria-labelledby="newgrf-manual-import-heading">
-              <h3 id="newgrf-manual-import-heading">Impor NewGRF Lokal (.grf / .tar)</h3>
-              <p id="newgrf-manual-privacy-note" class="save-row-meta">File hanya disimpan di penyimpanan browser lokal kamu dan tidak pernah diunggah ke server atau publik.</p>
+              <h3 id="newgrf-manual-import-heading">Import Local NewGRF (.grf / .tar)</h3>
+              <p id="newgrf-manual-privacy-note" class="save-row-meta">Files are stored only in your local browser storage and are never uploaded to the server or shared publicly.</p>
               <div class="form-row">
-                <label for="newgrf-manual-file-input">Pilih file NewGRF (<code>.grf</code> atau <code>.tar</code>, maks. 128 MiB per file)</label>
-                <p id="newgrf-manual-file-help" class="save-row-meta">Pilih satu atau lebih file <code>.grf</code>/<code>.tar</code> yang kamu miliki secara sah untuk melengkapi preset ruang ini.</p>
+                <label for="newgrf-manual-file-input">Select NewGRF file (<code>.grf</code> or <code>.tar</code>, max 128 MiB per file)</label>
+                <p id="newgrf-manual-file-help" class="save-row-meta">Select one or more .grf/.tar files you legitimately own to satisfy this server preset.</p>
                 <input type="file" id="newgrf-manual-file-input" name="newgrf_files" accept=".grf,.tar" multiple aria-describedby="newgrf-manual-file-help">
               </div>
-              <div class="button-row"><button type="submit" id="newgrf-manual-submit-btn" class="btn-primary btn-small">Impor ke Penyimpanan Browser</button></div>
+              <div class="button-row"><button type="submit" id="newgrf-manual-submit-btn" class="btn-primary btn-small">Import to Browser Storage</button></div>
               <p id="newgrf-manual-import-feedback" class="feedback" hidden></p>
             </form>
           </div></section>
-        <section id="newgrf-progress-section" class="dialog-section" hidden><label id="newgrf-progress-label" for="newgrf-progress-bar">Memeriksa paket NewGRF&hellip;</label><progress id="newgrf-progress-bar" class="newgrf-progress" max="100"></progress><p id="newgrf-progress-detail" class="save-row-meta"></p></section>
-        <section id="newgrf-summary-section" class="dialog-section"><h2>Ringkasan</h2><dl class="kv-grid"><dt>Paket</dt><dd id="newgrf-summary-packages"></dd><dt>Unduhan</dt><dd id="newgrf-summary-size"></dd><dt>Penyimpanan</dt><dd id="newgrf-summary-storage"></dd><dt>Sumber &amp; lisensi</dt><dd id="newgrf-summary-sources"></dd></dl></section>
+        <section id="newgrf-progress-section" class="dialog-section" hidden><label id="newgrf-progress-label" for="newgrf-progress-bar">Checking NewGRF packages&hellip;</label><progress id="newgrf-progress-bar" class="newgrf-progress" max="100"></progress><p id="newgrf-progress-detail" class="save-row-meta"></p></section>
+        <section id="newgrf-summary-section" class="dialog-section"><h2>Summary</h2><dl class="kv-grid"><dt>Packages</dt><dd id="newgrf-summary-packages"></dd><dt>Download</dt><dd id="newgrf-summary-size"></dd><dt>Storage</dt><dd id="newgrf-summary-storage"></dd><dt>Sources &amp; licenses</dt><dd id="newgrf-summary-sources"></dd></dl></section>
         <section id="newgrf-packages-section" class="dialog-section"><h2>NewGRF <span id="newgrf-packages-count"></span></h2><ul id="newgrf-package-list" class="newgrf-list"></ul><p id="newgrf-scroll-hint" class="save-row-meta" hidden></p></section>
-        <section id="newgrf-deps-section" class="dialog-section" hidden><h2>Dependensi Tambahan (BaNaNaS)</h2><ul id="newgrf-deps-list" class="newgrf-list newgrf-deps-list"></ul></section>
+        <section id="newgrf-deps-section" class="dialog-section" hidden><h2>Additional Dependencies (BaNaNaS)</h2><ul id="newgrf-deps-list" class="newgrf-list newgrf-deps-list"></ul></section>
       </div>
-      <div id="newgrf-scroll-cue" class="newgrf-scroll-cue" aria-hidden="true" hidden>&#8595; Gulir ke bawah untuk melihat bagian lainnya</div>
-      <div class="dialog-footer newgrf-footer"><p id="newgrf-consent-note" class="save-row-meta">Dengan menekan Unduh &amp; Gabung, paket NewGRF yang tercantum akan diunduh ke penyimpanan browser lokal sebelum masuk ke ruang.</p><div class="newgrf-actions"><button type="button" id="newgrf-cancel-btn" class="btn-secondary" autofocus>Batal</button><button type="button" id="newgrf-confirm-btn" class="btn-primary">Unduh &amp; Gabung</button></div></div>
+      <div id="newgrf-scroll-cue" class="newgrf-scroll-cue" aria-hidden="true" hidden>&#8595; Scroll down to see more</div>
+      <div class="dialog-footer newgrf-footer"><p id="newgrf-consent-note" class="save-row-meta">By clicking Download &amp; Join, the listed NewGRF packages will be downloaded into local browser storage before joining the server.</p><div class="newgrf-actions"><button type="button" id="newgrf-cancel-btn" class="btn-secondary" autofocus>Cancel</button><button type="button" id="newgrf-confirm-btn" class="btn-primary">Download &amp; Join</button></div></div>
     </dialog>
     <div>
       <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>

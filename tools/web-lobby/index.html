@@ -1,211 +1,221 @@
 <!doctype html>
-<html lang="id">
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
-    <meta name="theme-color" content="#11161f">
-    <title>OpenTTD Overhaul — Lobby</title>
+    <meta name="theme-color" content="#1d2b30">
+    <title>Multiplayer — OpenTTD Overhaul (JGRPP 0.74.0)</title>
     <link rel="stylesheet" href="/lobby.css">
     <script type="module" src="/lobby.js"></script>
   </head>
   <body>
     <div id="lobby-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
-    <header class="lobby-header">
-      <div class="brand-block">
-        <div class="brand-mark" aria-hidden="true">OT</div>
-        <div>
-          <h1>OpenTTD Overhaul</h1>
-          <p class="brand-subtitle">Lobi JGRPP 0.74.0 (Beta Desktop)</p>
-        </div>
-      </div>
-      <div class="primary-actions">
-        <div class="session-area">
-          <span id="session-status-chip" class="session-chip">Belum masuk</span>
-          <button type="button" id="btn-edit-name" class="btn btn-secondary btn-sm" hidden>Ubah Nama</button>
-          <form id="session-form" class="session-form">
-            <label class="visually-hidden" for="player-name-input">Nama pemain</label>
-            <input id="player-name-input" name="display_name" type="text" minlength="1" maxlength="32" autocomplete="nickname" placeholder="Nama pemain" aria-invalid="false">
-            <button type="submit" id="btn-save-session" class="btn btn-secondary">Simpan Nama</button>
-          </form>
-        </div>
-        <a id="btn-solo-offline" class="btn btn-secondary" href="/builds/phase-d-clean/openttd.html">Main Solo Offline</a>
-        <button type="button" id="btn-open-create-room" class="btn btn-primary">Buat Ruang</button>
-      </div>
-    </header>
+    <main class="ottd-window ottd-window-lightblue" aria-labelledby="lobby-window-title">
+      <header class="ottd-titlebar">
+        <span class="brand-mark" aria-hidden="true">OT</span>
+        <h1 id="lobby-window-title">Multiplayer — OpenTTD Overhaul</h1>
+        <span class="version-badge">JGRPP 0.74.0 · Web Beta</span>
+      </header>
 
-    <main class="lobby-main">
-      <section id="lobby-feedback" class="feedback-banner" hidden aria-live="off"></section>
+      <section id="lobby-feedback" class="feedback-strip" hidden aria-live="off"></section>
 
-      <section id="invite-panel" class="invite-panel panel" hidden aria-labelledby="invite-heading">
-        <div class="section-heading invite-heading-row">
-          <div>
-            <p class="eyebrow">Undangan privat</p>
-            <h2 id="invite-heading">Ruang undangan</h2>
-          </div>
-          <span id="invite-status" class="status-badge">Memuat…</span>
-        </div>
-        <p id="invite-room-name" class="invite-room-name"></p>
-        <dl id="invite-room-facts" class="room-facts"></dl>
-        <div class="card-actions">
-          <button type="button" id="btn-invite-join" class="btn btn-primary">Gabung Ruang Privat</button>
-          <button type="button" id="btn-close-invite" class="btn btn-secondary">Tutup Undangan</button>
-        </div>
-        <p id="invite-error" class="inline-error" hidden></p>
-      </section>
-
-      <section id="created-invite-callout" class="created-invite panel" hidden aria-labelledby="created-invite-heading">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">Tautan privat</p>
-            <h2 id="created-invite-heading">Undangan ruang siap dibagikan</h2>
-            <p id="created-invite-helper" class="field-hint" hidden></p>
-          </div>
-        </div>
-        <label for="created-invite-url">Tautan undangan</label>
-        <div class="invite-link-row">
-          <input id="created-invite-url" type="text" readonly aria-label="Tautan undangan privat">
-          <button type="button" id="btn-copy-invite" class="btn btn-secondary">Salin Tautan</button>
-        </div>
-        <div class="card-actions">
-          <button type="button" id="btn-join-created-room" class="btn btn-primary">Gabung Ruang Ini</button>
-          <button type="button" id="btn-hide-created-invite" class="btn btn-quiet">Sembunyikan</button>
-        </div>
-      </section>
-
-      <details id="manual-invite-details" class="manual-invite panel">
-        <summary>Punya Tautan Undangan Privat?</summary>
-        <form id="manual-invite-form" class="manual-invite-form">
-          <label for="manual-invite-input">Tempel tautan atau fragmen undangan</label>
-          <div class="invite-link-row">
-            <input id="manual-invite-input" type="text" autocomplete="off" placeholder="https://…/#invite=…" aria-invalid="false">
-            <button type="submit" class="btn btn-secondary">Buka Undangan</button>
-          </div>
-          <p id="manual-invite-error" class="field-error" hidden></p>
-        </form>
-      </details>
-
-      <section id="rooms-section" class="rooms-section" aria-labelledby="rooms-heading">
-        <div class="section-heading rooms-heading-row">
-          <div>
-            <p class="eyebrow">Jaringan permainan</p>
-            <h2 id="rooms-heading">Daftar Ruang</h2>
-          </div>
-          <div class="rooms-tools">
-            <div class="filter-group" role="group" aria-label="Filter ruang">
-              <button type="button" class="filter-button is-selected" data-filter="all" aria-pressed="true">Semua</button>
-              <button type="button" class="filter-button" data-filter="public" aria-pressed="false">Publik</button>
-              <button type="button" class="filter-button" data-filter="mine" aria-pressed="false">Ruang Saya</button>
+      <div class="mp-split">
+        <section class="mp-left" aria-label="Multiplayer server list">
+          <div class="mp-filter-bar">
+            <label for="server-filter-input">Filter:</label>
+            <input id="server-filter-input" type="search" placeholder="Filter servers by name or preset..." autocomplete="off">
+            <div class="filter-group" role="group" aria-label="Server filter">
+              <button type="button" class="filter-button is-selected" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-button" data-filter="public" aria-pressed="false">Public</button>
+              <button type="button" class="filter-button" data-filter="mine" aria-pressed="false">My servers</button>
             </div>
-            <span id="rooms-count" class="count-pill">0 ruang</span>
-            <button type="button" id="btn-refresh-rooms" class="btn btn-secondary">Muat Ulang</button>
+            <span id="rooms-count" class="count-pill">0 servers</span>
           </div>
-        </div>
-        <div id="rooms-grid" class="rooms-grid" aria-live="off"></div>
-        <article id="rooms-empty" class="empty-state panel" hidden>
-          <span class="empty-icon" aria-hidden="true">⌁</span>
-          <h3>Belum ada ruang yang cocok</h3>
-          <p>Buat ruang baru untuk bermain bersama, atau mulai perjalanan sendiri secara offline.</p>
-          <div class="card-actions">
-            <button type="button" class="btn btn-primary" data-open-create>Buat Ruang</button>
-            <a class="btn btn-secondary" href="/builds/phase-d-clean/openttd.html">Main Solo Offline</a>
+
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="server-list-caption">
+            <table id="servers-table" class="server-list-table" role="grid">
+              <caption id="server-list-caption" class="visually-hidden">Multiplayer server list</caption>
+              <thead>
+                <tr>
+                  <th scope="col" aria-sort="ascending"><button type="button" data-sort="name">Name</button></th>
+                  <th scope="col" aria-sort="none"><button type="button" data-sort="clients">Clients</button></th>
+                  <th scope="col" aria-sort="none"><button type="button" data-sort="map">Map size</button></th>
+                  <th scope="col" aria-sort="none"><button type="button" data-sort="landscape">Landscape</button></th>
+                  <th scope="col" aria-sort="none"><button type="button" data-sort="status">Status</button></th>
+                </tr>
+              </thead>
+              <tbody id="rooms-tbody"></tbody>
+            </table>
+            <div id="rooms-empty" class="empty-state" hidden>
+              <p>No multiplayer servers found. Click Start server to host a game, or Play solo offline.</p>
+              <button type="button" class="ottd-btn ottd-btn-green" data-open-create>Start server</button>
+            </div>
           </div>
-        </article>
-      </section>
+
+          <section id="created-invite-callout" class="invite-share inset-panel" hidden aria-labelledby="created-invite-heading">
+            <h2 id="created-invite-heading">Private invite link ready to share</h2>
+            <p id="created-invite-note"></p>
+            <div class="invite-share-controls">
+              <input id="created-invite-url" type="text" readonly aria-label="Private invite link">
+              <button type="button" id="btn-copy-invite" class="ottd-btn">Copy</button>
+              <button type="button" id="btn-join-created-invite" class="ottd-btn ottd-btn-green">Join</button>
+              <button type="button" id="btn-hide-created-invite" class="ottd-btn">Hide</button>
+            </div>
+          </section>
+
+          <section id="manual-invite-bar" class="manual-invite inset-panel" hidden aria-label="Open invite link">
+            <form id="manual-invite-form">
+              <label class="visually-hidden" for="manual-invite-input">Invite link</label>
+              <input id="manual-invite-input" type="text" autocomplete="off" placeholder="Paste invite link (#invite=...) or roomId.token">
+              <button type="submit" class="ottd-btn">Open invite</button>
+              <button type="button" id="btn-close-manual-invite" class="ottd-btn">Close</button>
+              <p id="manual-invite-error" class="inline-error" hidden></p>
+            </form>
+          </section>
+        </section>
+
+        <aside class="mp-right" aria-label="Selected server information">
+          <section class="mp-player-bar" aria-label="Player name">
+            <label for="player-name-input">Player name:</label>
+            <span id="session-status-chip" class="session-chip" hidden></span>
+            <button type="button" id="btn-edit-name" class="ottd-btn ottd-btn-compact" hidden>Edit</button>
+            <form id="session-form" class="session-form">
+              <input id="player-name-input" name="display_name" type="text" minlength="2" maxlength="32" autocomplete="nickname" placeholder="Enter player name" aria-invalid="false">
+              <button type="submit" id="btn-save-session" class="ottd-btn ottd-btn-compact">Save</button>
+            </form>
+          </section>
+
+          <section class="game-info-panel inset-panel">
+            <div class="game-info-heading">
+              <h2>GAME INFO</h2>
+              <span id="detail-status-badge" class="status-badge" hidden></span>
+            </div>
+            <p id="detail-empty" class="detail-empty">Click a game from the list to select it</p>
+            <div id="detail-content" hidden>
+              <div class="detail-title-row">
+                <h3 id="detail-room-name"></h3>
+                <div class="detail-invite-controls">
+                  <span id="detail-invite-badge" class="invite-badge" hidden>Invite link</span>
+                  <button type="button" id="btn-dismiss-invite" class="ottd-btn ottd-btn-compact" hidden>Dismiss invite</button>
+                </div>
+              </div>
+              <dl class="game-info-grid">
+                <dt>Visibility:</dt><dd id="detail-visibility"></dd>
+                <dt>Clients:</dt><dd id="detail-clients"></dd>
+                <dt>Map size:</dt><dd id="detail-map"></dd>
+                <dt>Landscape:</dt><dd id="detail-landscape"></dd>
+                <dt>Start date:</dt><dd id="detail-year"></dd>
+                <dt>NewGRF preset:</dt><dd id="detail-preset"></dd>
+                <dt>Your role:</dt><dd id="detail-role"></dd>
+                <dt>Server version:</dt><dd id="detail-version"></dd>
+              </dl>
+              <p id="detail-error" class="inline-error" hidden></p>
+            </div>
+          </section>
+
+          <div class="mp-detail-actions">
+            <div class="primary-detail-actions">
+              <button type="button" id="btn-join-selected" class="ottd-btn ottd-btn-green" disabled>Join game</button>
+              <button type="button" id="btn-refresh-selected" class="ottd-btn" disabled>Refresh server</button>
+            </div>
+            <section id="detail-admin-panel" class="admin-panel" hidden>
+              <h3>Server management</h3>
+              <div class="admin-actions">
+                <button type="button" id="btn-sleep-selected" class="ottd-btn ottd-btn-amber" data-action="sleep">Suspend server</button>
+                <button type="button" id="btn-rotate-selected" class="ottd-btn" data-action="rotate" hidden>New invite link</button>
+                <button type="button" id="btn-revoke-selected" class="ottd-btn ottd-btn-red" data-action="revoke" hidden title="Revoking immediately removes access for invited players and invalidates active invite links.">Revoke invite</button>
+              </div>
+            </section>
+          </div>
+        </aside>
+      </div>
+
+      <nav class="mp-bottom-bar" aria-label="Multiplayer actions">
+        <button type="button" id="btn-refresh-rooms" class="ottd-btn">Refresh list</button>
+        <a id="btn-solo-offline" class="ottd-btn" href="/builds/phase-e-clean/openttd.html">Play solo offline</a>
+        <button type="button" id="btn-toggle-manual-invite" class="ottd-btn" aria-expanded="false" aria-controls="manual-invite-bar">Add invite</button>
+        <button type="button" id="btn-open-create-room" class="ottd-btn ottd-btn-green">Start server</button>
+      </nav>
     </main>
 
     <footer class="lobby-footer">
-      <p>OpenTTD Overhaul — fork komunitas independen berbasis JGR's Patch Pack &amp; OpenTTD (GPLv2). Base graphics: OpenGFX 7.1 (GPLv2).</p>
-      <nav aria-label="Tautan proyek">
+      <p>OpenTTD Overhaul — independent community fork based on JGR's Patch Pack &amp; OpenTTD (GPLv2). Base graphics: OpenGFX 7.1 (GPLv2).</p>
+      <nav aria-label="Project links">
         <a href="https://github.com/haikalthrq/OpenTTD-Overhaul" target="_blank" rel="noreferrer">Source Code (GPLv2)</a>
         <span aria-hidden="true">·</span>
-        <a id="third-party-notices-link" href="/builds/phase-d-clean/THIRD_PARTY_NOTICES.txt">Third-Party Notices</a>
+        <a id="third-party-notices-link" href="/builds/phase-e-clean/THIRD_PARTY_NOTICES.txt">Third-Party Notices</a>
       </nav>
     </footer>
 
-    <dialog id="create-room-dialog" closedby="any" aria-labelledby="create-room-title">
+    <dialog id="create-room-dialog" class="ottd-dialog ottd-window-brown" closedby="any" aria-labelledby="create-room-title">
+      <header class="dialog-header">
+        <button type="button" id="btn-close-create-dialog" class="dialog-close" aria-label="Close dialog">×</button>
+        <h1 id="create-room-title">Start server</h1>
+      </header>
       <form id="create-room-form" novalidate>
-        <header class="dialog-header">
-          <div>
-            <p class="eyebrow">Konfigurasi dunia</p>
-            <h1 id="create-room-title">Buat Ruang Baru</h1>
+        <div class="dialog-body">
+          <div class="field-group">
+            <label for="room-name-input">Game name:</label>
+            <span id="room-name-hint" class="field-hint">3–64 characters, no control characters.</span>
+            <input id="room-name-input" name="name" type="text" required minlength="3" maxlength="64" autocomplete="off" autofocus data-error="room-name-error" aria-describedby="room-name-hint" aria-invalid="false">
+            <p id="room-name-error" class="field-error" hidden>Game name must be 3–64 characters.</p>
           </div>
-          <button type="button" id="btn-close-create-dialog" class="btn btn-quiet" aria-label="Tutup dialog">Tutup</button>
-        </header>
-          <div class="dialog-body">
-            <div class="field-group">
-              <label for="room-name-input">Nama ruang</label>
-              <span id="room-name-hint" class="field-hint">3–64 karakter, tanpa karakter kontrol.</span>
-              <input id="room-name-input" name="name" type="text" required minlength="3" maxlength="64" autocomplete="off" autofocus data-error="room-name-error" aria-describedby="room-name-hint" aria-invalid="false">
-              <p id="room-name-error" class="field-error">Nama ruang harus terdiri dari 3–64 karakter.</p>
-            </div>
 
-            <fieldset class="visibility-fieldset">
-              <legend>Visibilitas ruang</legend>
-              <label class="choice-card" for="room-visibility-public">
-                <input id="room-visibility-public" name="visibility" type="radio" value="public" checked aria-invalid="false">
-                <span><strong>Publik</strong><small>Publik tampil di daftar lobby.</small></span>
-              </label>
-              <label class="choice-card" for="room-visibility-private">
-                <input id="room-visibility-private" name="visibility" type="radio" value="private" aria-invalid="false">
-                <span><strong>Privat</strong><small>Privat hanya lewat tautan undangan yang bisa dirotasi atau dicabut.</small></span>
-              </label>
-            </fieldset>
+          <fieldset class="visibility-fieldset">
+            <legend>Visibility:</legend>
+            <label class="choice-card" for="room-visibility-public">
+              <input id="room-visibility-public" name="visibility" type="radio" value="public" checked>
+              <span><strong>Public</strong><small>Listed in the public server list.</small></span>
+            </label>
+            <label class="choice-card" for="room-visibility-private">
+              <input id="room-visibility-private" name="visibility" type="radio" value="private">
+              <span><strong>Invite-only</strong><small>Accessible only via a revocable invite link.</small></span>
+            </label>
+          </fieldset>
 
+          <div class="field-group">
+            <label for="room-preset-select">NewGRF preset:</label>
+            <select id="room-preset-select" name="preset_id" required data-error="room-preset-error" aria-invalid="false">
+              <option value="">Loading presets…</option>
+            </select>
+            <p id="room-preset-error" class="field-error" hidden>Select a NewGRF preset.</p>
+            <div id="preset-preview-box" class="preset-preview" aria-live="polite"><p>Select a preset to view downloads and license references.</p></div>
+          </div>
+
+          <div class="settings-grid">
             <div class="field-group">
-              <label for="room-preset-select">Preset NewGRF</label>
-              <span id="room-preset-hint" class="field-hint">Klien akan mengunduh berkas yang diperlukan oleh preset ini.</span>
-              <select id="room-preset-select" name="preset_id" required data-error="room-preset-error" aria-describedby="room-preset-hint" aria-invalid="false">
-                <option value="">Memuat preset…</option>
+              <label for="room-map-size-select">Map size:</label>
+              <select id="room-map-size-select" name="map_size" required data-error="room-map-size-error" aria-invalid="false">
+                <option value="256">256x256</option><option value="512">512x512</option><option value="1024">1024x1024</option>
               </select>
-              <p id="room-preset-error" class="field-error">Pilih preset untuk ruang ini.</p>
-              <div id="preset-preview-box" class="preset-preview" aria-live="polite">
-                <p>Pilih preset untuk melihat unduhan dan referensi lisensi.</p>
-              </div>
+              <p id="room-map-size-error" class="field-error" hidden>Select a map size.</p>
             </div>
-
-            <div class="settings-grid">
-              <div class="field-group">
-                <label for="room-map-size-select">Ukuran Peta</label>
-                <span id="room-map-size-hint" class="field-hint">Lebar dan tinggi peta.</span>
-                <select id="room-map-size-select" name="map_size" required data-error="room-map-size-error" aria-describedby="room-map-size-hint" aria-invalid="false">
-                  <option value="256">256×256</option>
-                  <option value="512">512×512</option>
-                  <option value="1024">1024×1024</option>
-                </select>
-                <p id="room-map-size-error" class="field-error">Pilih ukuran peta.</p>
-              </div>
-              <div class="field-group">
-                <label for="room-landscape-select">Iklim</label>
-                <span id="room-landscape-hint" class="field-hint">Jenis lanskap dunia.</span>
-                <select id="room-landscape-select" name="landscape" required data-error="room-landscape-error" aria-describedby="room-landscape-hint" aria-invalid="false">
-                  <option value="temperate">Sedang</option>
-                  <option value="arctic">Sub-Arktik</option>
-                  <option value="tropic">Sub-Tropis</option>
-                  <option value="toyland">Dunia Mainan</option>
-                </select>
-                <p id="room-landscape-error" class="field-error">Pilih iklim.</p>
-              </div>
-              <div class="field-group">
-                <label for="room-year-input">Tahun Mulai</label>
-                <span id="room-year-hint" class="field-hint">Tahun antara 1950 dan 2020.</span>
-                <input id="room-year-input" name="starting_year" type="number" min="1950" max="2020" value="1970" required data-error="room-year-error" aria-describedby="room-year-hint" aria-invalid="false">
-                <p id="room-year-error" class="field-error">Masukkan tahun antara 1950 dan 2020.</p>
-              </div>
-              <div class="field-group">
-                <label for="room-max-players-input">Batas Pemain</label>
-                <span id="room-max-players-hint" class="field-hint">Kapasitas 2–16 pemain.</span>
-                <input id="room-max-players-input" name="max_players" type="number" min="2" max="16" value="8" required data-error="room-max-players-error" aria-describedby="room-max-players-hint" aria-invalid="false">
-                <p id="room-max-players-error" class="field-error">Masukkan batas 2–16 pemain.</p>
-              </div>
+            <div class="field-group">
+              <label for="room-landscape-select">Landscape:</label>
+              <select id="room-landscape-select" name="landscape" required data-error="room-landscape-error" aria-invalid="false">
+                <option value="temperate">Temperate</option><option value="arctic">Sub-Arctic</option><option value="tropic">Sub-Tropical</option><option value="toyland">Toyland</option>
+              </select>
+              <p id="room-landscape-error" class="field-error" hidden>Select a landscape.</p>
             </div>
-            <div id="create-room-error" class="form-error-banner" role="alert" hidden></div>
+            <div class="field-group">
+              <label for="room-year-input">Starting year:</label>
+              <input id="room-year-input" name="starting_year" type="number" min="1950" max="2020" value="1970" required data-error="room-year-error" aria-invalid="false">
+              <p id="room-year-error" class="field-error" hidden>Enter a year from 1950 to 2020.</p>
+            </div>
+            <div class="field-group">
+              <label for="room-max-players-input">Maximum clients:</label>
+              <input id="room-max-players-input" name="max_players" type="number" min="2" max="16" value="8" required data-error="room-max-players-error" aria-invalid="false">
+              <p id="room-max-players-error" class="field-error" hidden>Enter a limit from 2 to 16 clients.</p>
+            </div>
           </div>
-          <footer class="dialog-footer">
-            <button type="button" id="btn-cancel-create-room" class="btn btn-secondary">Batal</button>
-            <button type="submit" id="btn-submit-create-room" class="btn btn-primary">Buat Ruang</button>
-          </footer>
+          <div id="create-room-error" class="form-error-banner" role="alert" hidden></div>
+        </div>
+        <footer class="dialog-footer">
+          <button type="button" id="btn-cancel-create-room" class="ottd-btn">Cancel</button>
+          <button type="submit" id="btn-submit-create-room" class="ottd-btn ottd-btn-green">Start game</button>
+        </footer>
       </form>
     </dialog>
   </body>

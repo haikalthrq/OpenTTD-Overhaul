@@ -5,7 +5,7 @@ import {
   buildClientLaunchUrl,
   buildInviteShareUrl,
   createIdempotencyKey,
-  formatBytesId,
+  formatBytesEn,
   getLandscapeLabel,
   getRoleLabel,
   getStatusPresentation,
@@ -43,32 +43,36 @@ test('client launch URL contains no invite, auth, or ticket secrets', () => {
   assert.equal(url.includes('?'), false);
 });
 
-test('status and role labels are localized', () => {
-  assert.deepEqual(getStatusPresentation('ready'), { label: 'Siap', tone: 'success' });
-  assert.equal(getStatusPresentation('creating').label, 'Membuat…');
-  assert.equal(getStatusPresentation('starting').label, 'Menyiapkan…');
-  assert.equal(getStatusPresentation('saving').label, 'Menyimpan…');
-  assert.equal(getStatusPresentation('sleeping').label, 'Tidur');
-  assert.equal(getStatusPresentation('error').label, 'Bermasalah');
-  assert.equal(getStatusPresentation('stopped').label, 'Dihentikan');
-  assert.equal(getRoleLabel('room_owner'), 'Pemilik');
-  assert.equal(getRoleLabel('owner'), 'Pemilik');
-  assert.equal(getRoleLabel('server_admin'), 'Admin Server');
-  assert.equal(getRoleLabel('player'), 'Pemain');
-  assert.equal(getRoleLabel('spectator'), 'Penonton');
+test('status presentation uses original English server-list terms', () => {
+  assert.deepEqual(getStatusPresentation('ready'), { label: 'Online', tone: 'ready' });
+  assert.deepEqual(getStatusPresentation('starting'), { label: 'Starting…', tone: 'starting' });
+  assert.deepEqual(getStatusPresentation('sleeping'), { label: 'Sleeping', tone: 'sleeping' });
+  assert.deepEqual(getStatusPresentation('error'), { label: 'Offline', tone: 'error' });
+  assert.equal(getStatusPresentation('creating').label, 'Creating…');
+  assert.equal(getStatusPresentation('saving').label, 'Saving…');
+  assert.equal(getStatusPresentation('stopped').label, 'Stopped');
 });
 
-test('landscape labels use natural Indonesian names', () => {
-  assert.equal(getLandscapeLabel('temperate'), 'Sedang');
-  assert.equal(getLandscapeLabel('arctic'), 'Sub-Arktik');
-  assert.equal(getLandscapeLabel('tropic'), 'Sub-Tropis');
-  assert.equal(getLandscapeLabel('toyland'), 'Dunia Mainan');
+test('role labels use OpenTTD multiplayer terminology', () => {
+  assert.equal(getRoleLabel('room_owner'), 'Server owner');
+  assert.equal(getRoleLabel('owner'), 'Server owner');
+  assert.equal(getRoleLabel('server_admin'), 'Server admin');
+  assert.equal(getRoleLabel('player'), 'Player');
+  assert.equal(getRoleLabel('spectator'), 'Spectator');
+  assert.equal(getRoleLabel(null), 'Guest');
 });
 
-test('formatBytesId uses Indonesian decimal punctuation and binary units', () => {
-  assert.equal(formatBytesId(0), '0 B');
-  assert.equal(formatBytesId(110592), '108,0 KiB');
-  assert.equal(formatBytesId(24117248), '23,0 MiB');
+test('landscape labels use OpenTTD climate names', () => {
+  assert.equal(getLandscapeLabel('temperate'), 'Temperate');
+  assert.equal(getLandscapeLabel('arctic'), 'Sub-Arctic');
+  assert.equal(getLandscapeLabel('tropic'), 'Sub-Tropical');
+  assert.equal(getLandscapeLabel('toyland'), 'Toyland');
+});
+
+test('formatBytesEn uses English decimal punctuation and binary units', () => {
+  assert.equal(formatBytesEn(0), '0 B');
+  assert.equal(formatBytesEn(110834), '108.2 KiB');
+  assert.equal(formatBytesEn(24117716), '23.0 MiB');
 });
 
 test('createIdempotencyKey returns unique cryptographic-shaped keys', () => {
@@ -78,29 +82,44 @@ test('createIdempotencyKey returns unique cryptographic-shaped keys', () => {
   assert.notEqual(first, second);
 });
 
-test('HTML includes native accessible dark modal and GPLv2 fork disclosure', () => {
+test('HTML includes the accessible OpenTTD server list and native modal', () => {
+  assert.match(html, /<html\s+lang="en"/i);
   assert.match(html, /<meta\s+name="color-scheme"\s+content="dark"/i);
+  assert.match(html, /<title>Multiplayer — OpenTTD Overhaul \(JGRPP 0\.74\.0\)<\/title>/);
+  assert.match(html, /<table\s+id="servers-table"[^>]*role="grid"/);
+  assert.match(html, /id="btn-dismiss-invite"/);
+  assert.match(html, /class="game-info-panel inset-panel"(?![^>]*aria-live)/);
+  assert.match(html, /GAME INFO/);
   assert.match(html, /<dialog\s+id="create-room-dialog"[^>]*closedby="any"[^>]*aria-labelledby="create-room-title"/i);
-  assert.match(html, /<dialog[^>]*>[\s\S]*?<h1\s+id="create-room-title"/i);
+  assert.match(html, /<h1 id="create-room-title">Start server<\/h1>/);
+  assert.match(html, />Start server</);
+  assert.match(html, />Play solo offline</);
+  assert.match(html, />Join game</);
   assert.doesNotMatch(html, /role="dialog"/i);
   assert.doesNotMatch(html, /aria-modal=/i);
-  assert.match(html, /fork komunitas independen[\s\S]*?GPLv2/i);
+  assert.match(html, /independent community fork[\s\S]*?GPLv2/i);
   assert.match(html, /id="lobby-announcer"[^>]*aria-live="polite"/);
   assert.match(html, /id="room-name-input"[^>]*autofocus/);
-  assert.match(html, /Lobi JGRPP 0\.74\.0 \(Beta Desktop\)/);
-  assert.match(html, /id="btn-save-session"[^>]*>Simpan Nama</);
-  assert.match(html, /data-open-create>Buat Ruang</);
-  assert.doesNotMatch(html, /Rancang Ruang/);
 });
 
-test('CSS follows dark modal and post-interaction validation guidance', () => {
+test('CSS follows classic bevel, modal containment, and post-interaction validation guidance', () => {
   assert.match(css, /color-scheme:\s*dark/i);
+  assert.match(css, /#1d2b30/i);
+  assert.match(css, /#36546c/i);
+  assert.match(css, /#7c9ab2/i);
+  assert.match(css, /#223242/i);
+  assert.match(css, /#3c5e80/i);
+  assert.match(css, /#2c4258/i);
+  assert.match(css, /border-radius:\s*0/);
   assert.match(css, /dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain/i);
   assert.match(css, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden[^}]*overscroll-behavior:\s*contain/i);
   assert.match(css, /:user-invalid/);
-  assert.match(css, /#create-room-dialog\[open\]\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*max-height:\s*min\(\d+px,\s*calc\(100dvh\s*-\s*\d+px\)\)/i);
+  assert.match(css, /\.server-list-table th\[aria-sort="ascending"\] button::after/);
+  assert.match(css, /button:focus-visible[\s\S]*outline:\s*2px solid #fcf880/);
+  assert.doesNotMatch(js, /formatBytesId/);
+  assert.match(css, /#create-room-dialog\[open\]\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*max-height:\s*min\(740px,\s*calc\(100dvh\s*-\s*28px\)\)/i);
   assert.match(css, /\.dialog-body\s*\{[^}]*overflow-y:\s*auto/i);
-  assert.match(css, /\.dialog-footer\s*\{[^}]*flex-shrink:\s*0[^}]*border-top:\s*1px solid var\(--border\)/i);
+  assert.match(css, /\.dialog-footer\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*border-top:\s*1px solid var\(--border\)/i);
   assert.doesNotMatch(css, /(^|[\s}])dialog\s*\{[^}]*display:\s*(?:flex|block|grid)/i);
 });
 

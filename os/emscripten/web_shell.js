@@ -159,9 +159,9 @@
 
     async function fetchLatestRoomManifest(ctx) {
         var fetcher = roomFetcher(ctx);
-        if (!fetcher) throw new Error('Layanan jaringan browser tidak tersedia.');
+        if (!fetcher) throw new Error('Browser networking service is unavailable.');
         var safeBase = safeRoomApiBase(ctx.apiBase);
-        if (safeBase === null) throw new Error('Alamat layanan ruang tidak valid.');
+        if (safeBase === null) throw new Error('Invalid room service address. Return to the server list to open a valid invite.');
         var url = safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/manifest';
         var response = await fetcher(url, {
             credentials: 'same-origin',
@@ -171,8 +171,8 @@
         if (!response || !response.ok) {
             var errorData = response ? await readRoomResponseJson(response) : null;
             throw new Error(response && response.status === 503
-                ? 'Ruang sedang disiapkan atau dibangunkan. Coba lagi sebentar.'
-                : (errorData && typeof errorData.error === 'string' ? errorData.error : 'Gagal memuat manifest ruang.'));
+                ? 'Server is starting or waking up. Please try again shortly.'
+                : (errorData && typeof errorData.error === 'string' ? errorData.error : 'Failed to load server manifest. Check the invite link or return to the server list.'));
         }
         return response.json();
     }
@@ -195,31 +195,31 @@
         if (badge) {
             badge.hidden = false;
             if (badge.dataset) badge.dataset.state = state;
-            badge.textContent = state === 'connected' ? 'Terhubung' : state === 'disconnected' ? 'Terputus' : 'Menghubungkan…';
+            badge.textContent = state === 'connected' ? 'Online' : state === 'disconnected' ? 'Disconnected' : 'Connecting…';
         }
-        if (savesButton) savesButton.textContent = 'Simpanan';
+        if (savesButton) savesButton.textContent = 'Saves';
         if (lobbyLink) {
             lobbyLink.hidden = false;
-            lobbyLink.textContent = 'Lobi';
+            lobbyLink.textContent = 'Servers';
         }
     }
 
     async function requestFreshRoomSession(ctx, manifest) {
         var fetcher = roomFetcher(ctx);
-        if (!fetcher) throw new Error('Layanan jaringan browser tidak tersedia.');
+        if (!fetcher) throw new Error('Browser networking service is unavailable.');
         var safeBase = safeRoomApiBase(ctx.apiBase);
-        if (safeBase === null) throw new Error('Alamat layanan ruang tidak valid.');
+        if (safeBase === null) throw new Error('Invalid room service address. Return to the server list to open a valid invite.');
         if (!ctx.authToken) {
             var authResponse = await fetcher(safeBase + '/api/auth/session', {
                 method: 'POST',
                 credentials: 'same-origin',
                 cache: 'no-store',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ display_name: ctx.playerName || 'Pemain Web' }),
+                body: JSON.stringify({ display_name: ctx.playerName || 'WebPlayer' }),
             });
             var authData = authResponse && authResponse.ok ? await readRoomResponseJson(authResponse) : null;
             if (!authResponse || !authResponse.ok || !authData || typeof authData.token !== 'string' || !authData.token) {
-                throw new Error(authData && typeof authData.error === 'string' ? authData.error : 'Gagal membuat sesi pemain.');
+                throw new Error(authData && typeof authData.error === 'string' ? authData.error : 'Failed to create player session.');
             }
             ctx.authToken = authData.token;
             try {
@@ -236,13 +236,13 @@
             body: JSON.stringify({ expected_build_id: manifest.build_id, expected_world_generation: manifest.world_generation }),
         });
         var data = response && response.ok ? await readRoomResponseJson(response) : null;
-        if (response && response.status === 503) throw new Error('Ruang sedang disiapkan atau dibangunkan. Coba lagi sebentar.');
+        if (response && response.status === 503) throw new Error('Server is starting or waking up. Please try again shortly.');
         if (!response || !response.ok || !data) {
             var errorData = data || (response ? await readRoomResponseJson(response) : null);
-            throw new Error(errorData && typeof errorData.error === 'string' ? errorData.error : 'Gagal meminta tiket sesi ruang.');
+            throw new Error(errorData && typeof errorData.error === 'string' ? errorData.error : 'Failed to request a server session ticket.');
         }
         if (!window.openttdRoomSession || typeof window.openttdRoomSession.setSession !== 'function') {
-            throw new Error('Router koneksi ruang tidak tersedia.');
+            throw new Error('Room connection router is unavailable.');
         }
         var connectionString = data && data.role === 'spectator' ? '127.0.0.1:3979#255' : '127.0.0.1:3979';
         window.openttdRoomSession.setSession({
@@ -307,7 +307,7 @@
             } else if (roomEverConnected) {
                 stopRoomDisconnectMonitor();
                 setRoomHudState('disconnected');
-                showRoomDisconnectBanner('Server ruang mengakhiri atau menonaktifkan sesi sementara. Kamu dapat mencoba bergabung kembali atau kembali ke lobi.');
+                showRoomDisconnectBanner('The server ended or paused this session. Click Reconnect to rejoin the server, or return to the server list.');
             }
         }
         checkRoomConnection();
@@ -331,7 +331,7 @@
                 if (typeof bridge.waitForInitialSync === 'function') await bridge.waitForInitialSync();
                 return bridge;
             }
-            if (Date.now() - startedAt >= timeoutMs) throw new Error('Runtime OpenTTD belum siap tepat waktu.');
+            if (Date.now() - startedAt >= timeoutMs) throw new Error('OpenTTD runtime did not become ready in time.');
             await new Promise(function(resolve) { setTimeout(resolve, 50); });
         }
     }
@@ -339,14 +339,14 @@
     async function startLobbyRoomJoin(roomId, overrideHandoff, options) {
         options = options || {};
         if (typeof roomId !== 'string' || !/^[a-zA-Z0-9_-]{4,64}$/.test(roomId)) {
-            showRoomDisconnectBanner('Tautan ruang tidak valid. Kembali ke Lobby untuk membuka undangan yang benar.');
+            showRoomDisconnectBanner('Invalid server link. Return to the server list to open a valid invite.');
             return null;
         }
         var ctx = readLobbyHandoff(roomId);
         if (overrideHandoff && typeof overrideHandoff === 'object') ctx = Object.assign(ctx, overrideHandoff, { roomId: roomId });
         var validatedBase = safeRoomApiBase(ctx.apiBase);
         if (validatedBase === null) {
-            showRoomDisconnectBanner('Alamat layanan ruang tidak valid. Kembali ke Lobby untuk membuka undangan yang benar.');
+            showRoomDisconnectBanner('Invalid room service address. Return to the server list to open a valid invite.');
             return null;
         }
         ctx.apiBase = validatedBase;
@@ -368,7 +368,8 @@
             }
             return result;
         } catch (err) {
-            showRoomDisconnectBanner('Gagal memuat manifest ruang. Periksa tautan undangan atau kembali ke Lobby.' + (err && err.message ? ' ' + err.message : ''));
+            var detail = err && err.message ? ' (' + err.message + ')' : '';
+            showRoomDisconnectBanner('Failed to load server details' + detail + '. Check the invite link or return to the server list.');
             return null;
         }
     }
@@ -380,7 +381,7 @@
         setRoomHudState('connecting');
         var button = getEl('btn-room-rejoin');
         var originalText = button ? button.textContent : '';
-        if (button) { button.disabled = true; button.textContent = 'Menghubungkan…'; }
+        if (button) { button.disabled = true; button.textContent = 'Connecting…'; }
         try {
             if (typeof options.fetchImpl === 'function') activeRoomCtx.fetcher = options.fetchImpl;
             else if (typeof options.fetch === 'function') activeRoomCtx.fetcher = options.fetch;
@@ -399,14 +400,14 @@
                 return changedResult;
             }
             var params = await requestFreshRoomSession(activeRoomCtx, latestManifest);
-            if (!window.openttdNewGRF || typeof window.openttdNewGRF.connectGame !== 'function') throw new Error('Layanan koneksi ruang tidak tersedia.');
+            if (!window.openttdNewGRF || typeof window.openttdNewGRF.connectGame !== 'function') throw new Error('Room connection service is unavailable.');
             var connected = await window.openttdNewGRF.connectGame(params.connectionString, { clientName: params.clientName });
-            if (!connected) throw new Error('OpenTTD tidak dapat memulai koneksi ulang.');
+            if (!connected) throw new Error('OpenTTD could not start the reconnect attempt.');
             hideRoomDisconnectBanner();
             startRoomDisconnectMonitor();
             return { outcome: 'completed', result: { connected: true } };
         } catch (err) {
-            var message = err && err.message ? err.message : 'Gagal meminta tiket baru untuk bergabung ulang.';
+            var message = 'Reconnect failed: ' + (err && err.message ? err.message : 'Unable to rejoin the server.');
             var text = getEl('room-disconnect-text');
             setRoomHudState('disconnected');
             if (text) text.textContent = message;
@@ -414,7 +415,7 @@
             return null;
         } finally {
             roomRejoinRunning = false;
-            if (button) { button.disabled = false; button.textContent = originalText || 'Gabung Kembali'; }
+            if (button) { button.disabled = false; button.textContent = originalText || 'Reconnect'; }
         }
     }
 
@@ -563,7 +564,7 @@
             if (status.persisted === true) {
                 persistedEl.textContent = 'Enabled (best-effort durable)';
             } else if (status.persisted === false) {
-                persistedEl.textContent = 'Not guaranteed (may be evicted)';
+                persistedEl.textContent = 'Browser may remove saved games';
             } else {
                 persistedEl.textContent = 'Unsupported or unavailable';
             }
@@ -572,7 +573,7 @@
             persistBtn.disabled = status.persisted === true;
             persistBtn.textContent = status.persisted === true
                 ? 'Persistent Storage Enabled'
-                : 'Enable Persistent Storage';
+                : 'Enable persistent storage';
         }
 
         var lockBanner = getEl('tab-lock-banner');
@@ -1032,7 +1033,7 @@
         var statusTextEl = getEl('offline-status-text');
         if (statusTextEl) {
             if (readiness.offlineReady) {
-                statusTextEl.textContent = 'Offline Ready (Siap Offline) \u2014 verified engine & OpenGFX assets are available offline.';
+                statusTextEl.textContent = 'Offline Ready \u2014 verified engine & OpenGFX assets are available offline.';
             } else if (!supported) {
                 statusTextEl.textContent = 'Offline caching is unavailable in this browser or protocol (requires HTTPS or localhost HTTP).';
             } else if (!readiness.swActive) {
@@ -1355,24 +1356,24 @@
         var input = getEl('newgrf-manual-file-input');
         if (manualImportRunning || joinState.phase === 'preparing') return { ok: false };
         if (!window.openttdNewGRF || typeof window.openttdNewGRF.importLocalNewGRF !== 'function') {
-            manualFeedback('Layanan impor NewGRF lokal belum tersedia.', 'error'); joinAnnounce('Layanan impor NewGRF lokal belum tersedia.'); return { ok: false };
+            manualFeedback('Local NewGRF import service is unavailable.', 'error'); joinAnnounce('Local NewGRF import service is unavailable.'); return { ok: false };
         }
         if (manualStorageBlocked()) {
-            var blocked = 'Impor tidak tersedia karena penyimpanan browser terkunci atau gagal dimuat.';
+            var blocked = 'Import is unavailable because browser storage is locked or failed to load.';
             updateManualControls(); manualFeedback(blocked, 'error'); joinAnnounce(blocked); return { ok: false };
         }
         var files = Array.from(input.files || []), validation = '';
-        if (!files.length) validation = 'Pilih minimal satu file .grf atau .tar terlebih dahulu.';
+        if (!files.length) validation = 'Select at least one .grf or .tar file first.';
         for (var i = 0; i < files.length && !validation; i++) {
             var file = files[i];
-            if (!/\.(grf|tar)$/i.test(file.name)) validation = 'File "' + file.name + '" harus berformat .grf atau .tar.';
-            else if (file.size < 8) validation = 'File "' + file.name + '" terlalu kecil (minimal 8 byte).';
-            else if (file.size > MAX_IMPORT_BYTES) validation = 'File "' + file.name + '" melebihi batas 128 MiB.';
+            if (!/\.(grf|tar)$/i.test(file.name)) validation = 'File "' + file.name + '" must use a .grf or .tar extension.';
+            else if (file.size < 8) validation = 'File "' + file.name + '" is too small (minimum 8 bytes).';
+            else if (file.size > MAX_IMPORT_BYTES) validation = 'File "' + file.name + '" exceeds the 128 MiB limit.';
         }
         if (validation) { input.setAttribute('aria-invalid', 'true'); manualFeedback(validation, 'error'); input.focus(); joinAnnounce(validation); return { ok: false }; }
         var retryDisabled = getEl('newgrf-retry-btn').disabled, confirmDisabled = getEl('newgrf-confirm-btn').disabled;
         input.removeAttribute('aria-invalid'); manualImportRunning = true; updateManualControls();
-        manualFeedback('Mengimpor ' + files.length + ' file ke penyimpanan browser…');
+        manualFeedback('Importing ' + files.length + ' file(s) into browser storage…');
         var imported = [], errors = [], warnings = [], persistedNeedsRescan = 0, token = importToken, manifest = joinManifest;
         try {
             for (var j = 0; j < files.length; j++) {
@@ -1385,7 +1386,7 @@
                     if (importToken !== joinRun) break;
                     if (result && result.ok) { imported.push(result); if (result.warning) warnings.push(current.name + ': ' + result.warning); }
                     else if (result && result.persisted && result.code === 'rescan_failed') { persistedNeedsRescan++; needsRescanOnRetry = true; input.value = ''; }
-                    else errors.push({ filename: current.name, error: result && result.error || 'Impor gagal.' });
+                    else errors.push({ filename: current.name, error: result && result.error || 'Import failed.' });
                 } catch (err) { if (importToken !== joinRun) break; errors.push({ filename: current.name, error: String(err.message || err) }); }
             }
         } finally {
@@ -1402,16 +1403,17 @@
             refreshed = await prepareJoin(token);
             if (importToken !== joinRun) return { ok: false, imported: imported, errors: errors };
         }
-        var message = imported.length ? imported.length + ' file berhasil diimpor.' : (persistedNeedsRescan ? '' : 'Tidak ada file yang berhasil diimpor.');
-        if (errors.length) message += (message ? ' ' : '') + 'Gagal: ' + errors.map(function(item) { return item.filename + ': ' + item.error; }).join('; ');
-        if (persistedNeedsRescan) message += (message ? ' ' : '') + 'File tersimpan di penyimpanan browser, tetapi pemindaian ulang gagal. Tekan tombol periksa/coba lagi atau impor ulang file yang sama untuk memindai ulang.';
+        var message = imported.length ? imported.length + ' file(s) imported.' : (persistedNeedsRescan ? '' : 'No files were imported.');
+        if (errors.length) message += (message ? ' ' : '') + 'Failed: ' + errors.map(function(item) { return item.filename + ': ' + item.error; }).join('; ');
+        if (persistedNeedsRescan) message += (message ? ' ' : '') + 'File saved to browser storage, but rescan failed. Click Retry/Check Again or re-import the same file to rescan.';
         if (warnings.length) message += (message ? ' ' : '') + warnings.join('; ');
         var kind = persistedNeedsRescan || warnings.length ? 'warn' : errors.length ? 'error' : 'success';
         manualFeedback(message, kind); joinAnnounce(message);
         if (refreshed && joinState.plan && joinState.plan.canProceed) {
             joinShow('newgrf-failure-section', false);
-            var summary = 'Berhasil mengimpor ' + imported.length + ' file NewGRF lokal. ' + (joinState.plan.totalDownloadCount > 0 ? 'Tekan Unduh & Gabung untuk mengunduh ' + joinState.plan.totalDownloadCount + ' paket tersisa.' : 'Semua paket sudah siap.');
-            if (errors.length) summary += ' Gagal: ' + errors.map(function(item) { return item.filename + ': ' + item.error; }).join('; ');
+            var remaining = joinState.plan.totalDownloadCount || 0;
+            var summary = 'Successfully imported ' + imported.length + ' local NewGRF file(s). ' + (remaining > 0 ? 'Click Download & Join to download the remaining ' + remaining + ' package(s).' : 'All packages are ready.');
+            if (errors.length) summary += ' Failed: ' + errors.map(function(item) { return item.filename + ': ' + item.error; }).join('; ');
             if (persistedNeedsRescan || warnings.length) summary += ' ' + message;
             joinText('newgrf-import-success-text', summary); joinShow('newgrf-import-success-banner', true);
             var confirm = getEl('newgrf-confirm-btn'); if (!confirm.disabled) confirm.focus();
@@ -1447,13 +1449,13 @@
     function joinFailure(result) {
         joinState.phase = 'failed'; joinState.result = result;
         joinShow('newgrf-failure-section', true); joinShow('newgrf-progress-section', false); joinScrollTop();
-        joinText('newgrf-consent-note', result.stage === 'flush_failed' ? 'Gagal menyinkronkan ke penyimpanan browser. Periksa kuota atau izin penyimpanan lalu coba lagi.' : 'Sebagian atau seluruh paket gagal disiapkan. Periksa daftar kegagalan di atas lalu tekan Coba Lagi atau Impor Lokal.');
-        var failureMessages = { flush_failed: 'Gagal menyinkronkan paket NewGRF ke penyimpanan browser.', verification_failed: 'Satu atau beberapa NewGRF gagal verifikasi GRFID/MD5 setelah pemindaian ulang.', download_failed: (result.failedPackages || []).length + ' paket NewGRF gagal diunduh.', lookup_failed: 'Gagal memeriksa daftar paket NewGRF dari layanan konten.' };
-        joinText('newgrf-failure-summary', failureMessages[result.stage] || 'Sinkronisasi NewGRF gagal.');
-        joinText('newgrf-retry-btn', 'Coba Lagi');
+        joinText('newgrf-consent-note', result.stage === 'flush_failed' ? 'Failed to sync to browser storage. Check quota or storage permissions and try again.' : 'Some or all packages failed to prepare. Review the errors above, then click Retry or Import Local.');
+        var failureMessages = { flush_failed: 'Failed to sync NewGRF packages to browser storage.', verification_failed: 'One or more NewGRFs failed GRFID/MD5 verification after rescan.', download_failed: (result.failedPackages || []).length + ' NewGRF package(s) failed to download.', lookup_failed: 'Failed to check NewGRF packages from the content service.' };
+        joinText('newgrf-failure-summary', failureMessages[result.stage] || 'NewGRF synchronization failed.');
+        joinText('newgrf-retry-btn', 'Retry');
         var downloaded = result.downloadedPackages || [];
         joinShow('newgrf-preserved-note', result.stage !== 'flush_failed' && downloaded.length > 0);
-        joinText('newgrf-preserved-note', downloaded.length + ' paket yang telah diunduh tetap tersimpan.');
+        joinText('newgrf-preserved-note', downloaded.length + ' downloaded package(s) remain saved locally.');
         var list = getEl('newgrf-failed-list'); clearChildren(list);
         (result.failedPackages || []).forEach(function(item) {
             list.appendChild(makeEl('li', '', (item.name || 'GRF ' + item.grfid) + ' (' + item.grfid + ', ' + item.engine_md5 + '): ' + item.reason));
@@ -1461,8 +1463,8 @@
         getEl('newgrf-retry-btn').disabled = result.canRetry === false;
         getEl('newgrf-confirm-btn').disabled = true;
         getEl('newgrf-cancel-btn').disabled = false;
-        getEl('newgrf-cancel-btn').textContent = 'Batal';
-        joinAnnounce('Sinkronisasi NewGRF gagal.');
+        getEl('newgrf-cancel-btn').textContent = 'Cancel';
+        joinAnnounce('NewGRF synchronization failed.');
         refreshJoinScrollCue();
     }
     function renderJoinPlan(plan) {
@@ -1471,36 +1473,38 @@
         var manifest = plan.manifest || joinManifest || {}, items = plan.items || [];
         var summary = plan.classification && plan.classification.summary || {};
         var quota = plan.quota || {}, build = plan.buildCheck || {};
-        joinText('newgrf-room-meta', 'Ruang ' + (manifest.room_id || '') + ' · Generasi Dunia #' + (manifest.world_generation == null ? '?' : manifest.world_generation) + ' · Revisi Preset ' + (manifest.preset_revision == null ? '?' : manifest.preset_revision));
+        var gen = manifest.world_generation == null ? '?' : manifest.world_generation, rev = manifest.preset_revision == null ? '?' : manifest.preset_revision;
+        joinText('newgrf-room-meta', 'Server ' + (manifest.room_id || '') + ' · World Generation #' + gen + ' · Preset Revision ' + rev);
         joinShow('newgrf-build-mismatch-banner', plan.blockReason === 'build_mismatch');
-        joinText('newgrf-build-mismatch-text', 'Versi build tidak cocok: room membutuhkan ' + (build.expectedBuildId || '?') + ', build aktif ' + (build.actualBuildId || '?') + '.');
+        var expected = build.expectedBuildId || '?', actual = build.actualBuildId || '?';
+        joinText('newgrf-build-mismatch-text', 'Build version mismatch: server requires ' + expected + ', active build is ' + actual + '.');
         var link = getEl('newgrf-build-redirect-link');
         var redirect = build.redirectUrl;
         var safeRedirect = typeof redirect === 'string' && /^(https?:\/\/|\/(?!\/))/.test(redirect);
         link.hidden = !safeRedirect; if (safeRedirect) link.href = redirect;
         joinShow('newgrf-tab-lock-banner', plan.blockReason === 'tab_locked');
-        joinText('newgrf-tab-lock-text', 'Tab browser lain sedang memegang kunci penyimpanan. Muat ulang tab ini untuk mengunduh NewGRF.');
+        joinText('newgrf-tab-lock-text', 'Another browser tab holds the storage writer lock. Reload this tab to download NewGRFs.');
         joinShow('newgrf-quota-banner', quota.status === 'insufficient' || quota.status === 'unavailable');
         getEl('newgrf-quota-banner').className = 'newgrf-banner notice-box' + (quota.status === 'insufficient' ? ' notice-danger' : '');
         if (quota.status === 'insufficient') getEl('newgrf-quota-banner').setAttribute('role', 'alert'); else getEl('newgrf-quota-banner').removeAttribute('role');
-        joinText('newgrf-quota-text', quota.status === 'insufficient' ? 'Penyimpanan browser tidak mencukupi: kurang ' + formatBytes(quota.shortfallBytes) + '.' : 'Informasi kuota penyimpanan browser tidak tersedia; proses unduh tetap dapat dilanjutkan.');
-        joinText('newgrf-summary-packages', (plan.totalDownloadCount || 0) + ' perlu diunduh · ' + (summary.installed || 0) + ' terpasang · ' + (summary.manual_only || 0) + ' manual');
-        joinText('newgrf-summary-size', plan.totalDownloadBytes ? formatBytes(plan.totalDownloadBytes) : '0 B (tidak perlu mengunduh)');
-        joinText('newgrf-summary-storage', quota.status === 'unavailable' || quota.availableBytes == null ? 'Tidak tersedia' : formatBytes(quota.availableBytes) + ' tersedia dari ' + formatBytes(quota.quotaBytes) + ' (butuh ' + formatBytes(quota.requiredBytes) + ' termasuk cadangan simpanan)');
-        function sourceLabel(source) { return source === 'private' ? 'privat' : source === 'local' ? 'lokal' : source; }
+        joinText('newgrf-quota-text', quota.status === 'insufficient' ? 'Insufficient browser storage: short by ' + formatBytes(quota.shortfallBytes) + '.' : 'Browser storage quota information is unavailable; download can still proceed.');
+        joinText('newgrf-summary-packages', (plan.totalDownloadCount || 0) + ' to download · ' + (summary.installed || 0) + ' installed · ' + (summary.manual_only || 0) + ' manual');
+        joinText('newgrf-summary-size', plan.totalDownloadBytes ? formatBytes(plan.totalDownloadBytes) : 'No download required');
+        joinText('newgrf-summary-storage', quota.status === 'unavailable' || quota.availableBytes == null ? 'Unavailable' : formatBytes(quota.availableBytes) + ' available of ' + formatBytes(quota.quotaBytes) + ' (needs ' + formatBytes(quota.requiredBytes) + ' including save headroom)');
+        function sourceLabel(source) { return source === 'private' ? 'private' : source === 'local' ? 'local' : source === 'bananas' ? 'bananas' : source === 'redistributable' ? 'redistributable' : source; }
         var sources = []; items.forEach(function(item) { [sourceLabel(item.source), item.license_ref].forEach(function(v) { if (v && sources.indexOf(v) < 0) sources.push(v); }); });
-        joinText('newgrf-summary-sources', sources.join(' · ') || 'Tidak ada');
+        joinText('newgrf-summary-sources', sources.join(' · ') || 'None');
         joinText('newgrf-packages-count', '(' + items.length + ')');
-        joinShow('newgrf-scroll-hint', items.length > 3); joinText('newgrf-scroll-hint', 'Gulir daftar untuk melihat semua ' + items.length + ' paket');
+        joinShow('newgrf-scroll-hint', items.length > 3); joinText('newgrf-scroll-hint', 'Scroll list to view all ' + items.length + ' packages');
         var list = getEl('newgrf-package-list'); clearChildren(list);
-        if (!items.length) list.appendChild(makeEl('li', '', 'Tidak ada NewGRF yang diperlukan untuk ruang ini. Siap bergabung langsung.'));
-        var labels = { installed: 'Terpasang', missing: 'Perlu Unduh', different_version: 'Versi Berbeda', manual_only: 'Impor Manual', invalid_local: 'File Lokal Rusak' };
+        if (!items.length) list.appendChild(makeEl('li', '', 'No NewGRFs required for this server. Ready to join directly.'));
+        var labels = { installed: 'Installed', missing: 'Missing', different_version: 'Different Version', manual_only: 'Manual Import', invalid_local: 'Invalid Local File' };
         items.forEach(function(item) {
             var row = makeEl('li'); row.appendChild(makeEl('strong', '', item.name || 'GRF ' + item.grfid));
             var badge = makeEl('span', 'newgrf-badge', labels[item.status] || item.status); badge.dataset.status = item.status; row.appendChild(document.createTextNode(' ')); row.appendChild(badge);
             row.appendChild(makeEl('div', 'save-row-meta', 'GRFID ' + item.grfid + ' · MD5 ' + String(item.engine_md5 || '').slice(0, 8) + ' · ' + formatBytes(item.resolvedBytes == null ? (item.download_bytes || 0) : item.resolvedBytes) + ' · ' + (sourceLabel(item.source) || '') + ' · ' + (item.license_ref || '')));
-            if (item.status === 'different_version') row.appendChild(makeEl('div', 'save-row-meta', 'Versi lama tetap dipertahankan untuk save lain'));
-            if (item.status === 'manual_only') row.appendChild(makeEl('div', 'save-row-meta', 'Paket privat/lokal — tidak diunggah otomatis; impor .grf/.tar secara lokal'));
+            if (item.status === 'different_version') row.appendChild(makeEl('div', 'save-row-meta', 'Older version is preserved for other saves.'));
+            if (item.status === 'manual_only') row.appendChild(makeEl('div', 'save-row-meta', 'Private/local package — not uploaded automatically; import .grf/.tar locally.'));
             list.appendChild(row);
         });
         var deps = plan.dependencies || [], depList = getEl('newgrf-deps-list'); clearChildren(depList);
@@ -1509,20 +1513,20 @@
         joinShow('newgrf-generation-banner', false); joinShow('newgrf-failure-section', false); joinShow('newgrf-progress-section', false);
         if (plan.blockReason === 'manual_required' || plan.blockReason === 'lookup_failed') {
             joinShow('newgrf-failure-section', true);
-            joinText('newgrf-failure-summary', plan.blockReason === 'manual_required' ? 'Satu atau beberapa NewGRF yang diperlukan tidak dapat diunduh secara otomatis dan harus diimpor secara manual atau diperbaiki.' : 'Gagal memeriksa daftar paket NewGRF dari layanan konten.');
-            getEl('newgrf-retry-btn').disabled = plan.canRetry === false; joinText('newgrf-retry-btn', 'Periksa Ulang');
+            joinText('newgrf-failure-summary', plan.blockReason === 'manual_required' ? 'One or more required NewGRFs cannot be downloaded automatically and must be imported locally or fixed.' : 'Failed to check NewGRF packages from the content service.');
+            getEl('newgrf-retry-btn').disabled = plan.canRetry === false; joinText('newgrf-retry-btn', 'Check Again');
             clearChildren(getEl('newgrf-failed-list')); joinShow('newgrf-preserved-note', false);
         }
-        var notes = { build_mismatch: 'Versi build browser tidak cocok dengan room ini. Buka build yang sesuai untuk bergabung.', tab_locked: 'Tab browser lain sedang memegang kunci penyimpanan. Muat ulang tab untuk mengunduh NewGRF.', quota_insufficient: 'Ruang penyimpanan browser tidak mencukupi. Kosongkan cache atau ruang penyimpanan, lalu coba lagi.', manual_required: 'Beberapa NewGRF tidak dapat diunduh otomatis. Impor file .grf/.tar secara lokal sebelum bergabung.' };
-        joinText('newgrf-consent-note', notes[plan.blockReason] || (quota.status === 'insufficient' ? notes.quota_insufficient : plan.totalDownloadCount ? 'Dengan menekan Unduh & Gabung, paket NewGRF yang tercantum akan diunduh ke penyimpanan browser lokal sebelum masuk ke ruang.' : 'Semua paket NewGRF sudah siap. Tekan Gabung Ruang untuk langsung terhubung.'));
-        var confirm = getEl('newgrf-confirm-btn'); confirm.disabled = !plan.canProceed; confirm.textContent = plan.canProceed && !plan.totalDownloadCount ? 'Gabung Ruang' : 'Unduh & Gabung';
-        getEl('newgrf-cancel-btn').disabled = false; getEl('newgrf-cancel-btn').textContent = 'Batal';
+        var notes = { build_mismatch: 'Browser build version does not match this server. Open the matching build to join.', tab_locked: 'Another browser tab holds the storage writer lock. Reload this tab to download NewGRFs.', quota_insufficient: 'Browser storage is insufficient. Clear cache or free space, then try again.', manual_required: 'Some NewGRFs cannot be downloaded automatically. Import local .grf/.tar files before joining.' };
+        joinText('newgrf-consent-note', notes[plan.blockReason] || (quota.status === 'insufficient' ? notes.quota_insufficient : plan.totalDownloadCount ? 'By clicking Download & Join, the listed NewGRF packages will be downloaded into local browser storage before joining the server.' : 'All required NewGRF packages are ready. Click Join game to connect immediately.'));
+        var confirm = getEl('newgrf-confirm-btn'); confirm.disabled = !plan.canProceed; confirm.textContent = plan.canProceed && !plan.totalDownloadCount ? 'Join game' : 'Download & Join';
+        getEl('newgrf-cancel-btn').disabled = false; getEl('newgrf-cancel-btn').textContent = 'Cancel';
         refreshJoinScrollCue();
     }
     async function prepareJoin(token) {
         joinPrepareAbort = new AbortController();
         var prepareController = joinPrepareAbort;
-        joinText('newgrf-consent-note', 'Memeriksa daftar paket NewGRF dan ketersediaan ruang penyimpanan…');
+        joinText('newgrf-consent-note', 'Checking NewGRF package list and browser storage availability…');
         try {
             if (!window.openttdNewGRF || typeof window.openttdNewGRF.prepareRoomJoin !== 'function') throw new Error('NewGRF service is unavailable.');
             var plan = await window.openttdNewGRF.prepareRoomJoin(joinManifest, Object.assign({}, joinOptions, { signal: prepareController.signal }));
@@ -1538,9 +1542,9 @@
         manualImportRunning = false; needsRescanOnRetry = false; getEl('newgrf-manual-file-input').value = '';
         joinShow('newgrf-import-success-banner', false); joinText('newgrf-import-success-text', '');
         setManualOpen(false); manualFeedback('', ''); getEl('newgrf-manual-file-input').removeAttribute('aria-invalid'); joinShow('newgrf-manual-hint', false); updateManualControls();
-        var token = ++joinRun; dialog._openttdJoinSessionId = ++joinSessionId; dialog.showModal(); joinAnnounce('Dialog bergabung NewGRF dibuka.');
+        var token = ++joinRun; dialog._openttdJoinSessionId = ++joinSessionId; dialog.showModal(); joinAnnounce('NewGRF join dialog opened.');
         ['newgrf-build-mismatch-banner', 'newgrf-tab-lock-banner', 'newgrf-quota-banner', 'newgrf-generation-banner', 'newgrf-failure-section'].forEach(function(id) { joinShow(id, false); });
-        joinShow('newgrf-progress-section', true); joinText('newgrf-progress-label', 'Memeriksa paket NewGRF…'); getEl('newgrf-progress-bar').removeAttribute('value');
+        joinShow('newgrf-progress-section', true); joinText('newgrf-progress-label', 'Checking NewGRF packages…'); getEl('newgrf-progress-bar').removeAttribute('value');
         getEl('newgrf-confirm-btn').disabled = true; getEl('newgrf-cancel-btn').disabled = false;
         var promise = new Promise(function(resolve) { joinResolve = resolve; });
         refreshJoinScrollCue(); prepareJoin(token); return promise;
@@ -1550,31 +1554,31 @@
         joinShow('newgrf-import-success-banner', false); joinText('newgrf-import-success-text', '');
         var token = joinRun, plan = joinState.plan, lastStage = '';
         joinState.phase = 'executing'; joinAbort = new AbortController();
-        joinText('newgrf-consent-note', 'Proses unduh dan sinkronisasi sedang berjalan. Tekan Batal Unduh untuk membatalkan.');
+        joinText('newgrf-consent-note', 'Downloading and synchronizing packages. Click Cancel Download to abort.');
         joinShow('newgrf-progress-section', true); joinShow('newgrf-failure-section', false);
-        getEl('newgrf-confirm-btn').disabled = true; getEl('newgrf-cancel-btn').textContent = 'Batal Unduh';
-        joinAnnounce('Unduhan dimulai.'); refreshJoinScrollCue();
+        getEl('newgrf-confirm-btn').disabled = true; getEl('newgrf-cancel-btn').textContent = 'Cancel Download';
+        joinAnnounce('Download started.'); refreshJoinScrollCue();
         try {
             var options = Object.assign({}, joinOptions, { signal: joinAbort.signal, onProgress: function(progress) {
                 if (token !== joinRun) return;
                 joinState.progress = progress;
                 var bar = getEl('newgrf-progress-bar');
                 if (typeof progress.percent === 'number' && Number.isFinite(progress.percent)) bar.value = Math.max(0, Math.min(100, progress.percent)); else bar.removeAttribute('value');
-                joinText('newgrf-progress-label', progress.message || progress.stage || 'Memeriksa paket NewGRF…');
+                joinText('newgrf-progress-label', progress.message || progress.stage || 'Checking NewGRF packages…');
                 joinText('newgrf-progress-detail', (progress.currentPackage || '') + ' · ' + formatBytes(progress.bytesDownloaded || 0) + ' / ' + formatBytes(progress.totalBytes || 0) + ' · ' + (progress.filesCompleted || 0) + ' / ' + (progress.totalFiles || 0));
                 getEl('newgrf-cancel-btn').disabled = false;
-                if (progress.stage !== lastStage && /flush|rescan|verif/i.test(progress.stage || '')) joinAnnounce(progress.message || 'Tahap sinkronisasi dimulai.');
+                if (progress.stage !== lastStage && /flush|rescan|verif/i.test(progress.stage || '')) joinAnnounce(progress.message || 'Synchronization stage started.');
                 lastStage = progress.stage; refreshJoinScrollCue();
             } });
             var result = await window.openttdNewGRF.executeRoomJoin(plan, options);
             if (token !== joinRun) return;
             joinAbort = null; joinState.result = result;
-            if (result.ok) { getEl('newgrf-progress-bar').value = 100; joinAnnounce('Sinkronisasi NewGRF selesai.'); joinFinish('completed', result); }
-            else if (result.cancelled) { joinAnnounce('Sinkronisasi NewGRF dibatalkan.'); joinFinish('cancelled', result); }
+            if (result.ok) { getEl('newgrf-progress-bar').value = 100; joinAnnounce('NewGRF synchronization complete.'); joinFinish('completed', result); }
+            else if (result.cancelled) { joinAnnounce('NewGRF synchronization cancelled.'); joinFinish('cancelled', result); }
             else if (result.stage === 'world_generation_changed') {
-                joinState.phase = 'changed'; joinShow('newgrf-generation-banner', true); joinText('newgrf-generation-text', 'Generasi dunia berubah: #' + result.previousGeneration + ' → #' + result.currentGeneration + '.');
-                joinShow('newgrf-progress-section', false); joinScrollTop(); joinText('newgrf-consent-note', 'Preset room berubah saat mengunduh. Tinjau perubahan preset sebelum melanjutkan.');
-                getEl('newgrf-cancel-btn').disabled = false; getEl('newgrf-cancel-btn').textContent = 'Batal'; joinAnnounce('Generasi dunia berubah. Tinjau preset baru.'); refreshJoinScrollCue();
+                joinState.phase = 'changed'; joinShow('newgrf-generation-banner', true); joinText('newgrf-generation-text', 'World generation changed: #' + result.previousGeneration + ' → #' + result.currentGeneration + '.');
+                joinShow('newgrf-progress-section', false); joinScrollTop(); joinText('newgrf-consent-note', 'Server preset changed during download. Review the updated preset before continuing.');
+                getEl('newgrf-cancel-btn').disabled = false; getEl('newgrf-cancel-btn').textContent = 'Cancel'; joinAnnounce('World generation changed. Review the updated preset.'); refreshJoinScrollCue();
             } else joinFailure(result);
         } catch (err) { if (token === joinRun) { joinAbort = null; joinFailure({ stage: 'failed', error: String(err.message || err), failedPackages: [] }); } }
     }
@@ -1583,8 +1587,8 @@
         if (joinState.phase === 'executing' || joinState.phase === 'cancelling') {
             if (joinState.phase === 'cancelling') return;
             joinState.phase = 'cancelling'; joinCancelWork();
-            joinText('newgrf-consent-note', 'Membatalkan unduhan dan membersihkan berkas sementara…');
-            getEl('newgrf-cancel-btn').disabled = true; getEl('newgrf-cancel-btn').textContent = 'Membatalkan…'; return;
+            joinText('newgrf-consent-note', 'Cancelling download and cleaning up temporary files…');
+            getEl('newgrf-cancel-btn').disabled = true; getEl('newgrf-cancel-btn').textContent = 'Cancelling…'; return;
         }
         joinFinish('cancelled', joinState.result);
     }
@@ -1601,7 +1605,7 @@
         getEl('newgrf-confirm-btn').addEventListener('click', confirmNewGrfJoin);
         getEl('newgrf-review-updated-btn').addEventListener('click', function() { if (joinState.result && joinState.result.latestPlan) { joinManifest = joinState.result.latestPlan.manifest || joinState.result.latestManifest || joinManifest; renderJoinPlan(joinState.result.latestPlan); } });
         getEl('newgrf-retry-btn').addEventListener('click', async function() { if (manualImportRunning || (joinState.phase !== 'failed' && joinState.phase !== 'consent')) return; joinState.phase = 'preparing'; getEl('newgrf-retry-btn').disabled = true; var token = joinRun; if (needsRescanOnRetry && window.openttdNewGRF && typeof window.openttdNewGRF.rescanNewGRFs === 'function') { try { await window.openttdNewGRF.rescanNewGRFs(); if (token === joinRun) needsRescanOnRetry = false; } catch (_err) {} } if (token === joinRun) await prepareJoin(token); });
-        getEl('newgrf-manual-import-btn').addEventListener('click', function() { var section = getEl('newgrf-manual-import-section'); var opening = section ? section.hidden : true; var failed = joinState.result && joinState.result.failedPackages || []; if (opening) window.dispatchEvent(new CustomEvent('openttd:request-manual-newgrf-import', { detail: { manifest: joinManifest, failedPackages: failed } })); setManualOpen(opening); if (opening) { joinShow('newgrf-manual-hint', true); joinText('newgrf-manual-hint', 'Impor file .grf atau .tar secara lokal, lalu coba lagi.'); updateManualControls(); getEl('newgrf-manual-file-input').focus(); } refreshJoinScrollCue(); });
+        getEl('newgrf-manual-import-btn').addEventListener('click', function() { var section = getEl('newgrf-manual-import-section'); var opening = section ? section.hidden : true; var failed = joinState.result && joinState.result.failedPackages || []; if (opening) window.dispatchEvent(new CustomEvent('openttd:request-manual-newgrf-import', { detail: { manifest: joinManifest, failedPackages: failed } })); setManualOpen(opening); if (opening) { joinShow('newgrf-manual-hint', true); joinText('newgrf-manual-hint', 'Import .grf or .tar files locally, then try again.'); updateManualControls(); getEl('newgrf-manual-file-input').focus(); } refreshJoinScrollCue(); });
         getEl('newgrf-manual-import-form').addEventListener('submit', handleManualNewGrfImport);
         getEl('newgrf-manual-file-input').addEventListener('change', function() { this.removeAttribute('aria-invalid'); });
     }
@@ -1763,7 +1767,7 @@
         var lobbyLink = getEl('lobby-return-link');
         if (lobbyLink && currentLocation && (String(currentLocation.pathname || '').indexOf('/builds/') === 0 || launchRoomId)) {
             lobbyLink.hidden = false;
-            lobbyLink.textContent = 'Lobi';
+            lobbyLink.textContent = 'Servers';
         }
         if (launchRoomId) startLobbyRoomJoin(launchRoomId);
     }

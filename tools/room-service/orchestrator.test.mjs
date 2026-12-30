@@ -451,7 +451,7 @@ test('maxRunningRooms rejects a new room with a coded 429 while the cap is occup
     await fixture.orchestrator.startRoom(fixture.room.room_id);
     await assert.rejects(fixture.orchestrator.startRoom(second.room_id), (error) => error.code === 'MAX_RUNNING_ROOMS' && error.statusCode === 429);
     assert.equal(fixture.store.getRoomInternal(second.room_id).status, 'error');
-    assert.match(fixture.store.getRoomInternal(second.room_id).last_error, /Kapasitas ruang aktif server sedang penuh/);
+    assert.match(fixture.store.getRoomInternal(second.room_id).last_error, /Active server capacity reached\. Please try again later\./);
 });
 
 test('deleted rooms reject start and wake without spawning a process', async (t) => {

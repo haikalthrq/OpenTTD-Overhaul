@@ -457,7 +457,7 @@ test('public room errors are scrubbed while internal room errors remain availabl
     const internal = ctx.store.getRoomInternal(roomId);
     assert.equal(internal.last_error, rawError);
     const publicView = ctx.store.toPublicRoomView(internal, { viewerUser: owner.user });
-    assert.equal(publicView.last_error, 'Terjadi gangguan internal server ruang. Hubungi pengelola ruang.');
+    assert.equal(publicView.last_error, 'Internal server error. Please contact the server administrator.');
     assert.equal((await (await fetch(`${ctx.baseUrl}/api/rooms/${roomId}`, { headers: { Authorization: `Bearer ${owner.token}` } })).json()).room.last_error, publicView.last_error);
     assert.equal(sanitizePublicError(null), null);
     assert.equal(sanitizePublicError('ordinary failure'), 'ordinary failure');

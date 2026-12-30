@@ -701,7 +701,7 @@ export function createRoomOrchestrator(options = {}) {
         if (runtime.status === 'ready' && runtime.child && !runtime.exitSeen && liveTargets.has(roomId)) return runtimeInfo(room, runtime);
         if (!liveProcesses.has(roomId) && !startReservations.has(roomId) && liveProcesses.size + startReservations.size >= maxRunningRooms) {
             if (room.status === 'creating') {
-                store.updateRoomState(room.room_id, { status: 'error', last_error: 'Kapasitas ruang aktif server sedang penuh. Coba lagi nanti.' });
+                store.updateRoomState(room.room_id, { status: 'error', last_error: 'Active server capacity reached. Please try again later.' });
             }
             const error = new Error('The maximum number of running rooms has been reached.');
             error.code = 'MAX_RUNNING_ROOMS';

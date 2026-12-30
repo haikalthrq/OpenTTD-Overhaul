@@ -26,10 +26,10 @@ export function buildClientLaunchUrl(buildId, roomId) {
   return `/builds/${encodeURIComponent(buildId)}/openttd.html#room=${encodeURIComponent(roomId)}`;
 }
 
-export function formatBytesId(bytes) {
+export function formatBytesEn(bytes) {
   const value = Number(bytes);
   if (!Number.isFinite(value) || value <= 0) return '0 B';
-  if (value < 1024) return `${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(Math.round(value))} B`;
+  if (value < 1024) return `${Math.round(value)} B`;
   const units = ['KiB', 'MiB', 'GiB', 'TiB'];
   let size = value;
   let unitIndex = -1;
@@ -37,30 +37,30 @@ export function formatBytesId(bytes) {
     size /= 1024;
     unitIndex += 1;
   } while (size >= 1024 && unitIndex < units.length - 1);
-  return `${new Intl.NumberFormat('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(size)} ${units[unitIndex]}`;
+  return `${size.toFixed(1)} ${units[unitIndex]}`;
 }
 
 export function getStatusPresentation(status) {
   const presentations = {
-    creating: { label: 'Membuat…', tone: 'warning' },
-    starting: { label: 'Menyiapkan…', tone: 'warning' },
-    ready: { label: 'Siap', tone: 'success' },
-    saving: { label: 'Menyimpan…', tone: 'warning' },
-    sleeping: { label: 'Tidur', tone: 'neutral' },
-    error: { label: 'Bermasalah', tone: 'danger' },
-    stopped: { label: 'Dihentikan', tone: 'neutral' },
+    creating: { label: 'Creating…', tone: 'starting' },
+    starting: { label: 'Starting…', tone: 'starting' },
+    ready: { label: 'Online', tone: 'ready' },
+    saving: { label: 'Saving…', tone: 'starting' },
+    sleeping: { label: 'Sleeping', tone: 'sleeping' },
+    error: { label: 'Offline', tone: 'error' },
+    stopped: { label: 'Stopped', tone: 'error' },
   };
-  return presentations[status] || { label: 'Status tidak diketahui', tone: 'neutral' };
+  return presentations[status] || { label: 'Unknown', tone: 'error' };
 }
 
 export function getRoleLabel(role) {
-  const labels = { room_owner: 'Pemilik', owner: 'Pemilik', server_admin: 'Admin Server', player: 'Pemain', spectator: 'Penonton' };
-  return labels[role] || 'Pengunjung';
+  const labels = { room_owner: 'Server owner', owner: 'Server owner', server_admin: 'Server admin', player: 'Player', spectator: 'Spectator' };
+  return labels[role] || 'Guest';
 }
 
 export function getLandscapeLabel(landscape) {
-  const labels = { temperate: 'Sedang', arctic: 'Sub-Arktik', tropic: 'Sub-Tropis', toyland: 'Dunia Mainan' };
-  return labels[landscape] || landscape || 'Tidak diketahui';
+  const labels = { temperate: 'Temperate', arctic: 'Sub-Arctic', tropic: 'Sub-Tropical', toyland: 'Toyland' };
+  return labels[landscape] || (landscape ? String(landscape) : 'Unknown');
 }
 
 export function createIdempotencyKey() {
@@ -73,7 +73,7 @@ export function createIdempotencyKey() {
     secureCrypto.getRandomValues(bytes);
     return `idem_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
   }
-  throw new Error('Sumber acak kriptografis tidak tersedia.');
+  throw new Error('A cryptographic random source is unavailable.');
 }
 
 function element(tag, className, text) {
@@ -100,30 +100,38 @@ function initLobby() {
   const createForm = byId('create-room-form');
   const submitCreateButton = byId('btn-submit-create-room');
   const formError = byId('create-room-error');
-  const roomsGrid = byId('rooms-grid');
+  const roomsBody = byId('rooms-tbody');
   const roomsEmpty = byId('rooms-empty');
   const roomsCount = byId('rooms-count');
-  const invitePanel = byId('invite-panel');
-  const inviteError = byId('invite-error');
+  const manualInviteBar = byId('manual-invite-bar');
+  const manualInviteToggle = byId('btn-toggle-manual-invite');
   const createdInviteCallout = byId('created-invite-callout');
-  const manualInviteDetails = byId('manual-invite-details');
   const presetSelect = byId('room-preset-select');
   const presetPreview = byId('preset-preview-box');
+  let submittingCreate = false;
+
   let currentUser = null;
   let sessionToken = null;
-  let config = { default_build_id: 'phase-d-clean', build_launch_path: '/builds/phase-d-clean/openttd.html', ws_path_prefix: '' };
+  let config = { default_build_id: 'phase-e-clean', build_launch_path: '/builds/phase-e-clean/openttd.html', ws_path_prefix: '' };
   let presets = [];
   let allRooms = [];
-  let activeFilter = 'all';
+  let selectedRoomId = null;
+  let invitedRoom = null;
   let activeInvite = null;
   let createdInvite = null;
   let pendingIdempotencyKey = null;
+  let sortKey = 'name';
+  let sortDir = 'asc';
+  let filterQuery = '';
+  let activeScope = 'all';
+  let pollTimer = null;
+  let roomsLoading = false;
+  let roomsRefreshQueued = false;
+  let queuedSelectRoomId = null;
   let invitePointerStartedOutside = false;
   let dirtyControls = new WeakSet();
 
-  const announce = (message) => {
-    if (announcer) announcer.textContent = message || '';
-  };
+  const announce = (message) => { announcer.textContent = message || ''; };
   const showFeedback = (message, tone = 'info') => {
     feedback.textContent = message;
     feedback.dataset.tone = tone;
@@ -132,6 +140,7 @@ function initLobby() {
   };
   const clearFeedback = () => { feedback.hidden = true; feedback.textContent = ''; };
   const authHeaders = () => sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
+
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
@@ -139,7 +148,7 @@ function initLobby() {
     const response = await fetch(path, { ...options, headers });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const message = typeof data.error === 'string' ? data.error : (data.error?.message || data.message || `Permintaan gagal (${response.status}).`);
+      const message = typeof data.error === 'string' ? data.error : (data.error?.message || data.message || `Request failed (${response.status}).`);
       const error = new Error(message);
       error.status = response.status;
       error.details = data.error?.details || data.details;
@@ -147,20 +156,22 @@ function initLobby() {
     }
     return data;
   }
+
   function updateSessionUi() {
     if (currentUser) {
-      sessionChip.textContent = `Masuk sebagai ${currentUser.display_name}`;
+      sessionChip.textContent = `Signed in: ${currentUser.display_name}`;
+      sessionChip.hidden = false;
       sessionChip.classList.add('is-active');
       playerNameInput.value = currentUser.display_name;
       sessionForm.hidden = true;
       editNameButton.hidden = false;
-      sessionSaveButton.textContent = 'Simpan Nama';
+      sessionSaveButton.textContent = 'Save';
     } else {
-      sessionChip.textContent = 'Belum masuk';
+      sessionChip.hidden = true;
       sessionChip.classList.remove('is-active');
       sessionForm.hidden = false;
       editNameButton.hidden = true;
-      sessionSaveButton.textContent = 'Simpan Nama';
+      sessionSaveButton.textContent = 'Save';
     }
   }
   function saveSession(user, token) {
@@ -187,24 +198,24 @@ function initLobby() {
       saveSession(result.user, saved.token);
     } catch (error) {
       clearSession();
-      if (error.status !== 401) showFeedback(`Sesi tidak dapat diperiksa: ${error.message}`, 'error');
+      if (error.status !== 401) showFeedback(`Could not check session: ${error.message}`, 'error');
     }
   }
   async function createSession(displayName) {
     const name = displayName.trim();
-    if (!name) {
+    if (name.length < 2 || name.length > 32) {
       playerNameInput.focus();
       playerNameInput.setAttribute('aria-invalid', 'true');
-      showFeedback('Isi nama pemain terlebih dahulu untuk masuk ke lobby.', 'error');
+      showFeedback('Enter a player name between 2 and 32 characters.', 'error');
       return false;
     }
     try {
       const result = await api('/api/auth/session', { method: 'POST', auth: false, body: JSON.stringify({ display_name: name }) });
       saveSession(result.user, result.token);
-      showFeedback(`Sesi pemain ${result.user.display_name} siap.`, 'success');
+      showFeedback(`Player session ready for ${result.user.display_name}.`, 'success');
       return true;
     } catch (error) {
-      showFeedback(`Gagal membuat sesi: ${error.message}`, 'error');
+      showFeedback(`Could not create player session: ${error.message}`, 'error');
       return false;
     }
   }
@@ -223,6 +234,7 @@ function initLobby() {
       if (visible) ids.add(errorId); else ids.delete(errorId);
       if (ids.size) control.setAttribute('aria-describedby', [...ids].join(' '));
       else control.removeAttribute('aria-describedby');
+      byId(errorId).hidden = !visible;
     }
   }
   function validateControl(control, interacted = true) {
@@ -230,15 +242,13 @@ function initLobby() {
     setErrorState(control, invalid);
     return !invalid;
   }
+  const validatedControls = [...createForm.querySelectorAll('input:not([type="radio"]), select')];
   function resetControlValidation() {
     dirtyControls = new WeakSet();
     for (const control of validatedControls) setErrorState(control, false);
   }
-  const validatedControls = [...createForm.querySelectorAll('input:not([type="radio"]), select')];
   for (const control of validatedControls) {
-    control.addEventListener('blur', () => {
-      if (dirtyControls.has(control)) validateControl(control);
-    });
+    control.addEventListener('blur', () => { if (dirtyControls.has(control)) validateControl(control); });
     control.addEventListener('input', () => {
       dirtyControls.add(control);
       validateControl(control);
@@ -252,40 +262,35 @@ function initLobby() {
     });
   }
   createForm.addEventListener('reset', () => {
-    queueMicrotask(() => {
-      resetControlValidation();
-      formError.hidden = true;
-      pendingIdempotencyKey = null;
-    });
+    queueMicrotask(() => { resetControlValidation(); formError.hidden = true; pendingIdempotencyKey = null; });
   });
 
+  function syncCreateSubmitState() {
+    const selectedPreset = presets.find((preset) => preset.id === presetSelect.value);
+    submitCreateButton.disabled = submittingCreate || selectedPreset?.available === false;
+  }
   function renderPresetPreview(preset) {
+    syncCreateSubmitState();
     presetPreview.replaceChildren();
     if (!preset) {
-      presetPreview.append(element('p', '', 'Pilih preset untuk melihat unduhan dan referensi lisensi.'));
+      presetPreview.append(element('p', '', 'Select a preset to view downloads and license references.'));
       return;
     }
-    if (preset.available === false) {
-      presetPreview.append(element('p', 'preset-unavailable', 'Belum tersedia di server — preset ini hanya dapat ditinjau saat ini.'));
-    }
+    if (preset.available === false) presetPreview.append(element('p', 'preset-unavailable', 'Unavailable on this server. This preset is shown for reference only.'));
     const newgrfs = Array.isArray(preset.newgrfs) ? preset.newgrfs : [];
     const summary = element('p');
-    summary.append(element('strong', '', `${newgrfs.length} NewGRF`), document.createTextNode(` · ${formatBytesId(preset.total_download_bytes)} total unduhan`));
+    summary.append(element('strong', '', `${newgrfs.length} NewGRF`), document.createTextNode(` · ${formatBytesEn(preset.total_download_bytes)} total download`));
     presetPreview.append(summary);
-    const newgrfLabels = newgrfs.map((item) => {
-      if (typeof item === 'string') return item;
-      if (!item || typeof item !== 'object') return '';
-      const licenseRef = item.license_ref || item.license || item.license_id;
-      if (item.name && licenseRef) return `${item.name} — ${licenseRef}`;
-      return item.name || licenseRef || '';
-    }).filter(Boolean);
     const list = element('ul');
-    if (!newgrfs.length) {
-      list.append(element('li', '', 'Tanpa paket NewGRF tambahan — langsung bergabung tanpa unduhan.'));
-    } else if (newgrfLabels.length) {
-      for (const label of newgrfLabels) list.append(element('li', '', String(label)));
-    } else {
-      list.append(element('li', '', 'Referensi lisensi tidak dicantumkan oleh preset.'));
+    if (!newgrfs.length) list.append(element('li', '', 'No additional NewGRF packages.'));
+    else {
+      for (const item of newgrfs) {
+        if (typeof item === 'string') { list.append(element('li', '', item)); continue; }
+        if (!item || typeof item !== 'object') continue;
+        const license = item.license_ref || item.license || item.license_id;
+        const label = item.name && license ? `${item.name} — ${license}` : (item.name || license || 'NewGRF license reference unavailable');
+        list.append(element('li', '', label));
+      }
     }
     presetPreview.append(list);
   }
@@ -299,8 +304,7 @@ function initLobby() {
         const width = typeof item === 'number' ? item : Number(item.width || item.size || item.value);
         const height = typeof item === 'object' && item ? Number(item.height || width) : width;
         if (!Number.isFinite(width) || !Number.isFinite(height)) continue;
-        const option = element('option', '', `${width}×${height}`);
-        option.value = String(width);
+        const option = new Option(`${width}x${height}`, String(width));
         option.dataset.height = String(height);
         select.append(option);
       }
@@ -312,9 +316,10 @@ function initLobby() {
       select.replaceChildren();
       for (const landscape of limits.landscapes) {
         const value = typeof landscape === 'string' ? landscape : landscape.id || landscape.value || landscape.name;
-        const knownLandscape = ['temperate', 'arctic', 'tropic', 'toyland'].includes(value);
-        const label = knownLandscape ? getLandscapeLabel(value) : (typeof landscape === 'string' ? landscape : landscape.label || landscape.name || value);
         if (!value) continue;
+        const label = ['temperate', 'arctic', 'tropic', 'toyland'].includes(value)
+          ? getLandscapeLabel(value)
+          : (typeof landscape === 'string' ? landscape : landscape.label || landscape.name || value);
         select.append(new Option(label, value));
       }
       if ([...select.options].some((option) => option.value === previous)) select.value = previous;
@@ -329,24 +334,25 @@ function initLobby() {
     const [configResult, presetResult] = await Promise.allSettled([api('/api/config', { auth: false }), api('/api/presets', { auth: false })]);
     if (configResult.status === 'fulfilled') {
       config = configResult.value;
-      const soloPath = config.build_launch_path || `/builds/${encodeURIComponent(config.default_build_id)}/openttd.html`;
-      byId('btn-solo-offline').href = soloPath;
+      byId('btn-solo-offline').href = config.build_launch_path || `/builds/${encodeURIComponent(config.default_build_id)}/openttd.html`;
       byId('third-party-notices-link').href = `/builds/${encodeURIComponent(config.default_build_id)}/THIRD_PARTY_NOTICES.txt`;
     }
     if (presetResult.status === 'fulfilled') {
       presets = presetResult.value.presets || [];
       normalizePresetLimits(presetResult.value);
       presetSelect.replaceChildren();
-      if (!presets.length) presetSelect.append(new Option('Tidak ada preset tersedia', ''));
+      if (!presets.length) presetSelect.append(new Option('No presets available', ''));
       for (const preset of presets) {
-        const unavailable = preset.available === false ? ' (Belum tersedia di server)' : '';
-        presetSelect.append(new Option(`${preset.name}${unavailable}`, preset.id));
+        const suffix = preset.available === false ? ' (Unavailable on server)' : '';
+        presetSelect.append(new Option(`${preset.name}${suffix}`, preset.id));
       }
       renderPresetPreview(presets.find((preset) => preset.id === presetSelect.value));
+      syncCreateSubmitState();
     } else {
-      presetSelect.replaceChildren(new Option('Preset tidak dapat dimuat', ''));
+      presetSelect.replaceChildren(new Option('Could not load presets', ''));
       renderPresetPreview(null);
-      showFeedback(`Preset tidak dapat dimuat: ${presetResult.reason.message}`, 'error');
+      syncCreateSubmitState();
+      showFeedback(`Could not load presets: ${presetResult.reason.message}`, 'error');
     }
   }
   presetSelect.addEventListener('change', () => {
@@ -354,172 +360,321 @@ function initLobby() {
     pendingIdempotencyKey = null;
   });
 
-  const statusBadge = (status) => {
-    const presentation = getStatusPresentation(status);
-    const badge = element('span', 'status-badge', presentation.label);
-    badge.dataset.tone = presentation.tone;
-    return badge;
-  };
-  function addFact(list, label, value) {
-    const item = element('div');
-    item.append(element('dt', '', label), element('dd', '', value));
-    list.append(item);
+  function roomMapLabel(room) { return `${room.map_width}x${room.map_height}`; }
+  function ownsRoom(room) {
+    return Boolean(currentUser && (room.owner_id === currentUser.user_id || ['room_owner', 'owner', 'server_admin'].includes(room.viewer_role)));
   }
-  function roomMapLabel(room) { return `${room.map_width}×${room.map_height}`; }
-  function ownsRoom(room) { return Boolean(currentUser && (room.owner_id === currentUser.user_id || ['room_owner', 'owner', 'server_admin'].includes(room.viewer_role))); }
-  function buildRoomCard(room) {
-    const card = element('article', 'room-card');
-    const top = element('div', 'room-card-top');
-    const titleGroup = element('div');
-    titleGroup.append(element('h3', '', room.name), element('p', 'room-visibility', room.visibility === 'private' ? 'Ruang privat' : 'Ruang publik'));
-    top.append(titleGroup, statusBadge(room.status));
-    const facts = element('dl', 'room-facts');
-    addFact(facts, 'Peta', roomMapLabel(room));
-    addFact(facts, 'Pemain', `${Number(room.clients_on || 0)} / ${room.max_players}`);
-    addFact(facts, 'Iklim', getLandscapeLabel(room.landscape));
-    addFact(facts, 'Peran', getRoleLabel(room.viewer_role));
-    const actions = element('div', 'card-actions');
-    const join = element('button', 'btn btn-primary', room.status === 'sleeping' ? 'Bangunkan Ruang' : 'Gabung Ruang');
-    join.type = 'button';
-    join.dataset.action = room.status === 'sleeping' ? 'wake' : 'join';
-    join.dataset.roomId = room.room_id;
-    actions.append(join);
-    card.append(top, facts, actions);
-    if (ownsRoom(room)) {
-      const adminBar = element('section', 'room-admin-bar');
-      adminBar.setAttribute('aria-label', 'Kelola Ruang');
-      adminBar.append(element('h4', 'room-admin-heading', 'Kelola Ruang'));
-      const adminActions = element('div', 'room-admin-actions');
-      if (room.status !== 'sleeping') {
-        const sleep = element('button', 'btn btn-warning', 'Nonaktifkan Sementara');
-        sleep.type = 'button'; sleep.dataset.action = 'sleep'; sleep.dataset.roomId = room.room_id; adminActions.append(sleep);
-      }
-      if (room.visibility === 'private') {
-        const rotate = element('button', 'btn btn-secondary', 'Buat Tautan Baru');
-        rotate.type = 'button'; rotate.dataset.action = 'rotate'; rotate.dataset.roomId = room.room_id; adminActions.append(rotate);
-        if (room.has_active_invite) {
-          const revoke = element('button', 'btn btn-danger', 'Cabut Undangan');
-          revoke.type = 'button'; revoke.title = 'Pemain yang telah diundang kehilangan akses segera.'; revoke.dataset.action = 'revoke'; revoke.dataset.roomId = room.room_id; adminActions.append(revoke);
-        }
-      }
-      adminBar.append(adminActions);
-      card.append(adminBar);
+  function roomById(roomId) {
+    if (invitedRoom?.room_id === roomId) return invitedRoom;
+    if (createdInvite?.room?.room_id === roomId && !allRooms.some((room) => room.room_id === roomId)) return createdInvite.room;
+    return allRooms.find((room) => room.room_id === roomId) || null;
+  }
+  function visibleRooms() {
+    let rooms = [...allRooms];
+    if (invitedRoom && !rooms.some((room) => room.room_id === invitedRoom.room_id)) rooms.unshift(invitedRoom);
+    if (activeScope === 'public') rooms = rooms.filter((room) => room.visibility === 'public');
+    if (activeScope === 'mine') rooms = rooms.filter(ownsRoom);
+    const query = filterQuery.trim().toLocaleLowerCase();
+    if (query) rooms = rooms.filter((room) => {
+      const preset = presets.find((item) => item.id === room.preset_id);
+      return `${room.name} ${preset?.name || room.preset_id}`.toLocaleLowerCase().includes(query);
+    });
+    const direction = sortDir === 'asc' ? 1 : -1;
+    rooms.sort((left, right) => {
+      const leftIsInvite = invitedRoom?.room_id === left.room_id;
+      const rightIsInvite = invitedRoom?.room_id === right.room_id;
+      if (leftIsInvite !== rightIsInvite) return leftIsInvite ? -1 : 1;
+      let comparison = 0;
+      if (sortKey === 'name') comparison = String(left.name).localeCompare(String(right.name));
+      else if (sortKey === 'clients') comparison = Number(left.clients_on || 0) - Number(right.clients_on || 0);
+      else if (sortKey === 'map') comparison = Number(left.map_width) * Number(left.map_height) - Number(right.map_width) * Number(right.map_height);
+      else if (sortKey === 'landscape') comparison = getLandscapeLabel(left.landscape).localeCompare(getLandscapeLabel(right.landscape));
+      else if (sortKey === 'status') comparison = getStatusPresentation(left.status).label.localeCompare(getStatusPresentation(right.status).label);
+      return comparison * direction;
+    });
+    return rooms;
+  }
+  function setSortHeaderState() {
+    for (const button of document.querySelectorAll('[data-sort]')) {
+      const th = button.closest('th');
+      th.setAttribute('aria-sort', button.dataset.sort === sortKey ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
     }
-    return card;
   }
-  function filteredRooms() {
-    if (activeFilter === 'public') return allRooms.filter((room) => room.visibility === 'public');
-    if (activeFilter === 'mine') return allRooms.filter(ownsRoom);
-    return allRooms;
+  function makeStatusBadge(status) {
+    const view = getStatusPresentation(status);
+    const badge = element('span', 'status-badge', view.label);
+    badge.dataset.tone = view.tone;
+    return badge;
   }
-  function renderRooms() {
-    const rooms = filteredRooms();
-    roomsGrid.replaceChildren(...rooms.map(buildRoomCard));
-    roomsCount.textContent = `${rooms.length} ruang`;
-    roomsEmpty.hidden = rooms.length > 0;
+  function renderRows() {
+    const focusedRoomId = document.activeElement?.closest?.('#rooms-tbody tr[data-room-id]')?.dataset?.roomId || null;
+    const rooms = visibleRooms();
+    if (selectedRoomId && !rooms.some((room) => room.room_id === selectedRoomId)) selectedRoomId = rooms[0]?.room_id || null;
+    const rows = rooms.map((room) => {
+      const row = element('tr', 'server-row');
+      row.tabIndex = 0;
+      row.dataset.roomId = room.room_id;
+      row.setAttribute('aria-selected', String(room.room_id === selectedRoomId));
+      const name = element('td', 'server-name', room.name);
+      if (invitedRoom?.room_id === room.room_id) name.append(element('span', 'invite-mark', ' (Invite)'));
+      const clients = element('td', 'numeric-cell', `${Number(room.clients_on || 0)} / ${room.max_players}`);
+      const map = element('td', 'numeric-cell', roomMapLabel(room));
+      const landscape = element('td', '', getLandscapeLabel(room.landscape));
+      const status = element('td', 'status-cell');
+      status.append(makeStatusBadge(room.status));
+      row.append(name, clients, map, landscape, status);
+      return row;
+    });
+    roomsBody.replaceChildren(...rows);
+    if (focusedRoomId) {
+      const focusTarget = roomsBody.querySelector(`[data-room-id="${CSS.escape(focusedRoomId)}"]`)
+        || roomsBody.querySelector(`[data-room-id="${CSS.escape(selectedRoomId || '')}"]`);
+      focusTarget?.focus({ preventScroll: true });
+    }
+    roomsCount.textContent = `${rooms.length} ${rooms.length === 1 ? 'server' : 'servers'}`;
+    roomsEmpty.hidden = rooms.length !== 0;
+    setSortHeaderState();
+    renderDetail();
   }
-  async function loadRooms() {
-    const refreshButton = byId('btn-refresh-rooms');
-    refreshButton.disabled = true;
+  function selectedRoom() { return selectedRoomId ? roomById(selectedRoomId) : null; }
+  function selectedInviteToken(room) {
+    if (!room) return null;
+    if (activeInvite?.roomId === room.room_id) return activeInvite.inviteToken;
+    if (createdInvite?.roomId === room.room_id) return createdInvite.inviteToken;
+    return null;
+  }
+  function renderDetail() {
+    const room = selectedRoom();
+    const empty = byId('detail-empty');
+    const content = byId('detail-content');
+    const badge = byId('detail-status-badge');
+    const joinButton = byId('btn-join-selected');
+    const refreshButton = byId('btn-refresh-selected');
+    const adminPanel = byId('detail-admin-panel');
+    if (!room) {
+      empty.hidden = false;
+      content.hidden = true;
+      badge.hidden = true;
+      joinButton.disabled = true;
+      joinButton.textContent = 'Join game';
+      refreshButton.disabled = true;
+      adminPanel.hidden = true;
+      byId('btn-dismiss-invite').hidden = true;
+      return;
+    }
+    empty.hidden = true;
+    content.hidden = false;
+    badge.hidden = false;
+    const presentation = getStatusPresentation(room.status);
+    badge.textContent = presentation.label;
+    badge.dataset.tone = presentation.tone;
+    byId('detail-room-name').textContent = room.name;
+    const isInvite = invitedRoom?.room_id === room.room_id;
+    byId('detail-invite-badge').hidden = !isInvite;
+    byId('btn-dismiss-invite').hidden = !isInvite;
+    byId('detail-visibility').textContent = room.visibility === 'private' ? 'Invite-only' : 'Public';
+    byId('detail-clients').textContent = `${Number(room.clients_on || 0)} / ${room.max_players}`;
+    byId('detail-map').textContent = roomMapLabel(room);
+    byId('detail-landscape').textContent = getLandscapeLabel(room.landscape);
+    byId('detail-year').textContent = String(room.starting_year);
+    byId('detail-preset').textContent = presets.find((preset) => preset.id === room.preset_id)?.name || room.preset_id;
+    byId('detail-role').textContent = getRoleLabel(room.viewer_role);
+    byId('detail-version').textContent = room.build_id || config.default_build_id || 'Unknown';
+    const detailError = byId('detail-error');
+    detailError.textContent = room.last_error || '';
+    detailError.hidden = !room.last_error;
+    joinButton.textContent = room.status === 'sleeping' ? 'Wake server' : 'Join game';
+    joinButton.disabled = !['ready', 'sleeping'].includes(room.status);
+    refreshButton.disabled = false;
+    const canManage = ownsRoom(room);
+    adminPanel.hidden = !canManage;
+    byId('btn-sleep-selected').hidden = room.status === 'sleeping';
+    byId('btn-rotate-selected').hidden = !(canManage && room.visibility === 'private');
+    byId('btn-revoke-selected').hidden = !(canManage && room.visibility === 'private' && room.has_active_invite);
+    for (const row of roomsBody.querySelectorAll('[data-room-id]')) row.setAttribute('aria-selected', String(row.dataset.roomId === room.room_id));
+  }
+
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    const hasWork = [...allRooms, ...(invitedRoom ? [invitedRoom] : [])].some((room) => ['creating', 'starting', 'saving'].includes(room.status));
+    if (hasWork) pollTimer = setTimeout(() => { void loadRooms(); }, 1500);
+  }
+  async function loadRooms({ selectRoomId = null } = {}) {
+    if (roomsLoading) {
+      roomsRefreshQueued = true;
+      if (selectRoomId) queuedSelectRoomId = selectRoomId;
+      return;
+    }
+    roomsLoading = true;
     try {
       const result = await api('/api/rooms', { auth: false, headers: authHeaders() });
       allRooms = Array.isArray(result.rooms) ? result.rooms : [];
-      renderRooms();
+      if (invitedRoom && activeInvite?.roomId === invitedRoom.room_id) {
+        const invite = activeInvite;
+        try {
+          const inviteResult = await api(`/api/rooms/${encodeURIComponent(invite.roomId)}`, {
+            auth: false,
+            headers: { ...authHeaders(), 'X-Room-Invite': invite.inviteToken },
+          });
+          if (activeInvite === invite) invitedRoom = inviteResult.room;
+        } catch (error) {
+          if (activeInvite === invite && [403, 404, 410].includes(error.status)) {
+            clearInvite();
+            showFeedback('This invite link is invalid or has been revoked.', 'error');
+          }
+          /* Keep the last invite view available during a transient refresh failure. */
+        }
+      }
+      if (selectRoomId) selectedRoomId = selectRoomId;
+      const visible = visibleRooms();
+      if (!selectedRoomId && visible.length) selectedRoomId = visible[0].room_id;
+      if (selectedRoomId && !roomById(selectedRoomId) && visible.length) selectedRoomId = visible[0].room_id;
+      renderRows();
       if (feedback.dataset.tone !== 'error') clearFeedback();
     } catch (error) {
-      showFeedback(`Daftar ruang belum dapat dimuat: ${error.message}`, 'error');
-      roomsGrid.replaceChildren();
-      roomsCount.textContent = '— ruang';
+      showFeedback(`Could not load the server list: ${error.message}`, 'error');
+      roomsBody.replaceChildren();
+      roomsCount.textContent = '0 servers';
       roomsEmpty.hidden = false;
     } finally {
-      refreshButton.disabled = false;
+      roomsLoading = false;
+      if (roomsRefreshQueued) {
+        const nextSelect = queuedSelectRoomId;
+        roomsRefreshQueued = false;
+        queuedSelectRoomId = null;
+        void loadRooms({ selectRoomId: nextSelect });
+        return;
+      }
+      schedulePoll();
     }
   }
+
   for (const filterButton of document.querySelectorAll('[data-filter]')) {
     filterButton.addEventListener('click', () => {
-      activeFilter = filterButton.dataset.filter;
+      activeScope = filterButton.dataset.filter;
       for (const button of document.querySelectorAll('[data-filter]')) {
         const selected = button === filterButton;
         button.classList.toggle('is-selected', selected);
         button.setAttribute('aria-pressed', String(selected));
       }
-      renderRooms();
+      renderRows();
+      schedulePoll();
     });
   }
+  byId('server-filter-input').addEventListener('input', (event) => {
+    filterQuery = event.currentTarget.value;
+    renderRows();
+    schedulePoll();
+  });
+  for (const sortButton of document.querySelectorAll('[data-sort]')) {
+    sortButton.addEventListener('click', () => {
+      if (sortKey === sortButton.dataset.sort) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+      else { sortKey = sortButton.dataset.sort; sortDir = 'asc'; }
+      renderRows();
+    });
+  }
+  roomsBody.addEventListener('click', (event) => {
+    const row = event.target.closest('tr[data-room-id]');
+    if (!row) return;
+    selectedRoomId = row.dataset.roomId;
+    renderRows();
+    roomsBody.querySelector(`[data-room-id="${CSS.escape(selectedRoomId)}"]`)?.focus({ preventScroll: true });
+  });
+  roomsBody.addEventListener('dblclick', (event) => {
+    const row = event.target.closest('tr[data-room-id]');
+    const room = row ? roomById(row.dataset.roomId) : null;
+    if (room?.status === 'ready') void performRoomAction('join', room.room_id);
+  });
+  roomsBody.addEventListener('keydown', (event) => {
+    const row = event.target.closest('tr[data-room-id]');
+    if (!row) return;
+    const rows = [...roomsBody.querySelectorAll('tr[data-room-id]')];
+    const index = rows.indexOf(row);
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      selectedRoomId = row.dataset.roomId;
+      renderRows();
+      roomsBody.querySelector(`[data-room-id="${CSS.escape(selectedRoomId)}"]`)?.focus();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = rows[Math.max(0, Math.min(rows.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))];
+      next?.focus();
+      if (next) { selectedRoomId = next.dataset.roomId; renderRows(); roomsBody.querySelector(`[data-room-id="${CSS.escape(selectedRoomId)}"]`)?.focus(); }
+    }
+  });
 
   function storeInvite(invite) {
     activeInvite = invite;
     sessionStorage.setItem(INVITE_STORAGE_KEY, JSON.stringify(invite));
   }
-  function stripInviteHash() {
-    history.replaceState(null, '', location.pathname + location.search);
+  function clearInvite({ announceText = '' } = {}) {
+    activeInvite = null;
+    invitedRoom = null;
+    sessionStorage.removeItem(INVITE_STORAGE_KEY);
+    if (selectedRoomId && !allRooms.some((room) => room.room_id === selectedRoomId) && createdInvite?.roomId !== selectedRoomId) selectedRoomId = null;
+    renderRows();
+    schedulePoll();
+    if (announceText) announce(announceText);
   }
+  function stripInviteHash() { history.replaceState(null, '', location.pathname + location.search); }
   async function loadInvite(invite) {
     storeInvite(invite);
-    invitePanel.hidden = false;
-    syncManualInviteVisibility();
-    inviteError.hidden = true;
-    byId('invite-room-name').textContent = 'Memuat ruang undangan…';
+    const targetInvite = invite;
+    invitedRoom = null;
     try {
-      const result = await api(`/api/rooms/${encodeURIComponent(invite.roomId)}`, { auth: false, headers: { 'X-Room-Invite': invite.inviteToken } });
-      const room = result.room;
-      byId('invite-room-name').textContent = room.name;
-      const badge = byId('invite-status');
-      const status = getStatusPresentation(room.status);
-      badge.textContent = status.label;
-      badge.dataset.tone = status.tone;
-      const facts = byId('invite-room-facts');
-      facts.replaceChildren();
-      const preset = presets.find((item) => item.id === room.preset_id);
-      addFact(facts, 'Preset', preset?.name || room.preset_id);
-      addFact(facts, 'Peta', roomMapLabel(room));
-      addFact(facts, 'Pemain', `${Number(room.clients_on || 0)} / ${room.max_players}`);
-      const joinButton = byId('btn-invite-join');
-      joinButton.textContent = room.status === 'sleeping' ? 'Bangunkan Ruang' : 'Gabung Ruang Privat';
-      joinButton.dataset.action = room.status === 'sleeping' ? 'wake' : 'join';
-      joinButton.dataset.roomId = room.room_id;
-      announce(`Undangan ruang ${room.name} berhasil dimuat.`);
+      const result = await api(`/api/rooms/${encodeURIComponent(invite.roomId)}`, { auth: false, headers: { ...authHeaders(), 'X-Room-Invite': invite.inviteToken } });
+      if (activeInvite !== targetInvite) return;
+      invitedRoom = result.room;
+      selectedRoomId = invitedRoom.room_id;
+      renderRows();
+      schedulePoll();
+      announce(`Invite link for ${invitedRoom.name} opened.`);
     } catch (error) {
-      byId('invite-room-name').textContent = 'Undangan tidak dapat dibuka';
-      inviteError.textContent = error.message;
-      inviteError.hidden = false;
-      announce(`Undangan gagal dimuat: ${error.message}`);
+      if (activeInvite !== targetInvite) return;
+      if ([403, 404, 410].includes(error.status)) {
+        clearInvite();
+        showFeedback('This invite link is invalid or has been revoked.', 'error');
+        return;
+      }
+      showFeedback(`Could not open invite link: ${error.message}`, 'error');
+      invitedRoom = null;
     }
   }
-  function clearInvite() {
-    activeInvite = null;
-    sessionStorage.removeItem(INVITE_STORAGE_KEY);
-    invitePanel.hidden = true;
-    syncManualInviteVisibility();
-    if (parseInviteHash(location.hash)) stripInviteHash();
+  function readManualInvite(value) {
+    let candidate = value.trim();
+    try {
+      if (candidate.includes('#')) candidate = new URL(candidate, location.origin).hash;
+    } catch { /* Validation below handles malformed input. */ }
+    if (!candidate.startsWith('#invite=')) candidate = `#invite=${candidate}`;
+    const invite = parseInviteHash(candidate);
+    if (invite) stripInviteHash();
+    return invite;
+  }
+  function setManualInviteOpen(open) {
+    manualInviteBar.hidden = !open;
+    manualInviteToggle.setAttribute('aria-expanded', String(open));
+    if (open) byId('manual-invite-input').focus();
+    else {
+      byId('manual-invite-input').value = '';
+      byId('manual-invite-input').setAttribute('aria-invalid', 'false');
+      byId('manual-invite-error').hidden = true;
+    }
   }
   function displayCreatedInvite(room, inviteToken) {
     createdInvite = { roomId: room.room_id, inviteToken, room };
     byId('created-invite-url').value = buildInviteShareUrl(location.origin, room.room_id, inviteToken);
-    byId('btn-join-created-room').dataset.roomId = room.room_id;
-    createdInviteCallout.hidden = false;
     const hostname = location.hostname;
     const normalizedHost = hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1' || normalizedHost === '::1';
-    byId('created-invite-heading').textContent = isLoopback ? 'Tautan undangan lokal siap diuji' : 'Undangan ruang siap dibagikan';
-    const helper = byId('created-invite-helper');
-    helper.hidden = !isLoopback;
-    helper.textContent = isLoopback ? `Alamat lokal (${hostname}) hanya dapat dibuka di perangkat ini; gunakan domain publik saat produksi.` : '';
-    syncManualInviteVisibility();
-    showFeedback('Ruang privat berhasil dibuat. Bagikan tautan ini kepada pemain yang diundang.', 'success');
-  }
-  function syncManualInviteVisibility() {
-    manualInviteDetails.hidden = !invitePanel.hidden || !createdInviteCallout.hidden;
-  }
-  function readManualInvite(value) {
-    let hash = value.trim();
-    try {
-      if (hash.includes('#')) hash = new URL(hash, location.origin).hash;
-    } catch { /* The parser below reports malformed text. */ }
-    const invite = parseInviteHash(hash);
-    if (!invite) return null;
-    history.replaceState(null, '', location.pathname + location.search);
-    return invite;
+    byId('created-invite-heading').textContent = isLoopback ? 'Local invite link ready for testing' : 'Private invite link ready to share';
+    byId('created-invite-note').textContent = isLoopback
+      ? `This link uses ${hostname} and is available on this device.`
+      : 'Share this link with the players you want to invite.';
+    byId('btn-join-created-invite').dataset.roomId = room.room_id;
+    createdInviteCallout.hidden = false;
+    selectedRoomId = room.room_id;
+    renderRows();
+    showFeedback('Private server created. Share the invite link with invited players.', 'success');
   }
 
   async function launchRoom(room, inviteToken = null) {
@@ -537,57 +692,84 @@ function initLobby() {
     sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(handoff));
     location.assign(buildClientLaunchUrl(room.build_id, room.room_id));
   }
-  async function performRoomAction(action, roomId, roomFromInvite = null) {
+  async function performRoomAction(action, roomId) {
+    const room = roomById(roomId);
     if (action === 'join') {
-      const room = roomFromInvite || allRooms.find((item) => item.room_id === roomId) || createdInvite?.room;
       if (!room) {
         try {
-          const result = await api(`/api/rooms/${encodeURIComponent(roomId)}`, { auth: false, headers: activeInvite ? { 'X-Room-Invite': activeInvite.inviteToken } : {} });
-          await launchRoom(result.room, activeInvite?.inviteToken || createdInvite?.inviteToken || null);
-        } catch (error) { showFeedback(`Gagal membuka ruang: ${error.message}`, 'error'); }
+          const token = activeInvite?.roomId === roomId ? activeInvite.inviteToken : null;
+          const result = await api(`/api/rooms/${encodeURIComponent(roomId)}`, { auth: false, headers: token ? { 'X-Room-Invite': token } : {} });
+          await launchRoom(result.room, token);
+        } catch (error) { showFeedback(`Could not open server: ${error.message}`, 'error'); }
         return;
       }
-      await launchRoom(room, activeInvite?.roomId === roomId ? activeInvite.inviteToken : createdInvite?.roomId === roomId ? createdInvite.inviteToken : null);
+      await launchRoom(room, selectedInviteToken(room));
       return;
     }
     if (action === 'wake') {
       if (!await ensureSession()) return;
       try {
-        const headers = activeInvite?.roomId === roomId ? { 'X-Room-Invite': activeInvite.inviteToken } : {};
+        const token = selectedInviteToken(room);
+        const headers = token ? { 'X-Room-Invite': token } : {};
         await api(`/api/rooms/${encodeURIComponent(roomId)}/wake`, { method: 'POST', headers });
-        showFeedback('Ruang sedang dibangunkan. Daftar akan diperbarui.', 'success');
+        showFeedback('Server is waking. The list will update as it starts.', 'success');
         await loadRooms();
         if (activeInvite?.roomId === roomId) await loadInvite(activeInvite);
-      } catch (error) { showFeedback(`Gagal membangunkan ruang: ${error.message}`, 'error'); }
+      } catch (error) { showFeedback(`Could not wake server: ${error.message}`, 'error'); }
       return;
     }
     if (!await ensureSession()) return;
     try {
       if (action === 'sleep') {
         await api(`/api/rooms/${encodeURIComponent(roomId)}/sleep`, { method: 'POST' });
-        showFeedback('Ruang sedang ditidurkan.', 'success');
+        showFeedback('Server is suspending.', 'success');
       } else if (action === 'rotate') {
         const result = await api(`/api/rooms/${encodeURIComponent(roomId)}/invite/rotate`, { method: 'POST' });
         displayCreatedInvite(result.room, result.invite_token);
       } else if (action === 'revoke') {
         await api(`/api/rooms/${encodeURIComponent(roomId)}/invite/revoke`, { method: 'POST' });
-        showFeedback('Undangan privat telah dicabut.', 'success');
+        if (activeInvite?.roomId === roomId) clearInvite();
+        if (createdInvite?.roomId === roomId) { createdInvite = null; createdInviteCallout.hidden = true; }
+        showFeedback('Invite access has been revoked.', 'success');
       }
       await loadRooms();
-    } catch (error) { showFeedback(`Tindakan ruang gagal: ${error.message}`, 'error'); }
+    } catch (error) { showFeedback(`Server action failed: ${error.message}`, 'error'); }
   }
   document.addEventListener('click', async (event) => {
+    if (event.target.closest('[data-open-create]')) { byId('btn-open-create-room').click(); return; }
     const actionButton = event.target.closest('[data-action]');
-    if (actionButton) {
-      await performRoomAction(actionButton.dataset.action, actionButton.dataset.roomId);
-      return;
-    }
-    if (event.target.closest('[data-open-create]')) byId('btn-open-create-room').click();
+    if (actionButton?.dataset.roomId) await performRoomAction(actionButton.dataset.action, actionButton.dataset.roomId);
   });
-  byId('btn-invite-join').addEventListener('click', () => performRoomAction(byId('btn-invite-join').dataset.action || 'join', activeInvite?.roomId, null));
+  byId('btn-join-selected').addEventListener('click', () => {
+    const room = selectedRoom();
+    if (room) void performRoomAction(room.status === 'sleeping' ? 'wake' : 'join', room.room_id);
+  });
+  byId('btn-refresh-selected').addEventListener('click', async () => {
+    const room = selectedRoom();
+    if (!room) return;
+    try {
+      const token = selectedInviteToken(room);
+      const result = await api(`/api/rooms/${encodeURIComponent(room.room_id)}`, { auth: false, headers: token ? { ...authHeaders(), 'X-Room-Invite': token } : authHeaders() });
+      const index = allRooms.findIndex((item) => item.room_id === room.room_id);
+      if (index >= 0) allRooms[index] = result.room;
+      if (invitedRoom?.room_id === room.room_id) invitedRoom = result.room;
+      renderRows();
+    } catch (error) { showFeedback(`Could not refresh server: ${error.message}`, 'error'); }
+  });
+  byId('btn-sleep-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('sleep', selectedRoom().room_id); });
+  byId('btn-rotate-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('rotate', selectedRoom().room_id); });
+  byId('btn-revoke-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('revoke', selectedRoom().room_id); });
+  byId('btn-dismiss-invite').addEventListener('click', () => clearInvite({ announceText: 'Invite link dismissed.' }));
 
   async function openCreateRoomDialog() {
     if (!await ensureSession()) return;
+    const selectedPreset = presets.find((preset) => preset.id === presetSelect.value);
+    if (!presetSelect.value || selectedPreset?.available === false) {
+      const firstAvailable = presets.find((preset) => preset.available !== false);
+      if (firstAvailable) presetSelect.value = firstAvailable.id;
+      renderPresetPreview(firstAvailable);
+    }
+    syncCreateSubmitState();
     pendingIdempotencyKey = null;
     formError.hidden = true;
     resetControlValidation();
@@ -615,7 +797,6 @@ function initLobby() {
   }
   createForm.addEventListener('input', () => { pendingIdempotencyKey = null; });
   createForm.addEventListener('change', () => { pendingIdempotencyKey = null; });
-
   createForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     formError.hidden = true;
@@ -627,31 +808,31 @@ function initLobby() {
     if (!createForm.checkValidity() || !valid) {
       const firstInvalid = validatedControls.find((control) => !control.validity.valid);
       firstInvalid?.focus();
-      formError.textContent = 'Periksa kembali isian yang ditandai sebelum membuat ruang.';
+      formError.textContent = 'Check the marked fields before starting the game.';
       formError.hidden = false;
       announce(formError.textContent);
       return;
     }
     const selectedPreset = presets.find((preset) => preset.id === presetSelect.value);
     if (selectedPreset?.available === false) {
-      formError.textContent = 'Preset ini belum tersedia di server dan belum dapat digunakan untuk membuat ruang.';
+      formError.textContent = 'This preset is unavailable on the server and cannot be used to start a game.';
       formError.hidden = false;
       announce(formError.textContent);
       return;
     }
     if (!pendingIdempotencyKey) pendingIdempotencyKey = createIdempotencyKey();
-    submitCreateButton.disabled = true;
-    submitCreateButton.textContent = 'Membuat…';
-    const widthSelect = byId('room-map-size-select');
-    const selectedMapOption = widthSelect.selectedOptions[0];
-    const width = Number(widthSelect.value);
-    const height = Number(selectedMapOption?.dataset.height || width);
+    submittingCreate = true;
+    syncCreateSubmitState();
+    submitCreateButton.textContent = 'Starting…';
+    const mapSizeSelect = byId('room-map-size-select');
+    const mapOption = mapSizeSelect.selectedOptions[0];
+    const width = Number(mapSizeSelect.value);
     const body = {
       name: byId('room-name-input').value.trim(),
       visibility: createForm.elements.visibility.value,
       preset_id: presetSelect.value,
       map_width: width,
-      map_height: height,
+      map_height: Number(mapOption?.dataset.height || width),
       landscape: byId('room-landscape-select').value,
       starting_year: Number(byId('room-year-input').value),
       max_players: Number(byId('room-max-players-input').value),
@@ -659,17 +840,19 @@ function initLobby() {
     try {
       const result = await api('/api/rooms', { method: 'POST', headers: { 'Idempotency-Key': pendingIdempotencyKey }, body: JSON.stringify(body) });
       pendingIdempotencyKey = null;
+      selectedRoomId = result.room.room_id;
       createDialog.close('created');
       if (result.invite_token) displayCreatedInvite(result.room, result.invite_token);
-      else showFeedback(`Ruang “${result.room.name}” berhasil dibuat.`, 'success');
-      await loadRooms();
+      else showFeedback(`Server “${result.room.name}” created.`, 'success');
+      await loadRooms({ selectRoomId: result.room.room_id });
     } catch (error) {
-      formError.textContent = `Ruang belum berhasil dibuat: ${error.message}`;
+      formError.textContent = `Could not start server: ${error.message}`;
       formError.hidden = false;
       announce(formError.textContent);
     } finally {
-      submitCreateButton.disabled = false;
-      submitCreateButton.textContent = 'Buat Ruang';
+      submittingCreate = false;
+      syncCreateSubmitState();
+      submitCreateButton.textContent = 'Start game';
     }
   });
 
@@ -679,36 +862,32 @@ function initLobby() {
     playerNameInput.focus();
     playerNameInput.select();
   });
-
   sessionForm.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const ok = await createSession(playerNameInput.value);
-    if (ok) await loadRooms();
+    if (await createSession(playerNameInput.value)) await loadRooms();
   });
   playerNameInput.addEventListener('input', () => {
-    playerNameInput.setAttribute('aria-invalid', playerNameInput.value.trim() ? 'false' : 'true');
+    playerNameInput.setAttribute('aria-invalid', playerNameInput.value.trim().length >= 2 ? 'false' : 'true');
   });
-  byId('btn-refresh-rooms').addEventListener('click', loadRooms);
-  byId('btn-close-invite').addEventListener('click', clearInvite);
-  byId('btn-hide-created-invite').addEventListener('click', () => {
-    createdInviteCallout.hidden = true;
-    syncManualInviteVisibility();
+
+  byId('btn-refresh-rooms').addEventListener('click', () => { void loadRooms(); });
+  byId('btn-hide-created-invite').addEventListener('click', () => { createdInviteCallout.hidden = true; });
+  byId('btn-join-created-invite').addEventListener('click', () => {
+    if (createdInvite) void performRoomAction('join', createdInvite.roomId);
   });
-  byId('btn-join-created-room').addEventListener('click', () => performRoomAction('join', createdInvite?.roomId));
   byId('btn-copy-invite').addEventListener('click', async () => {
     const input = byId('created-invite-url');
     try {
       if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(input.value);
-      else {
-        input.focus(); input.select();
-        if (!document.execCommand('copy')) throw new Error('Salin otomatis tidak tersedia.');
-      }
-      showFeedback('Tautan undangan berhasil disalin.', 'success');
+      else { input.focus(); input.select(); if (!document.execCommand('copy')) throw new Error('Automatic copy is unavailable.'); }
+      showFeedback('Invite link copied.', 'success');
     } catch (error) {
       input.focus(); input.select();
-      showFeedback(`Pilih dan salin tautan secara manual. ${error.message}`, 'error');
+      showFeedback(`Select and copy the invite link manually. ${error.message}`, 'error');
     }
   });
+  manualInviteToggle.addEventListener('click', () => setManualInviteOpen(manualInviteBar.hidden));
+  byId('btn-close-manual-invite').addEventListener('click', () => setManualInviteOpen(false));
   byId('manual-invite-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const input = byId('manual-invite-input');
@@ -716,7 +895,7 @@ function initLobby() {
     const errorNode = byId('manual-invite-error');
     if (!invite) {
       input.setAttribute('aria-invalid', 'true');
-      errorNode.textContent = 'Tautan undangan tidak valid. Periksa kembali tautan yang ditempel.';
+      errorNode.textContent = 'Invite link is invalid. Check the link and try again.';
       errorNode.hidden = false;
       announce(errorNode.textContent);
       return;
@@ -724,15 +903,25 @@ function initLobby() {
     input.setAttribute('aria-invalid', 'false');
     errorNode.hidden = true;
     input.value = '';
+    setManualInviteOpen(false);
     await loadInvite(invite);
   });
-
+  byId('manual-invite-input').addEventListener('input', (event) => {
+    if (event.currentTarget.value.includes('#invite=')) setManualInviteOpen(true);
+  });
+  document.addEventListener('paste', (event) => {
+    if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]') || event.target === byId('manual-invite-input')) return;
+    const text = event.clipboardData?.getData('text') || '';
+    if (!text.includes('#invite=')) return;
+    event.preventDefault();
+    setManualInviteOpen(true);
+    byId('manual-invite-input').value = text;
+  });
   window.addEventListener('hashchange', () => {
     const invite = parseInviteHash(window.location.hash);
     if (!invite) return;
     stripInviteHash();
-    storeInvite(invite);
-    loadInvite(invite);
+    void loadInvite(invite);
   });
 
   async function start() {
@@ -744,9 +933,10 @@ function initLobby() {
     await Promise.all([restoreSession(), loadConfigAndPresets()]);
     const savedInvite = safeJsonParse(sessionStorage.getItem(INVITE_STORAGE_KEY));
     const invite = inviteFromHash || (savedInvite && parseInviteHash(`#invite=${encodeURIComponent(savedInvite.roomId)}.${encodeURIComponent(savedInvite.inviteToken)}`));
-    await Promise.all([loadRooms(), invite ? loadInvite(invite) : Promise.resolve()]);
+    await loadRooms();
+    if (invite) await loadInvite(invite);
   }
-  start();
+  void start();
 }
 
 if (typeof document !== 'undefined' && document.readyState !== undefined) {

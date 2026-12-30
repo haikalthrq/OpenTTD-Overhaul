@@ -3098,24 +3098,24 @@ Module.preRun.push(function() {
 
     async function importLocalNewGRF(filename, bytes, options) {
         options = options || {};
-        if (window.openttd_fs_load_failed) return { ok: false, code: 'load_failed', error: 'Penyimpanan browser awal gagal dimuat; impor dinonaktifkan untuk melindungi save lama.' };
-        if (window.openttd_fs_tab_locked) return { ok: false, code: 'tab_locked', error: 'Tab lain sedang memegang kunci penyimpanan; muat ulang tab ini untuk mengimpor NewGRF.' };
-        if (syncfsInitialInFlight || !runtimeReady || !window.openttdNewGRF.isAvailable()) return { ok: false, code: 'not_ready', error: 'Runtime OpenTTD atau penyimpanan browser belum siap.' };
+        if (window.openttd_fs_load_failed) return { ok: false, code: 'load_failed', error: 'Initial browser storage failed to load; import is disabled to protect existing saves.' };
+        if (window.openttd_fs_tab_locked) return { ok: false, code: 'tab_locked', error: 'Another browser tab holds the storage writer lock; reload this tab to import NewGRFs.' };
+        if (syncfsInitialInFlight || !runtimeReady || !window.openttdNewGRF.isAvailable()) return { ok: false, code: 'not_ready', error: 'OpenTTD runtime or browser storage is not ready yet.' };
         if (typeof filename !== 'string' || !(filename = filename.trim()) || filename.length > 128 || /[\/\\\u0000-\u001f\u007f]/.test(filename) || filename.indexOf('..') !== -1 || !/^.+\.(grf|tar)$/i.test(filename)) {
-            return { ok: false, code: 'invalid_name', error: 'Nama file harus berupa .grf atau .tar yang valid tanpa karakter jalur.' };
+            return { ok: false, code: 'invalid_name', error: 'Filename must be a valid .grf or .tar without path characters.' };
         }
         var data;
         try {
             if (bytes instanceof ArrayBuffer && bytes.byteLength >= 8 && bytes.byteLength <= MAX_IMPORT_BYTES) data = new Uint8Array(bytes.slice(0));
             else if (ArrayBuffer.isView(bytes) && bytes.byteLength >= 8 && bytes.byteLength <= MAX_IMPORT_BYTES) data = new Uint8Array(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         } catch (_err) {}
-        if (!data || data.byteLength < 8 || data.byteLength > MAX_IMPORT_BYTES) return { ok: false, code: 'invalid_payload', error: 'File NewGRF harus berukuran antara 8 byte dan 128 MiB.' };
+        if (!data || data.byteLength < 8 || data.byteLength > MAX_IMPORT_BYTES) return { ok: false, code: 'invalid_payload', error: 'NewGRF file must be between 8 bytes and 128 MiB.' };
         var ext = filename.slice(-4), stem = filename.slice(0, -4);
         if (ext.toLowerCase() === '.tar') {
-            try { validateRoomTar(data); } catch (err) { return { ok: false, code: 'invalid_tar', error: 'Arsip TAR tidak valid atau mengandung jalur tidak aman: ' + safeErrorMessage(err) }; }
+            try { validateRoomTar(data); } catch (err) { return { ok: false, code: 'invalid_tar', error: 'Invalid or unsafe TAR archive: ' + safeErrorMessage(err) }; }
         }
         var quota = await checkRoomQuota(data.byteLength, options);
-        if (quota.status === 'insufficient') return { ok: false, code: 'quota_insufficient', quota: quota, error: 'Penyimpanan browser tidak mencukupi (termasuk cadangan simpanan) untuk mengimpor file ini.' };
+        if (quota.status === 'insufficient') return { ok: false, code: 'quota_insufficient', quota: quota, error: 'Insufficient browser storage (including save headroom) to import this file.' };
         var sha256;
         try { sha256 = await computeSha256Hex(data); }
         catch (err) { return { ok: false, code: 'hash_failed', error: safeErrorMessage(err) }; }
@@ -3170,7 +3170,7 @@ Module.preRun.push(function() {
                 if (!created) throw new Error('No available NewGRF filename');
             }
         } catch (err) {
-            return { ok: false, code: 'storage_failed', error: 'Gagal menulis NewGRF ke penyimpanan browser: ' + safeErrorMessage(err) + rollbackNote };
+            return { ok: false, code: 'storage_failed', error: 'Failed to write NewGRF to browser storage: ' + safeErrorMessage(err) + rollbackNote };
         } finally {
             if (partPending) safeRollbackImportedFile(part, partCreatedIno, data);
         }
@@ -3178,12 +3178,12 @@ Module.preRun.push(function() {
             try { await window.openttdNewGRF.flushStorage(); }
             catch (err) {
                 var flushRollbackNote = safeRollbackImportedFile(finalPath, createdIno, data);
-                return { ok: false, code: 'flush_failed', error: 'Gagal menyimpan NewGRF ke penyimpanan browser: ' + safeErrorMessage(err) + flushRollbackNote };
+                return { ok: false, code: 'flush_failed', error: 'Failed to persist NewGRF to browser storage: ' + safeErrorMessage(err) + flushRollbackNote };
             }
         }
         var localNewGRFs;
         try { localNewGRFs = await window.openttdNewGRF.rescanNewGRFs({ timeoutMs: options.rescanTimeoutMs }); }
-        catch (err) { return { ok: false, persisted: true, reused: reused, code: 'rescan_failed', filename: finalName, path: finalPath, sizeBytes: data.byteLength, sha256: sha256, error: 'File berhasil disimpan ke penyimpanan browser, tetapi pemindaian ulang NewGRF gagal: ' + safeErrorMessage(err) }; }
+        catch (err) { return { ok: false, persisted: true, reused: reused, code: 'rescan_failed', filename: finalName, path: finalPath, sizeBytes: data.byteLength, sha256: sha256, error: 'File saved to browser storage, but NewGRF rescan failed: ' + safeErrorMessage(err) }; }
         var classification = null, matchedCount = 0, newlyMatchedCount = 0, matchedManifest = false;
         if (options.manifest !== undefined) {
             try {
@@ -3207,7 +3207,7 @@ Module.preRun.push(function() {
             } catch (_err) {}
         }
         var result = { ok: true, reused: reused, filename: finalName, path: finalPath, sizeBytes: data.byteLength, sha256: sha256, localNewGRFs: localNewGRFs, classification: classification, matchedCount: matchedCount, matchedManifest: matchedManifest };
-        if (before && before.summary.installed < before.summary.total && !matchedManifest) result.warning = 'File tersimpan secara lokal, tetapi tidak cocok dengan GRFID/MD5 paket yang dibutuhkan preset room ini.';
+        if (before && before.summary.installed < before.summary.total && !matchedManifest) result.warning = 'File saved locally, but it does not match any GRFID/MD5 required by this server preset.';
         return result;
     }
 

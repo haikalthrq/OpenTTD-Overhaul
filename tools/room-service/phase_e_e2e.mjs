@@ -84,8 +84,8 @@ function expectedRevisionFromBinary(binaryPath) {
     return match[1];
 }
 
-function cardFor(page, roomName) {
-    return page.locator('#rooms-grid .room-card').filter({ hasText: roomName });
+function roomRowFor(page, roomName) {
+    return page.locator('#rooms-tbody tr').filter({ hasText: roomName });
 }
 
 async function waitForRoomStatus(page, roomName, expectedLabel, timeoutMs = 240000) {
@@ -93,11 +93,11 @@ async function waitForRoomStatus(page, roomName, expectedLabel, timeoutMs = 2400
     let lastError = null;
     while (Date.now() < deadline) {
         try {
-            const card = cardFor(page, roomName);
-            if (await card.count()) {
-                const label = (await card.locator('.status-badge').first().innerText()).trim();
+            const row = roomRowFor(page, roomName);
+            if (await row.count()) {
+                const label = (await row.locator('.status-badge').first().innerText()).trim();
                 if (label === expectedLabel) return;
-                if (label === 'Bermasalah' || label === 'Dihentikan') {
+                if (label === 'Offline' || label === 'Error' || label === 'Stopped') {
                     throw new Error(`Room ${roomName} entered terminal status ${label}.`);
                 }
             }
@@ -259,6 +259,7 @@ async function main() {
         const { chromium } = requireFromPlaywright('playwright');
         browser = await chromium.launch({
             headless: true,
+            ignoreDefaultArgs: ['--hide-scrollbars'],
             env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: '/mnt/openttd-build/pw-browsers' },
         });
         contextA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -300,15 +301,20 @@ async function main() {
             assert.match(sessionChip.text, /Kondektur Alpha/);
             assert.equal(sessionChip.clipped, false, 'Signed-in name is clipped in the session chip.');
             await pageA.locator('#btn-edit-name').waitFor({ state: 'visible' });
-            assert.equal(await pageA.locator('#btn-edit-name').innerText(), 'Ubah Nama');
+            assert.equal(await pageA.locator('#btn-edit-name').innerText(), 'Edit');
             await screenshot(pageA, '01_lobby_home.png');
             return { soloHref: await pageA.locator('#btn-solo-offline').getAttribute('href') };
         });
 
         await runCase(1, async () => {
+            assert.equal(await pageA.locator('#btn-open-create-room').innerText(), 'Start server');
             await pageA.locator('#btn-open-create-room').click();
-            await pageA.waitForFunction(() => document.querySelector('#create-room-dialog')?.hasAttribute('open'));
+            await pageA.waitForFunction(() => document.querySelector('#create-room-dialog')?.open === true);
+            const createCloseBox = await pageA.locator('#btn-close-create-dialog').boundingBox();
+            assert.ok(createCloseBox, 'Create room close button has no viewport bounding box.');
+            assert.ok(createCloseBox.width <= 24 && createCloseBox.height <= 24 && Math.abs(createCloseBox.width - createCloseBox.height) <= 1, 'Create room close button must be square and no larger than 24px.');
             await pageA.locator('#room-preset-select').selectOption('p1-ogfx-rv');
+            assert.equal(await pageA.locator('#btn-submit-create-room').isDisabled(), true, 'Unavailable preset must disable server creation.');
             assert.equal(await pageA.locator('#room-name-input').getAttribute('aria-invalid'), 'false');
             const submitBox = await pageA.locator('#btn-submit-create-room').boundingBox();
             assert.ok(submitBox, 'Create room submit button has no viewport bounding box.');
@@ -316,7 +322,8 @@ async function main() {
             const preview = await pageA.locator('#preset-preview-box').innerText();
             assert.match(preview, /OpenGFX\+ Road Vehicles/);
             assert.match(preview, /GPL-2\.0-only/);
-            assert.match(preview, /108,2 KiB|108\.2 KiB|110,8 kB|110\.8 kB/i);
+            assert.match(preview, /108\.2 KiB/);
+            await screenshot(pageA, '02_create_room_modal.png');
             const ownerToken = await pageA.evaluate(() => JSON.parse(sessionStorage.getItem('openttd.lobby.session')).token);
             const unavailablePresetResponse = await fetch(`${baseUrl}/api/rooms`, {
                 method: 'POST',
@@ -328,46 +335,72 @@ async function main() {
                 body: JSON.stringify({ name: 'Unavailable P1 Probe', preset_id: 'p1-ogfx-rv' }),
             });
             assert.equal(unavailablePresetResponse.status, 422, 'Unavailable p1-ogfx-rv preset was not rejected with HTTP 422.');
-            await screenshot(pageA, '02_create_room_modal.png');
             await pageA.locator('#room-preset-select').selectOption('p0-vanilla');
+            assert.equal(await pageA.locator('#btn-submit-create-room').isEnabled(), true, 'Available preset must enable server creation.');
             await pageA.locator('#btn-submit-create-room').click();
             await pageA.waitForFunction(() => document.querySelector('#create-room-dialog')?.open && document.querySelector('#room-name-input')?.getAttribute('aria-invalid') === 'true');
-            await pageA.locator('#room-name-input').fill('Jalur Jawa Publik');
+            await pageA.locator('#room-name-input').fill('Central Express Public');
             await pageA.locator('#room-visibility-public').check();
             await pageA.locator('#room-map-size-select').selectOption('256');
+            await pageA.locator('#room-landscape-select').selectOption('temperate');
             await pageA.locator('#room-max-players-input').fill('8');
+            assert.equal(await pageA.locator('#btn-submit-create-room').innerText(), 'Start game');
             await pageA.locator('#btn-submit-create-room').click();
             await pageA.waitForFunction(() => !document.querySelector('#create-room-dialog')?.open);
-            await waitForRoomStatus(pageA, 'Jalur Jawa Publik', 'Siap');
-            const card = cardFor(pageA, 'Jalur Jawa Publik');
-            publicRoomId = await card.locator('[data-room-id]').first().getAttribute('data-room-id');
+            await waitForRoomStatus(pageA, 'Central Express Public', 'Online');
+            const clientsSort = pageA.locator('button[data-sort="clients"]');
+            assert.equal(await clientsSort.evaluate((button) => button.closest('th').getAttribute('aria-sort')), 'none');
+            await clientsSort.click();
+            assert.equal(await clientsSort.evaluate((button) => button.closest('th').getAttribute('aria-sort')), 'ascending');
+            await clientsSort.click();
+            assert.equal(await clientsSort.evaluate((button) => button.closest('th').getAttribute('aria-sort')), 'descending');
+            await pageA.locator('[data-filter="mine"]').click();
+            assert.equal(await pageA.locator('[data-filter="mine"]').getAttribute('aria-pressed'), 'true');
+            await pageA.locator('[data-filter="all"]').click();
+            assert.equal(await pageA.locator('[data-filter="all"]').getAttribute('aria-pressed'), 'true');
+            const row = roomRowFor(pageA, 'Central Express Public');
+            await row.click();
+            publicRoomId = await row.getAttribute('data-room-id');
             assert.match(publicRoomId, /^rm_[0-9a-f]+$/i);
-            return { roomId: publicRoomId, status: 'Siap', preview };
+            assert.equal(await pageA.locator('#detail-room-name').innerText(), 'Central Express Public');
+            assert.equal(await pageA.locator('#detail-role').innerText(), 'Server owner');
+            assert.equal(await pageA.locator('#detail-landscape').innerText(), 'Temperate');
+            return { roomId: publicRoomId, status: 'Online', preview };
         });
 
         await runCase(2, async () => {
+            assert.equal(await pageA.locator('#btn-open-create-room').innerText(), 'Start server');
             await pageA.locator('#btn-open-create-room').click();
-            await pageA.locator('#create-room-dialog').waitFor({ state: 'visible' });
-            await pageA.locator('#room-name-input').fill('Ekspres Privat Nusantara');
+            await pageA.waitForFunction(() => document.querySelector('#create-room-dialog')?.open === true);
+            await pageA.locator('#room-name-input').fill('Night Freight Private');
             await pageA.locator('#room-visibility-private').check();
             await pageA.locator('#room-preset-select').selectOption('p0-vanilla');
             await pageA.locator('#room-map-size-select').selectOption('256');
+            await pageA.locator('#room-landscape-select').selectOption('temperate');
             await pageA.locator('#btn-submit-create-room').click();
             await pageA.waitForFunction(() => !document.querySelector('#create-room-dialog')?.open);
             await pageA.waitForFunction(() => {
                 const callout = document.querySelector('#created-invite-callout');
-                return Boolean(callout && !callout.hidden && document.querySelector('#created-invite-url')?.value);
+                const inviteUrl = document.querySelector('#created-invite-url')?.value || '';
+                return Boolean(callout && !callout.hidden && /#invite=rm_[0-9a-f]+\.inv_[0-9a-f]+/i.test(inviteUrl));
             });
             const oldInviteUrl = await pageA.locator('#created-invite-url').inputValue();
             const oldInvite = roomIdFromInviteUrl(oldInviteUrl);
             privateRoomId = oldInvite.roomId;
             oldInviteToken = oldInvite.inviteToken;
             inviteSecrets.add(oldInviteToken);
-            await waitForRoomStatus(pageA, 'Ekspres Privat Nusantara', 'Siap');
-            const ownerCardText = await cardFor(pageA, 'Ekspres Privat Nusantara').innerText();
-            assert.match(ownerCardText, /Pemilik/);
-            assert.match(ownerCardText, /Sedang/);
-            assert.doesNotMatch(ownerCardText, /temperate/);
+            await waitForRoomStatus(pageA, 'Night Freight Private', 'Online');
+            const privateRow = roomRowFor(pageA, 'Night Freight Private');
+            await privateRow.click();
+            assert.equal(await pageA.locator('#detail-room-name').innerText(), 'Night Freight Private');
+            assert.equal(await pageA.locator('#detail-role').innerText(), 'Server owner');
+            assert.equal(await pageA.locator('#detail-visibility').innerText(), 'Invite-only');
+            assert.equal(await pageA.locator('#detail-landscape').innerText(), 'Temperate');
+            assert.equal(await pageA.locator('#detail-admin-panel').isVisible(), true);
+            assert.match(await pageA.locator('#detail-admin-panel').innerText(), /Server management/);
+            assert.equal(await pageA.locator('#btn-sleep-selected').isVisible(), true);
+            assert.equal(await pageA.locator('#btn-rotate-selected').isVisible(), true);
+            assert.equal(await pageA.locator('#btn-revoke-selected').isVisible(), true);
             await screenshot(pageA, '03_lobby_rooms_active.png');
 
             contextB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -375,24 +408,30 @@ async function main() {
             pageB.setDefaultTimeout(20000);
             observePage(pageB);
             await pageB.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
-            await pageB.locator('#player-name-input').fill('Masinis Beta');
+            await pageB.locator('#player-name-input').fill('Engineer Beta');
             await pageB.locator('#btn-save-session').click();
-            await pageB.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('Masinis Beta'));
-            await pageB.waitForFunction(() => [...document.querySelectorAll('#rooms-grid .room-card h3')].some((heading) => heading.textContent.trim() === 'Jalur Jawa Publik'));
-            assert.equal(await pageB.locator('#rooms-grid .room-card h3').getByText('Ekspres Privat Nusantara', { exact: true }).count(), 0);
+            await pageB.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('Engineer Beta'));
+            await roomRowFor(pageB, 'Central Express Public').waitFor({ state: 'visible' });
+            assert.equal(await roomRowFor(pageB, 'Night Freight Private').count(), 0);
 
             await pageB.goto(oldInviteUrl, { waitUntil: 'domcontentloaded' });
             await pageB.waitForFunction(() => {
-                const panel = document.querySelector('#invite-panel');
-                return Boolean(!location.href.includes('#invite=') && panel && !panel.hidden && document.querySelector('#invite-room-name')?.textContent.includes('Ekspres Privat Nusantara'));
+                const name = document.querySelector('#detail-room-name');
+                const content = document.querySelector('#detail-content');
+                return Boolean(!location.href.includes('#invite=') && content && !content.hidden && name?.textContent.trim() === 'Night Freight Private');
             });
-            const inviteFacts = await pageB.locator('#invite-room-facts').innerText();
-            assert.match(inviteFacts, /JGRPP Standar/);
-            assert.doesNotMatch(inviteFacts, /p0-vanilla/);
+            assert.equal(new URL(pageB.url()).hash.includes('invite='), false);
+            assert.equal(await pageB.locator('#detail-room-name').innerText(), 'Night Freight Private');
+            assert.equal(await pageB.locator('#detail-invite-badge').isVisible(), true);
+            assert.equal(await pageB.locator('#detail-preset').innerText(), 'JGRPP Standard (No NewGRF)');
+            assert.equal(await pageB.locator('#btn-join-selected').isEnabled(), true);
             await screenshot(pageB, '04_private_invite_view.png');
+            await pageB.locator('#btn-dismiss-invite').click();
+            await pageB.waitForFunction(() => ![...document.querySelectorAll('#rooms-tbody tr')].some((row) => row.textContent.includes('Night Freight Private')));
+            assert.equal(await pageB.evaluate(() => sessionStorage.getItem('openttd.lobby.invite')), null);
 
-            const privateCard = cardFor(pageA, 'Ekspres Privat Nusantara');
-            await privateCard.locator('[data-action="rotate"]').click();
+            await roomRowFor(pageA, 'Night Freight Private').click();
+            await pageA.locator('#btn-rotate-selected').click();
             await pageA.waitForFunction((previousUrl) => {
                 const input = document.querySelector('#created-invite-url');
                 return Boolean(input && input.value && input.value !== previousUrl);
@@ -405,16 +444,24 @@ async function main() {
             const oldInviteResponse = await fetch(`${baseUrl}/api/rooms/${encodeURIComponent(privateRoomId)}`, { headers: { 'X-Room-Invite': oldInviteToken } });
             const oldInviteStatus = oldInviteResponse.status;
             assert.equal(oldInviteStatus, 404, 'Rotated invite token still accessed the private room.');
+            await pageB.goto(rotatedInviteUrl, { waitUntil: 'domcontentloaded' });
+            await pageB.waitForFunction(() => {
+                const name = document.querySelector('#detail-room-name');
+                const content = document.querySelector('#detail-content');
+                return Boolean(content && !content.hidden && name?.textContent.trim() === 'Night Freight Private');
+            });
+            assert.equal(await pageB.locator('#detail-invite-badge').isVisible(), true);
             return { publicRoomId, privateRoomId, secondAccountPrivateRoomVisible: false, oldInviteStatus, rotatedInviteChanged: true };
         });
 
         await runCase(3, async () => {
             assert.ok(publicRoomId, 'Public room was not created.');
-            const publicCard = cardFor(pageA, 'Jalur Jawa Publik');
+            await roomRowFor(pageA, 'Central Express Public').click();
+            assert.equal(await pageA.locator('#btn-join-selected').innerText(), 'Join game');
             const expectedPath = `/builds/${buildId}/openttd.html`;
             await Promise.all([
                 pageA.waitForURL((url) => url.pathname === expectedPath && url.hash === `#room=${publicRoomId}`, { timeout: 30000 }),
-                publicCard.locator('[data-action="join"]').click(),
+                pageA.locator('#btn-join-selected').click(),
             ]);
             const launchUrl = pageA.url();
             assert.equal(new URL(launchUrl).pathname, expectedPath);
@@ -423,14 +470,19 @@ async function main() {
             await pageA.waitForFunction(() => {
                 const dialog = document.querySelector('#newgrf-join-dialog');
                 const confirm = document.querySelector('#newgrf-confirm-btn');
-                return Boolean(dialog?.open && confirm && !confirm.disabled && confirm.textContent.trim() === 'Gabung Ruang');
+                return Boolean(dialog?.open && confirm && !confirm.disabled && confirm.textContent.trim() === 'Join game');
             }, null, { timeout: 90000 });
+            const newgrfCloseBox = await pageA.locator('#newgrf-close-btn').boundingBox();
+            assert.ok(newgrfCloseBox, 'NewGRF close button has no viewport bounding box.');
+            assert.ok(newgrfCloseBox.width <= 24 && newgrfCloseBox.height <= 24 && Math.abs(newgrfCloseBox.width - newgrfCloseBox.height) <= 1, 'NewGRF close button must be square and no larger than 24px.');
+            await pageA.locator('#newgrf-cancel-btn').focus();
+            assert.equal(await pageA.locator('#newgrf-cancel-btn').evaluate((button) => button === document.activeElement), true, 'NewGRF cancel button did not receive focus.');
             await screenshot(pageA, '05_client_join_modal.png');
             await pageA.locator('#newgrf-confirm-btn').click();
             await pageA.waitForFunction(() => !document.querySelector('#newgrf-join-dialog')?.open, null, { timeout: 90000 });
             await pageA.waitForFunction(() => {
                 const st = window.openttdNewGRF?.getNetworkStatus?.();
-                return Boolean(st && (st.connected === true || (st.networking === true && Number(st.own_client_id) > 0 && st.game_mode === 1)));
+                return Boolean(st && st.networking === true && Number(st.own_client_id) > 0 && st.game_mode === 1);
             }, null, { timeout: 45000 });
             const room = platform.store.getRoomInternal(publicRoomId);
             assert.ok(room?.server_host && Number.isInteger(room.server_port), 'Ready public room target is unavailable.');
@@ -441,10 +493,23 @@ async function main() {
                 const link = document.querySelector('#lobby-return-link');
                 const status = window.openttdRoomSession?.getStatus?.();
                 const badge = document.querySelector('#room-conn-badge');
-                return Boolean(hud?.dataset.roomMode === 'true' && link && !link.hidden && badge?.textContent === 'Terhubung' && status?.hasJoinTicket === false);
+                const saves = document.querySelector('#saves-open-btn');
+                return Boolean(hud?.dataset.roomMode === 'true' && link && !link.hidden && badge?.textContent === 'Online' && saves?.textContent === 'Saves' && status?.hasJoinTicket === false);
             }, null, { timeout: 20000 });
             assert.equal(await pageA.locator('#room-conn-badge').getAttribute('data-state'), 'connected');
+            assert.equal(await pageA.locator('#lobby-return-link').isVisible(), true);
+            assert.equal(await pageA.locator('#lobby-return-link').innerText(), 'Servers');
             await screenshot(pageA, '06_client_joined_live.png');
+            await pageA.locator('#saves-open-btn').click();
+            await pageA.waitForFunction(() => document.querySelector('#saves-dialog')?.open === true);
+            const savesCloseBox = await pageA.locator('#saves-close-btn').boundingBox();
+            assert.ok(savesCloseBox, 'Saves close button has no viewport bounding box.');
+            assert.ok(savesCloseBox.width <= 24 && savesCloseBox.height <= 24 && Math.abs(savesCloseBox.width - savesCloseBox.height) <= 1, 'Saves close button must be square and no larger than 24px.');
+            const savesScrollbarWidth = await pageA.locator('#saves-dialog .dialog-body').evaluate((body) => body.offsetWidth - body.clientWidth);
+            assert.ok(savesScrollbarWidth >= 12, `Saves dialog classic scrollbar is not visible (${savesScrollbarWidth}px).`);
+            await screenshot(pageA, '08_saves_dialog.png');
+            await pageA.locator('#saves-close-btn').click();
+            await pageA.waitForFunction(() => document.querySelector('#saves-dialog')?.open === false);
             return { launchUrl, networkConnected: true, clientsOn: info.clientsOn, joinTicketSpent: true };
         });
 
@@ -460,8 +525,11 @@ async function main() {
             await waitForRoomDisconnectBanner(pageA, 30000);
             await pageA.waitForFunction(() => {
                 const badge = document.querySelector('#room-conn-badge');
-                return Boolean(badge?.dataset.state === 'disconnected' && badge.textContent === 'Terputus');
+                return Boolean(badge?.dataset.state === 'disconnected' && badge.textContent === 'Disconnected');
             });
+            const disconnectDismissBox = await pageA.locator('#btn-room-dismiss-banner').boundingBox();
+            assert.ok(disconnectDismissBox, 'Disconnect banner dismiss button has no viewport bounding box.');
+            assert.ok(disconnectDismissBox.width <= 24 && disconnectDismissBox.height <= 24 && Math.abs(disconnectDismissBox.width - disconnectDismissBox.height) <= 1, 'Disconnect banner dismiss button must be square and no larger than 24px.');
             await screenshot(pageA, '07_disconnect_banner.png');
 
             await platform.orchestrator.wakeRoom(publicRoomId);
@@ -475,16 +543,21 @@ async function main() {
             assert.equal(awakeRoom?.status, 'ready', `Room did not return to ready after wake (status ${awakeRoom?.status}).`);
             const awakeInfo = await queryGameInfo({ host: awakeRoom.server_host, port: awakeRoom.server_port, timeoutMs: 5000 });
             assert.equal(awakeInfo.serverRevision, report.revision);
+            assert.equal(await pageA.locator('#btn-room-rejoin').innerText(), 'Reconnect');
+            await pageA.locator('#btn-room-rejoin').waitFor({ state: 'visible' });
             await pageA.locator('#btn-room-rejoin').click();
             await pageA.waitForFunction(() => {
                 const st = window.openttdNewGRF?.getNetworkStatus?.();
-                return Boolean(st && (st.connected === true || (st.networking === true && Number(st.own_client_id) > 0 && st.game_mode === 1)));
+                return Boolean(st && st.networking === true && Number(st.own_client_id) > 0 && st.game_mode === 1);
             }, null, { timeout: 45000 });
             const joinedRoom = platform.store.getRoomInternal(publicRoomId);
             const joinedInfo = await queryGameInfo({ host: joinedRoom.server_host, port: joinedRoom.server_port, timeoutMs: 5000 });
             assert.ok(joinedInfo.clientsOn >= 1, `Rejoined live server reports ${joinedInfo.clientsOn} connected clients.`);
             await pageA.waitForFunction(() => document.querySelector('#room-disconnect-banner')?.hidden === true);
-            await pageA.waitForFunction(() => document.querySelector('#room-conn-badge')?.dataset.state === 'connected');
+            await pageA.waitForFunction(() => {
+                const badge = document.querySelector('#room-conn-badge');
+                return Boolean(badge?.dataset.state === 'connected' && badge.textContent === 'Online');
+            });
             return { snapshotId: snapshot.snapshot_id, snapshotVerified: snapshot.verified, wokeToReady: true, clientsOn: joinedInfo.clientsOn, freshTicketRejoin: true };
         });
 
