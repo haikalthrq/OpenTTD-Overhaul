@@ -2372,3 +2372,221 @@ describe('Round 5 staging regression gates', () => {
         }
     });
 });
+
+describe('Phase F1 OpenSFX staging and service-worker caching', () => {
+    const opensfxPath = 'baseset/opensfx-1.0.3.tar';
+
+    function createCliStageFixture() {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ottd-opensfx-stage-'));
+        const buildDir = path.join(tmp, 'build');
+        fs.mkdirSync(path.join(buildDir, 'icons'), { recursive: true });
+        for (const rel of REQUIRED_CORE_FILES) {
+            const content = rel === 'sw.js'
+                ? SW_SOURCE
+                : rel === 'THIRD_PARTY_NOTICES.txt'
+                    ? '\n__CORRESPONDING_SOURCE_COMMIT__\n__CORRESPONDING_SOURCE_URL__\n'
+                    : `test build asset: ${rel}\n`;
+            fs.writeFileSync(path.join(buildDir, rel), content);
+        }
+        const opensfxTar = makeUstarTar([['opensfx/sound.dat', 'sound-data']]);
+        const opensfxFile = path.join(tmp, 'opensfx-1.0.3.tar');
+        fs.writeFileSync(opensfxFile, opensfxTar);
+        return { tmp, buildDir, opensfxFile, opensfxTar, cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+    }
+
+    test('CLI refuses a custom OpenSFX SHA-256 without --allow-custom-opensfx', () => {
+        const { tmp, buildDir, opensfxFile, cleanup } = createCliStageFixture();
+        const outDir = path.join(tmp, 'out-rejected');
+        try {
+            assert.throws(
+                () => execFileSync(process.execPath, [
+                    STAGE_CLI_PATH,
+                    '--build-dir', buildDir,
+                    '--out-dir', outDir,
+                    '--opensfx', opensfxFile,
+                    '--build-id', 'f1-opensfx-reject',
+                    '--allow-dirty',
+                ], { encoding: 'utf8', stdio: 'pipe' }),
+                (err) => err.status === 1 && /OpenSFX 1\.0\.3 SHA-256 mismatch/.test(String(err.stderr))
+            );
+            assert.equal(fs.existsSync(outDir), false);
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('CLI stages OpenSFX as an optional asset outside core_assets when custom SHA is allowed', () => {
+        const { tmp, buildDir, opensfxFile, opensfxTar, cleanup } = createCliStageFixture();
+        const outDir = path.join(tmp, 'out-staged');
+        try {
+            const result = JSON.parse(execFileSync(process.execPath, [
+                STAGE_CLI_PATH,
+                '--build-dir', buildDir,
+                '--out-dir', outDir,
+                '--opensfx', opensfxFile,
+                '--build-id', 'f1-opensfx-custom',
+                '--allow-dirty',
+                '--allow-custom-opensfx',
+            ], { encoding: 'utf8', stdio: 'pipe' }));
+            const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'build-manifest.json'), 'utf8'));
+            const stagedPath = path.join(outDir, opensfxPath);
+            assert.equal(result.ok, true);
+            assert.deepEqual(fs.readFileSync(stagedPath), Buffer.from(opensfxTar));
+            assert.deepEqual(manifest.optional_assets.opensfx, {
+                id: 'opensfx-1.0.3',
+                path: opensfxPath,
+                sha256: sha256Hex(opensfxTar),
+                bytes: opensfxTar.byteLength,
+                license: 'CC-BY-SA-3.0 / GPL-2.0-or-later / CDDL-1.1',
+                source_url: 'https://www.openttd.org/downloads/opensfx-releases/1.0.3',
+            });
+            assert.equal(manifest.core_assets.some((asset) => asset.path === opensfxPath), false);
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('service worker verifies, caches, and serves OpenSFX offline from WARM_CACHE', async () => {
+        const scope = 'https://game.example.com/';
+        const opensfxBytes = makeUstarTar([['opensfx/sound.dat', 'sound-data']]);
+        const opensfxUrl = scope + opensfxPath;
+        const { manifest, map, scopeId } = makeCanonicalBundle({
+            scope,
+            buildId: 'f1-opensfx-cache',
+            manifestMutator: (value) => {
+                value.optional_assets = {
+                    opensfx: {
+                        id: 'opensfx-1.0.3',
+                        path: opensfxPath,
+                        bytes: opensfxBytes.byteLength,
+                        sha256: sha256Hex(opensfxBytes),
+                    },
+                };
+            },
+        });
+        let online = true;
+        let opensfxFetches = 0;
+        const sw = loadServiceWorker({
+            source: makeStampedSw('f1-opensfx-cache', manifest),
+            scope,
+            fetchImpl: async (url) => {
+                const urlString = String(url);
+                if (urlString === opensfxUrl) {
+                    opensfxFetches += 1;
+                    if (!online) throw new Error('offline');
+                    return makeMockResponse(opensfxBytes, {
+                        headers: { 'content-type': 'application/x-tar' },
+                        url: opensfxUrl,
+                    });
+                }
+                return map.get(urlString)?.() ?? makeMockResponse('missing', { status: 404, url: urlString });
+            },
+        });
+
+        await sw.dispatchLifecycle('install');
+        const first = await sw.dispatchFetch(makeMockRequest(opensfxUrl));
+        assert.equal(first.responded, true);
+        assert.equal(first.response.status, 200);
+        assert.deepEqual(Buffer.from(await first.response.arrayBuffer()), Buffer.from(opensfxBytes));
+        assert.equal(manifest.optional_assets.opensfx.sha256, sha256Hex(opensfxBytes));
+        const warmCache = sw.cacheEnv.store.get(`openttd-warm-${scopeId}`);
+        assert.ok(warmCache?.has(opensfxUrl));
+
+        online = false;
+        const offline = await sw.dispatchFetch(makeMockRequest(opensfxUrl));
+        assert.equal(offline.response.status, 200);
+        assert.deepEqual(Buffer.from(await offline.response.arrayBuffer()), Buffer.from(opensfxBytes));
+        assert.equal(opensfxFetches, 1);
+    });
+
+    test('returns verified OpenSFX when warm-cache storage is full', async () => {
+        const scope = 'https://game.example.com/';
+        const opensfxBytes = makeUstarTar([['opensfx/sound.dat', 'sound-data']]);
+        const opensfxUrl = scope + opensfxPath;
+        const { manifest, map, scopeId } = makeCanonicalBundle({
+            scope,
+            buildId: 'f1-opensfx-quota',
+            manifestMutator: (value) => {
+                value.optional_assets = {
+                    opensfx: {
+                        id: 'opensfx-1.0.3',
+                        path: opensfxPath,
+                        bytes: opensfxBytes.byteLength,
+                        sha256: sha256Hex(opensfxBytes),
+                    },
+                };
+            },
+        });
+        const warmCacheName = `openttd-warm-${scopeId}`;
+        const sw = loadServiceWorker({
+            source: makeStampedSw('f1-opensfx-quota', manifest),
+            scope,
+            onPut: async ({ cacheName, key }) => {
+                if (cacheName === warmCacheName && key === opensfxUrl) {
+                    const error = new Error('optional cache quota exceeded');
+                    error.name = 'QuotaExceededError';
+                    throw error;
+                }
+            },
+            fetchImpl: async (url) => {
+                const urlString = String(url);
+                if (urlString === opensfxUrl) {
+                    return makeMockResponse(opensfxBytes, {
+                        headers: { 'content-type': 'application/x-tar' },
+                        url: opensfxUrl,
+                    });
+                }
+                return map.get(urlString)?.() ?? makeMockResponse('missing', { status: 404, url: urlString });
+            },
+        });
+
+        await sw.dispatchLifecycle('install');
+        const result = await sw.dispatchFetch(makeMockRequest(opensfxUrl));
+        assert.equal(result.responded, true);
+        assert.equal(result.response.status, 200);
+        assert.deepEqual(Buffer.from(await result.response.arrayBuffer()), Buffer.from(opensfxBytes));
+        assert.equal(sw.cacheEnv.store.get(warmCacheName)?.has(opensfxUrl), false);
+    });
+
+    test('service worker rejects OpenSFX bytes that do not match optional_assets.opensfx.sha256', async () => {
+        const scope = 'https://game.example.com/';
+        const opensfxBytes = makeUstarTar([['opensfx/sound.dat', 'sound-data']]);
+        const tampered = opensfxBytes.slice();
+        tampered[512] ^= 1;
+        const opensfxUrl = scope + opensfxPath;
+        const { manifest, map, scopeId } = makeCanonicalBundle({
+            scope,
+            buildId: 'f1-opensfx-tampered',
+            manifestMutator: (value) => {
+                value.optional_assets = {
+                    opensfx: {
+                        id: 'opensfx-1.0.3',
+                        path: opensfxPath,
+                        bytes: opensfxBytes.byteLength,
+                        sha256: sha256Hex(opensfxBytes),
+                    },
+                };
+            },
+        });
+        const sw = loadServiceWorker({
+            source: makeStampedSw('f1-opensfx-tampered', manifest),
+            scope,
+            fetchImpl: async (url) => {
+                const urlString = String(url);
+                if (urlString === opensfxUrl) {
+                    return makeMockResponse(tampered, {
+                        headers: { 'content-type': 'application/x-tar' },
+                        url: opensfxUrl,
+                    });
+                }
+                return map.get(urlString)?.() ?? makeMockResponse('missing', { status: 404, url: urlString });
+            },
+        });
+
+        assert.notEqual(sha256Hex(tampered), manifest.optional_assets.opensfx.sha256);
+        const rejected = await sw.dispatchFetch(makeMockRequest(opensfxUrl));
+        assert.equal(rejected.response.status, 503);
+        assert.match(await rejected.response.text(), /Integrity verification failed/);
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${scopeId}`), false);
+    });
+});

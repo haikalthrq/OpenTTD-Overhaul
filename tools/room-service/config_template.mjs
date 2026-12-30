@@ -53,6 +53,7 @@ export function renderDedicatedConfig({
     autosaveIntervalMinutes = 5,
     maxNumAutosaves = 6,
     serverPort,
+    spectatorPort = 0,
     allowSmallMapForTest = false,
 } = {}) {
     if (!room || typeof room !== 'object') throw new TypeError('room is required.');
@@ -61,6 +62,8 @@ export function renderDedicatedConfig({
     integerInRange(autosaveIntervalMinutes, 0, 65535, 'autosaveIntervalMinutes');
     integerInRange(maxNumAutosaves, 0, 65535, 'maxNumAutosaves');
     integerInRange(serverPort, 1, 65535, 'serverPort');
+    integerInRange(spectatorPort, 0, 65535, 'spectatorPort');
+    if (spectatorPort !== 0 && spectatorPort === serverPort) throw new RangeError('spectatorPort must be distinct from serverPort.');
     const mapX = mapDimensionToLog2(room.map_width, { allowSmallMapForTest });
     const mapY = mapDimensionToLog2(room.map_height, { allowSmallMapForTest });
     const landscapeByName = { temperate: 0, arctic: 1, tropic: 2, toyland: 3 };
@@ -107,6 +110,7 @@ export function renderDedicatedConfig({
         'min_active_clients = 0',
         'pause_on_join = false',
         `server_port = ${serverPort}`,
+        `spectator_port = ${spectatorPort}`,
         'server_admin_port = 0',
         'allow_insecure_admin_login = false',
         'reload_cfg = false',
@@ -132,6 +136,7 @@ export function buildDockerRunSpec({
     image,
     worldDir,
     gamePort,
+    spectatorPort = 0,
     configPath,
     snapshotPath = null,
     uid = 1000,
@@ -144,6 +149,8 @@ export function buildDockerRunSpec({
     if (typeof worldDir !== 'string' || !path.isAbsolute(worldDir)) throw new TypeError('worldDir must be absolute.');
     if (uid === 0 || gid === 0 || !Number.isInteger(uid) || uid < 1 || !Number.isInteger(gid) || gid < 1) throw new RangeError('Docker uid and gid must be positive non-root integers.');
     integerInRange(gamePort, 1, 65535, 'gamePort');
+    integerInRange(spectatorPort, 0, 65535, 'spectatorPort');
+    if (spectatorPort !== 0 && spectatorPort === gamePort) throw new RangeError('spectatorPort must be distinct from gamePort.');
     if (typeof configPath !== 'string' || !path.isAbsolute(configPath)) throw new TypeError('configPath must be absolute.');
     if (snapshotPath !== null && (typeof snapshotPath !== 'string' || !path.isAbsolute(snapshotPath))) throw new TypeError('snapshotPath must be null or absolute.');
     if (typeof cpus !== 'string' || !/^\d+(?:\.\d+)?$/.test(cpus)) throw new TypeError('cpus must be a positive decimal string.');
@@ -158,6 +165,7 @@ export function buildDockerRunSpec({
         image,
         '-D', `0.0.0.0:${gamePort}`, '-c', containerPath(worldDir, configPath, 'configPath'), '-x',
     ];
+    if (spectatorPort !== 0) args.splice(args.indexOf(image), 0, '-p', `127.0.0.1:${spectatorPort}:${spectatorPort}/tcp`);
     if (snapshotPath !== null) args.push('-g', containerPath(worldDir, snapshotPath, 'snapshotPath'));
     return { command: 'docker', args };
 }

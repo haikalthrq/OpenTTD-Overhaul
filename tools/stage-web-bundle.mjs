@@ -15,6 +15,10 @@ export const PINNED_OPENGFX_ID = 'opengfx-7.1';
 export const PINNED_OPENGFX_PATH = 'baseset/opengfx-7.1.tar';
 export const PINNED_OPENGFX_SHA256 = '87b287d4e9cad5f04e4f7c78ab6016a50f7a19c3b4c4bd8cc00aa273b15d60be';
 export const PINNED_OPENGFX_SOURCE_URL = 'https://www.openttd.org/downloads/opengfx-releases/7.1';
+export const PINNED_OPENSFX_ID = 'opensfx-1.0.3';
+export const PINNED_OPENSFX_PATH = 'baseset/opensfx-1.0.3.tar';
+export const PINNED_OPENSFX_SHA256 = '531a243c5f0742e34d53704263302bbb847a3dc1e618831097ee940088b7b879';
+export const PINNED_OPENSFX_SOURCE_URL = 'https://www.openttd.org/downloads/opensfx-releases/1.0.3';
 
 export const MANIFEST_CORE_ASSET_FILES = [
     'THIRD_PARTY_NOTICES.txt',
@@ -52,11 +56,13 @@ function usage() {
         '  --build-dir <dir>        Directory containing built web assets (required)',
         '  --out-dir <dir>          Separate output directory (required; must not overlap --build-dir)',
         '  --opengfx <tarPath>      Path to OpenGFX 7.1 tar to verify and stage into baseset/',
+        '  --opensfx <tarPath>      Optional OpenSFX 1.0.3 tar to verify and stage into baseset/',
         '  --build-id <id>          Explicit build identifier (^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, not __DEV__)',
         '  --source-commit <sha>    40-hex commit of the corresponding source (default: git HEAD)',
         '  --source-url <url>       Immutable https source archive URL (default: GitHub archive of the commit)',
         '  --allow-dirty            Allow a dirty tree or unverified build artifacts (local previews only)',
         '  --allow-custom-opengfx   Skip pinned OpenGFX 7.1 SHA-256 check (testing only)',
+        '  --allow-custom-opensfx   Skip pinned OpenSFX 1.0.3 SHA-256 check (testing only)',
         '  --help, -h               Show this help message',
     ].join('\n');
 }
@@ -66,10 +72,12 @@ export function parseArgs(argv) {
         buildDir: null,
         outDir: null,
         opengfx: null,
+        opensfx: null,
         buildId: null,
         sourceCommit: null,
         sourceUrl: null,
         allowCustomOpengfx: false,
+        allowCustomOpensfx: false,
         allowDirty: false,
         help: false,
     };
@@ -86,6 +94,10 @@ export function parseArgs(argv) {
         }
         if (arg === '--allow-custom-opengfx') {
             opts.allowCustomOpengfx = true;
+            continue;
+        }
+        if (arg === '--allow-custom-opensfx') {
+            opts.allowCustomOpensfx = true;
             continue;
         }
 
@@ -112,6 +124,8 @@ export function parseArgs(argv) {
             opts.outDir = takeValue();
         } else if (flag === '--opengfx') {
             opts.opengfx = takeValue();
+        } else if (flag === '--opensfx') {
+            opts.opensfx = takeValue();
         } else if (flag === '--build-id') {
             opts.buildId = takeValue();
         } else if (flag === '--source-commit') {
@@ -204,6 +218,36 @@ function readRegularFileNoSymlink(filePath, label, containmentRoot = null) {
     } finally {
         fs.closeSync(fd);
     }
+}
+
+function isValidUstarTar(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.byteLength < 1024 || buffer.byteLength % 512 !== 0) return false;
+    let offset = 0;
+    let sawEnd = false;
+    while (offset + 512 <= buffer.byteLength) {
+        const header = buffer.subarray(offset, offset + 512);
+        if (header.every((byte) => byte === 0)) {
+            sawEnd = true;
+            break;
+        }
+        const magic = buffer.subarray(offset + 257, offset + 263).toString('ascii');
+        if (magic !== 'ustar\0' && magic !== 'ustar ') return false;
+        const checksumField = buffer.subarray(offset + 148, offset + 156).toString('ascii').replace(/[\0 ]+$/g, '').trim();
+        if (!/^[0-7]+$/.test(checksumField)) return false;
+        const expectedChecksum = parseInt(checksumField, 8);
+        let actualChecksum = 0;
+        for (let i = 0; i < 512; i++) actualChecksum += i >= 148 && i < 156 ? 32 : header[i];
+        if (actualChecksum !== expectedChecksum) return false;
+        const sizeField = buffer.subarray(offset + 124, offset + 136).toString('ascii').replace(/[\0 ]+$/g, '').trim();
+        const size = sizeField ? (/^[0-7]+$/.test(sizeField) ? parseInt(sizeField, 8) : NaN) : 0;
+        if (!Number.isSafeInteger(size) || size < 0) return false;
+        const next = offset + 512 + Math.ceil(size / 512) * 512;
+        if (next > buffer.byteLength) return false;
+        offset = next;
+    }
+    if (!sawEnd) return false;
+    for (let i = offset; i < buffer.byteLength; i++) if (buffer[i] !== 0) return false;
+    return true;
 }
 
 function ensureDirNoSymlink(outDir, relDir) {
@@ -670,6 +714,21 @@ export async function stageWebBundle(rawOpts) {
         }
     }
 
+    let opensfxData = null;
+    if (rawOpts.opensfx) {
+        const resolvedOpensfx = path.resolve(rawOpts.opensfx);
+        opensfxData = readRegularFileNoSymlink(resolvedOpensfx, '--opensfx');
+        if (!isValidUstarTar(opensfxData.buffer)) {
+            throw new Error('OpenSFX 1.0.3 archive is not a valid USTAR tar file.');
+        }
+        if (!rawOpts.allowCustomOpensfx && opensfxData.sha256 !== PINNED_OPENSFX_SHA256) {
+            throw new Error(
+                `OpenSFX 1.0.3 SHA-256 mismatch: expected ${PINNED_OPENSFX_SHA256}, got ${opensfxData.sha256}. ` +
+                'Refusing to stage unverified sound assets (pass --allow-custom-opensfx only for testing).'
+            );
+        }
+    }
+
     let buildId;
     if (rawOpts.buildId !== null && rawOpts.buildId !== undefined && rawOpts.buildId !== '') {
         if (rawOpts.buildId.trim().toLowerCase() === '__dev__') {
@@ -687,6 +746,9 @@ export async function stageWebBundle(rawOpts) {
         combined.update(opengfxData
             ? `baseset:${PINNED_OPENGFX_ID}\0${opengfxData.size_bytes}\0${opengfxData.sha256}\n`
             : 'baseset:none\n');
+        combined.update(opensfxData
+            ? `optional:${PINNED_OPENSFX_ID}\0${opensfxData.size_bytes}\0${opensfxData.sha256}\n`
+            : 'optional:opensfx:none\n');
         combined.update(`source:${source.commit || source.url}\n`);
         const shortBundle = combined.digest('hex').slice(0, 12);
         buildId = source.commit ? `bundle-${shortBundle}-${source.commit.slice(0, 9)}` : `bundle-${shortBundle}`;
@@ -713,11 +775,27 @@ export async function stageWebBundle(rawOpts) {
         };
     }
 
+    let optionalAssets = undefined;
+    if (opensfxData) {
+        writeBufferNoSymlink(outDir, PINNED_OPENSFX_PATH, opensfxData.buffer, opensfxData.size_bytes, opensfxData.sha256);
+        optionalAssets = {
+            opensfx: {
+                id: PINNED_OPENSFX_ID,
+                path: PINNED_OPENSFX_PATH,
+                sha256: opensfxData.sha256,
+                bytes: opensfxData.size_bytes,
+                license: 'CC-BY-SA-3.0 / GPL-2.0-or-later / CDDL-1.1',
+                source_url: PINNED_OPENSFX_SOURCE_URL,
+            },
+        };
+    }
+
     const manifest = {
         schema: 1,
         build_id: buildId,
         core_assets: coreAssets,
         baseset: basesetEntry,
+        ...(optionalAssets ? { optional_assets: optionalAssets } : {}),
         corresponding_source: {
             commit: source.commit,
             url: source.url,

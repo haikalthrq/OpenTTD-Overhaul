@@ -1,9 +1,9 @@
-/* OpenTTD Overhaul Web Shell Controller (Phase C1 & C3)
+/* OpenTTD Overhaul Web Shell Controller (Phase C1, C3 & F2b)
  * Manages the compact top-right save/offline HUD and the native modal
  * <dialog id="saves-dialog"> for storage persistence, lock visibility,
  * savegame inspection, export (.sav + .meta.json), safe new-slot import,
- * Service Worker registration, honest offline readiness verification, and
- * safe cache clearing (never deleting IndexedDB saves).
+ * Service Worker registration, honest offline readiness verification, safe
+ * cache clearing (never deleting IndexedDB saves), and local world bookmarks.
  */
 (function() {
     'use strict';
@@ -72,11 +72,14 @@
     var lastAnnouncedRelease = false;
     var swRegistration = null;
     var swRegisterStarted = false;
+    var buildManifestPromise = null;
     var activeRoomCtx = null;
     var activeRoomManifest = null;
     var roomDisconnectTimer = null;
     var roomEverConnected = false;
     var roomRejoinRunning = false;
+    var currentBookmarkView = { in_game: false, world_key: '', stations: [] };
+    var companyReserveEnabled = false;
     var lastOfflineStatus = {
         swActive: false,
         engineReady: false,
@@ -93,6 +96,219 @@
             return null;
         }
         return document.getElementById(id);
+    }
+
+    function getBuildManifest() {
+        if (!buildManifestPromise) {
+            buildManifestPromise = typeof fetch === 'function'
+                ? fetch('./build-manifest.json', { credentials: 'same-origin' }).then(function(res) {
+                    if (!res || res.status !== 200 || typeof res.json !== 'function') throw new Error('Build manifest is unavailable.');
+                    return res.json();
+                })
+                : Promise.reject(new Error('Build manifest is unavailable.'));
+            buildManifestPromise = buildManifestPromise.catch(function(err) {
+                buildManifestPromise = null;
+                throw err;
+            });
+        }
+        return buildManifestPromise;
+    }
+
+    function setSoundButton(button, state, title) {
+        if (!button) return;
+        button.textContent = state === 'loading' ? 'Sound: Loading…'
+            : state === 'on' ? 'Sound: On'
+                : state === 'unavailable' ? 'Sound: Unavailable' : 'Sound: Off';
+        button.setAttribute('aria-pressed', state === 'on' ? 'true' : 'false');
+        if (title) button.title = title;
+        else button.title = 'Toggle OpenSFX sound effects';
+    }
+
+    function saveAudioPreference(enabled) {
+        try {
+            if (typeof localStorage !== 'undefined') localStorage.setItem('openttd.audio.enabled', enabled ? '1' : '0');
+        } catch (_err) {
+            /* Audio control still works for this session when storage is unavailable. */
+        }
+    }
+
+    function reflectAudioPreference() {
+        var button = getEl('btn-sound');
+        var api = typeof window !== 'undefined' && window ? window.openttdAudio : null;
+        var pref = null;
+        try { pref = localStorage.getItem('openttd.audio.enabled'); } catch (_err) {}
+        if (!button) return;
+        if (pref !== '1') {
+            setSoundButton(button, 'off');
+            if (!api || typeof api.getStatus !== 'function' || typeof api.setMuted !== 'function') return;
+            var startedAt = Date.now();
+            var attempts = 0;
+            var muteWhenReady = function() {
+                var enabled = false;
+                try { enabled = localStorage.getItem('openttd.audio.enabled') === '1'; } catch (_err) {}
+                if (enabled || button.getAttribute('aria-pressed') === 'true' || button.getAttribute('aria-busy') === 'true') return;
+                var current = null;
+                try { current = api.getStatus(); } catch (_err) {}
+                var scanComplete = false;
+                try {
+                    var networkStatus = window.openttdNewGRF && typeof window.openttdNewGRF.getNetworkStatus === 'function'
+                        ? window.openttdNewGRF.getNetworkStatus() : null;
+                    scanComplete = Boolean(networkStatus && networkStatus.scan_completed === true);
+                } catch (_err) {}
+                if (current && current.driver === 'sdl') {
+                    if (current.paused !== true) Promise.resolve(api.setMuted(true)).catch(function() {});
+                    return;
+                }
+                if (scanComplete || Date.now() - startedAt >= 10000 || attempts >= 100) return;
+                attempts += 1;
+                setTimeout(muteWhenReady, 100);
+            };
+            muteWhenReady();
+            return;
+        }
+        if (!api || typeof api.enableOpenSFX !== 'function') return;
+        var current = typeof api.getStatus === 'function' ? api.getStatus() : null;
+        if (current && current.sound_set === 'OpenSFX') {
+            setSoundButton(button, 'on');
+            return;
+        }
+        setSoundButton(button, 'loading');
+        getBuildManifest().then(function(manifest) {
+            return api.enableOpenSFX({ manifest: manifest });
+        }).then(function(result) {
+            if (result && result.ok) setSoundButton(button, 'on');
+            else setSoundButton(button, 'unavailable', result && result.message ? result.message : 'OpenSFX is unavailable.');
+        }).catch(function(err) {
+            setSoundButton(button, 'unavailable', err && err.message ? err.message : 'OpenSFX is unavailable.');
+        });
+    }
+
+    function hasOpenDialog() {
+        if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+            var dialogs = document.querySelectorAll('dialog[open]');
+            for (var i = 0; i < dialogs.length; i++) if (dialogs[i].open) return true;
+        }
+        return Boolean((getEl('saves-dialog') && getEl('saves-dialog').open) ||
+            (getEl('bookmarks-dialog') && getEl('bookmarks-dialog').open) ||
+            (getEl('newgrf-join-dialog') && getEl('newgrf-join-dialog').open));
+    }
+
+    function setCanvasCursorClass(canvas, enabled) {
+        if (!canvas) return;
+        if (canvas.classList && typeof canvas.classList.toggle === 'function') {
+            canvas.classList.toggle('ottd-cursor-active', enabled);
+            return;
+        }
+        var classes = String(canvas.className || '').split(/\s+/).filter(Boolean);
+        var found = classes.indexOf('ottd-cursor-active');
+        if (enabled && found === -1) classes.push('ottd-cursor-active');
+        if (!enabled && found !== -1) classes.splice(found, 1);
+        canvas.className = classes.join(' ');
+    }
+
+    function syncCanvasCursorState(restoreFocus) {
+        var canvas = getEl('canvas');
+        if (!canvas) return;
+        var visible = !canvas.style || canvas.style.display !== 'none';
+        var active = visible && !hasOpenDialog();
+        setCanvasCursorClass(canvas, active);
+        if (active && restoreFocus && typeof canvas.focus === 'function') canvas.focus();
+    }
+
+    function isEditableActiveElement() {
+        var active = typeof document !== 'undefined' && document ? document.activeElement : null;
+        if (!active) return false;
+        var tag = String(active.tagName || '').toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable === true;
+    }
+
+    function shouldGuardBrowserInput() {
+        return !hasOpenDialog() && !isEditableActiveElement();
+    }
+
+    function bindAudioAndFullscreenControls() {
+        var soundButton = getEl('btn-sound');
+        if (soundButton && typeof soundButton.addEventListener === 'function') {
+            soundButton.addEventListener('click', function() {
+                var pressed = soundButton.getAttribute('aria-pressed') === 'true';
+                var api = typeof window !== 'undefined' && window ? window.openttdAudio : null;
+                if (pressed) {
+                    saveAudioPreference(false);
+                    if (api && typeof api.setMuted === 'function') Promise.resolve(api.setMuted(true)).catch(function() {});
+                    setSoundButton(soundButton, 'off');
+                    return;
+                }
+                if (soundButton.getAttribute('aria-busy') === 'true') return;
+                if (!api || typeof api.enableOpenSFX !== 'function') {
+                    saveAudioPreference(false);
+                    setSoundButton(soundButton, 'unavailable', 'OpenSFX audio controls are unavailable.');
+                    return;
+                }
+                soundButton.setAttribute('aria-busy', 'true');
+                setSoundButton(soundButton, 'loading');
+                getBuildManifest().then(function(manifest) {
+                    return api.enableOpenSFX({ manifest: manifest });
+                }).then(function(result) {
+                    if (result && result.ok) {
+                        saveAudioPreference(true);
+                        setSoundButton(soundButton, 'on');
+                    } else {
+                        saveAudioPreference(false);
+                        setSoundButton(soundButton, 'unavailable', result && result.message ? result.message : 'OpenSFX is unavailable.');
+                    }
+                }).catch(function(err) {
+                    saveAudioPreference(false);
+                    setSoundButton(soundButton, 'unavailable', err && err.message ? err.message : 'OpenSFX is unavailable.');
+                }).finally(function() {
+                    soundButton.removeAttribute('aria-busy');
+                });
+            });
+        }
+
+        var fullscreenButton = getEl('btn-fullscreen');
+        if (fullscreenButton && typeof fullscreenButton.addEventListener === 'function') {
+            if (typeof document.fullscreenEnabled === 'boolean' && !document.fullscreenEnabled) {
+                fullscreenButton.hidden = true;
+                fullscreenButton.disabled = true;
+            } else {
+                var syncFullscreenButton = function() {
+                    var active = Boolean(document.fullscreenElement);
+                    fullscreenButton.textContent = active ? 'Exit full' : 'Fullscreen';
+                    fullscreenButton.setAttribute('aria-pressed', active ? 'true' : 'false');
+                };
+                fullscreenButton.addEventListener('click', function() {
+                    var work = document.fullscreenElement
+                        ? (typeof document.exitFullscreen === 'function' ? document.exitFullscreen() : null)
+                        : (document.documentElement && typeof document.documentElement.requestFullscreen === 'function'
+                            ? document.documentElement.requestFullscreen() : null);
+                    Promise.resolve(work).catch(function() {});
+                });
+                if (typeof document.addEventListener === 'function') document.addEventListener('fullscreenchange', syncFullscreenButton);
+                syncFullscreenButton();
+            }
+        }
+    }
+
+    function bindBrowserInputGuards() {
+        if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+            window.addEventListener('keydown', function(ev) {
+                if (!ev || !shouldGuardBrowserInput()) return;
+                var key = String(ev.key || '');
+                var lowerKey = key.toLowerCase();
+                var command = Boolean(ev.ctrlKey || ev.metaKey);
+                if ((command && (lowerKey === 's' || lowerKey === 'f')) || /^F(?:[1-9]|10)$/.test(key)) {
+                    if (typeof ev.preventDefault === 'function') ev.preventDefault();
+                }
+            }, true);
+        }
+        var canvas = getEl('canvas');
+        if (!canvas || typeof canvas.addEventListener !== 'function') return;
+        canvas.addEventListener('mousedown', function(ev) {
+            if (ev && ev.button === 1 && shouldGuardBrowserInput() && typeof ev.preventDefault === 'function') ev.preventDefault();
+        });
+        canvas.addEventListener('wheel', function(ev) {
+            if (ev && ev.ctrlKey && shouldGuardBrowserInput() && typeof ev.preventDefault === 'function') ev.preventDefault();
+        }, { passive: false });
     }
 
     function parseRoomLaunchHash(hashStr) {
@@ -118,7 +334,7 @@
         var savedSession = null;
         try {
             if (typeof window === 'undefined' || !window || !window.sessionStorage) {
-                return { roomId: roomId, roomName: '', apiBase: '', inviteToken: null, authToken: null, playerName: '' };
+                return { roomId: roomId, roomName: '', apiBase: '', inviteToken: null, authToken: null, playerName: '', rolePreference: '' };
             }
             var handoffRaw = window.sessionStorage.getItem('openttd.lobby.handoff');
             var sessionRaw = window.sessionStorage.getItem('openttd.lobby.session');
@@ -138,6 +354,7 @@
             inviteToken: matchesRoom && typeof handoff.inviteToken === 'string' && handoff.inviteToken ? handoff.inviteToken : null,
             authToken: savedSession && typeof savedSession.token === 'string' && savedSession.token ? savedSession.token : null,
             playerName: matchesRoom && typeof handoff.playerName === 'string' ? handoff.playerName : '',
+            rolePreference: matchesRoom && (handoff.rolePreference === 'spectator' || handoff.rolePreference === 'player') ? handoff.rolePreference : '',
         };
     }
 
@@ -228,12 +445,19 @@
                 }
             } catch (_storageErr) {}
         }
+        var sessionPayload = {
+            expected_build_id: manifest.build_id,
+            expected_world_generation: manifest.world_generation,
+        };
+        if (ctx.rolePreference === 'spectator' || ctx.rolePreference === 'player') {
+            sessionPayload.role_preference = ctx.rolePreference;
+        }
         var response = await fetcher(safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/sessions', {
             method: 'POST',
             credentials: 'same-origin',
             cache: 'no-store',
             headers: roomApiHeaders(ctx),
-            body: JSON.stringify({ expected_build_id: manifest.build_id, expected_world_generation: manifest.world_generation }),
+            body: JSON.stringify(sessionPayload),
         });
         var data = response && response.ok ? await readRoomResponseJson(response) : null;
         if (response && response.status === 503) throw new Error('Server is starting or waking up. Please try again shortly.');
@@ -244,7 +468,7 @@
         if (!window.openttdRoomSession || typeof window.openttdRoomSession.setSession !== 'function') {
             throw new Error('Room connection router is unavailable.');
         }
-        var connectionString = data && data.role === 'spectator' ? '127.0.0.1:3979#255' : '127.0.0.1:3979';
+        var connectionString = '127.0.0.1:3979';
         window.openttdRoomSession.setSession({
             roomId: ctx.roomId,
             gatewayBaseUrl: data.gateway_ws_url,
@@ -252,7 +476,7 @@
             joinTicket: data.join_ticket,
             logicalServer: '127.0.0.1:3979',
         });
-        return { connectionString: connectionString, clientName: ctx.playerName || '' };
+        return { connectionString: connectionString, clientName: ctx.playerName || '', role: data.role };
     }
 
     function showRoomDisconnectBanner(message) {
@@ -401,7 +625,7 @@
             }
             var params = await requestFreshRoomSession(activeRoomCtx, latestManifest);
             if (!window.openttdNewGRF || typeof window.openttdNewGRF.connectGame !== 'function') throw new Error('Room connection service is unavailable.');
-            var connected = await window.openttdNewGRF.connectGame(params.connectionString, { clientName: params.clientName });
+            var connected = await window.openttdNewGRF.connectGame(params.connectionString, { clientName: params.clientName, role: params.role });
             if (!connected) throw new Error('OpenTTD could not start the reconnect attempt.');
             hideRoomDisconnectBanner();
             startRoomDisconnectMonitor();
@@ -457,8 +681,10 @@
                 /* Fall back to live region when ariaNotify throws or is restricted. */
             }
         }
+        var bookmarksDialog = getEl('bookmarks-dialog');
         var dialog = getEl('saves-dialog');
-        var sr = (dialog && dialog.open) ? (getEl('dialog-sr-status') || getEl('sr-status')) : getEl('sr-status');
+        var sr = bookmarksDialog && bookmarksDialog.open ? getEl('bookmarks-sr-status') :
+            ((dialog && dialog.open) ? (getEl('dialog-sr-status') || getEl('sr-status')) : getEl('sr-status'));
         if (sr) {
             sr.textContent = text;
         }
@@ -1273,12 +1499,260 @@
         });
     }
 
+    function getBookmarksApi() {
+        return typeof window !== 'undefined' && window ? window.openttdBookmarks : null;
+    }
+
+    function getCompanyReserveApi() {
+        return typeof window !== 'undefined' && window ? window.openttdCompanyReserve : null;
+    }
+
+    function setBookmarksFeedback(message, kind) {
+        setFeedback('bookmarks-feedback', message, kind);
+        if (message) announce(message);
+    }
+
+    function formatCompanyReserveAmount(value) {
+        return typeof value === 'number' && Number.isFinite(value) ? String(Math.trunc(value)) : '0';
+    }
+
+    function formatMoney(value) {
+        return '£' + Number(value).toLocaleString('en-GB');
+    }
+
+    function refreshCompanyReserve() {
+        var api = getCompanyReserveApi();
+        var status = null;
+        try {
+            if (api && typeof api.getStatus === 'function') status = api.getStatus();
+        } catch (_err) {
+            status = null;
+        }
+        var hasCompany = Boolean(status && status.in_game === true && status.has_company === true);
+        companyReserveEnabled = hasCompany;
+        var input = getEl('company-reserve-input');
+        var setButton = getEl('company-reserve-set-btn');
+        var clearButton = getEl('company-reserve-clear-btn');
+        if (input) {
+            input.disabled = !hasCompany;
+            if (hasCompany) input.value = formatCompanyReserveAmount(status.cash_reserve);
+        }
+        if (setButton) setButton.disabled = !hasCompany;
+        if (clearButton) clearButton.disabled = !hasCompany;
+        var summary = getEl('company-reserve-summary');
+        if (!summary) return;
+        summary.textContent = hasCompany
+            ? 'Cash: ' + formatMoney(status.money) + ' · Reserve: ' + formatMoney(status.cash_reserve) + ' · Spendable: ' + formatMoney(status.spendable)
+            : 'Join or start a company to configure a protected cash reserve.';
+    }
+
+    function requestCompanyReserve(amount) {
+        if (!companyReserveEnabled) {
+            setBookmarksFeedback('Join or start a company to configure a protected cash reserve.', 'warn');
+            return false;
+        }
+        if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isInteger(amount) || amount < 0 || amount > 1000000000) {
+            setBookmarksFeedback('Invalid reserve amount. Expected an integer between 0 and 1000000000.', 'error');
+            return false;
+        }
+        var api = getCompanyReserveApi();
+        if (!api || typeof api.setReserve !== 'function' || !api.setReserve(amount)) {
+            setBookmarksFeedback('The company cash reserve could not be updated.', 'error');
+            return false;
+        }
+        refreshCompanyReserve();
+        setBookmarksFeedback('Requested company cash reserve update to ' + amount + '.', 'ok');
+        return true;
+    }
+
+    function handleCompanyReserveSubmit(event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        var input = getEl('company-reserve-input');
+        var text = input ? String(input.value).trim() : '';
+        if (text === '') {
+            setBookmarksFeedback('Invalid reserve amount. Expected an integer between 0 and 1000000000.', 'error');
+            return;
+        }
+        requestCompanyReserve(Number(text));
+    }
+
+    function handleCompanyReserveClear() {
+        requestCompanyReserve(0);
+    }
+
+    function validBookmarkPosition(item) {
+        return item && Number.isSafeInteger(item.tile) && item.tile >= 0 &&
+            Number.isSafeInteger(item.x) && item.x >= 0 && Number.isSafeInteger(item.y) && item.y >= 0;
+    }
+
+    function closeBookmarksDialog() {
+        var dialog = getEl('bookmarks-dialog');
+        if (dialog && dialog.open && typeof dialog.close === 'function') dialog.close();
+    }
+
+    function goToBookmark(tile) {
+        var api = getBookmarksApi();
+        if (api && typeof api.scrollToTile === 'function' && api.scrollToTile(tile)) {
+            closeBookmarksDialog();
+            return;
+        }
+        setBookmarksFeedback('The map location could not be opened.', 'error');
+    }
+
+    function renderSavedBookmarks() {
+        var list = getEl('bookmarks-list');
+        if (!list) return;
+        clearChildren(list);
+        var api = getBookmarksApi();
+        var entries = [];
+        try {
+            if (api && typeof api.listBookmarks === 'function' && currentBookmarkView.in_game) {
+                entries = api.listBookmarks(currentBookmarkView.world_key) || [];
+            }
+        } catch (_err) {
+            entries = [];
+        }
+        if (!Array.isArray(entries) || entries.length === 0) {
+            list.appendChild(makeEl('li', '', 'No bookmarks saved for this world.'));
+            return;
+        }
+        entries.forEach(function(entry) {
+            if (!validBookmarkPosition(entry) || typeof entry.id !== 'string') return;
+            var row = makeEl('li');
+            row.appendChild(makeEl('span', 'bookmark-row-label', entry.label || ('Tile (' + entry.x + ', ' + entry.y + ')')));
+            row.appendChild(makeEl('span', 'bookmark-row-coordinates', '(' + entry.x + ', ' + entry.y + ')'));
+            var goButton = makeEl('button', 'ottd-btn', 'Go to');
+            goButton.type = 'button';
+            goButton.addEventListener('click', function() { goToBookmark(entry.tile); });
+            row.appendChild(goButton);
+            var deleteButton = makeEl('button', 'ottd-btn', 'Delete');
+            deleteButton.type = 'button';
+            deleteButton.addEventListener('click', function() {
+                var currentApi = getBookmarksApi();
+                if (currentApi && typeof currentApi.removeBookmark === 'function') {
+                    currentApi.removeBookmark(currentBookmarkView.world_key, entry.id);
+                }
+                renderSavedBookmarks();
+                setBookmarksFeedback('Bookmark deleted.', 'ok');
+            });
+            row.appendChild(deleteButton);
+            list.appendChild(row);
+        });
+    }
+
+    function renderWorldStations() {
+        var list = getEl('bookmarks-stations-list');
+        if (!list) return;
+        clearChildren(list);
+        var stations = currentBookmarkView.in_game && Array.isArray(currentBookmarkView.stations)
+            ? currentBookmarkView.stations : [];
+        var validStations = stations.filter(validBookmarkPosition);
+        if (validStations.length === 0) {
+            list.appendChild(makeEl('li', '', currentBookmarkView.in_game ? 'No stations in this world.' : 'Stations appear here when a game is running.'));
+            return;
+        }
+        validStations.forEach(function(station) {
+            var row = makeEl('li');
+            var label = typeof station.name === 'string' && station.name ? station.name : ('Station ' + station.id);
+            row.appendChild(makeEl('span', 'bookmark-row-label', label));
+            row.appendChild(makeEl('span', 'bookmark-row-coordinates', '(' + station.x + ', ' + station.y + ')'));
+            var goButton = makeEl('button', 'ottd-btn', 'Go to');
+            goButton.type = 'button';
+            goButton.addEventListener('click', function() { goToBookmark(station.tile); });
+            row.appendChild(goButton);
+            var pinButton = makeEl('button', 'ottd-btn', 'Pin');
+            pinButton.type = 'button';
+            pinButton.addEventListener('click', function() {
+                var api = getBookmarksApi();
+                if (!api || typeof api.addBookmark !== 'function') return;
+                api.addBookmark(currentBookmarkView.world_key, {
+                    label: label,
+                    tile: station.tile,
+                    x: station.x,
+                    y: station.y,
+                });
+                renderSavedBookmarks();
+                setBookmarksFeedback('Station bookmarked.', 'ok');
+            });
+            row.appendChild(pinButton);
+            list.appendChild(row);
+        });
+    }
+
+    function refreshBookmarksDialog() {
+        var api = getBookmarksApi();
+        var view = null;
+        try {
+            if (api && typeof api.getWorldView === 'function') view = api.getWorldView();
+        } catch (_err) {
+            view = null;
+        }
+        currentBookmarkView = view && typeof view === 'object' ? view : { in_game: false, world_key: '', stations: [] };
+        if (!Array.isArray(currentBookmarkView.stations)) currentBookmarkView.stations = [];
+        currentBookmarkView.in_game = currentBookmarkView.in_game === true && typeof currentBookmarkView.world_key === 'string' && Boolean(currentBookmarkView.world_key);
+        var input = getEl('bookmark-label-input');
+        var addButton = getEl('bookmark-add-btn');
+        var inGame = currentBookmarkView.in_game;
+        if (input) input.disabled = !inGame;
+        if (addButton) addButton.disabled = !inGame;
+        var meta = getEl('bookmarks-world-meta');
+        if (meta) {
+            if (inGame) {
+                var mapSize = /-(\d+)x(\d+)$/.exec(currentBookmarkView.world_key);
+                meta.textContent = 'Viewport (' + currentBookmarkView.center_x + ', ' + currentBookmarkView.center_y + ') · Map ' +
+                    (mapSize ? mapSize[1] + '×' + mapSize[2] : 'size unavailable');
+                meta.title = 'World key: ' + currentBookmarkView.world_key;
+            } else {
+                meta.textContent = 'Start or load a game to bookmark map locations.';
+                meta.title = '';
+            }
+        }
+        setBookmarksFeedback(inGame ? '' : 'Start or load a game to bookmark map locations.', inGame ? '' : 'warn');
+        renderSavedBookmarks();
+        renderWorldStations();
+        refreshCompanyReserve();
+    }
+
+    function openBookmarksDialog() {
+        var dialog = getEl('bookmarks-dialog');
+        if (!dialog) return;
+        refreshBookmarksDialog();
+        if (!dialog.open && typeof dialog.showModal === 'function') {
+            dialog.showModal();
+            syncCanvasCursorState(false);
+        }
+    }
+
+    function handleBookmarkSubmit(event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (!currentBookmarkView.in_game) {
+            setBookmarksFeedback('Start or load a game to bookmark map locations.', 'warn');
+            return;
+        }
+        var api = getBookmarksApi();
+        if (!api || typeof api.addBookmark !== 'function') {
+            setBookmarksFeedback('Bookmarks are unavailable in this browser session.', 'error');
+            return;
+        }
+        var input = getEl('bookmark-label-input');
+        api.addBookmark(currentBookmarkView.world_key, {
+            label: input ? input.value : '',
+            tile: currentBookmarkView.center_tile,
+            x: currentBookmarkView.center_x,
+            y: currentBookmarkView.center_y,
+        });
+        if (input) input.value = '';
+        renderSavedBookmarks();
+        setBookmarksFeedback('Bookmark saved.', 'ok');
+    }
+
     function openDialog() {
         var dialog = getEl('saves-dialog');
         if (!dialog) return;
         refresh();
         if (!dialog.open && typeof dialog.showModal === 'function') {
             dialog.showModal();
+            syncCanvasCursorState(false);
         }
     }
 
@@ -1293,6 +1767,7 @@
         if (typeof Module === 'undefined' || !Module) return;
 
         var prevStatusHook = typeof Module.onSyncFsStatus === 'function' ? Module.onSyncFsStatus : null;
+        var prevRuntimeHook = typeof Module.onRuntimeInitialized === 'function' ? Module.onRuntimeInitialized : null;
         Module.onSyncFsStatus = function(status) {
             if (prevStatusHook) {
                 try {
@@ -1320,6 +1795,11 @@
             if (prevErrorHook) {
                 prevErrorHook(err, phase);
             }
+        };
+        Module.onRuntimeInitialized = function() {
+            if (prevRuntimeHook) prevRuntimeHook.apply(this, arguments);
+            reflectAudioPreference();
+            syncCanvasCursorState(false);
         };
     }
 
@@ -1542,7 +2022,7 @@
         manualImportRunning = false; needsRescanOnRetry = false; getEl('newgrf-manual-file-input').value = '';
         joinShow('newgrf-import-success-banner', false); joinText('newgrf-import-success-text', '');
         setManualOpen(false); manualFeedback('', ''); getEl('newgrf-manual-file-input').removeAttribute('aria-invalid'); joinShow('newgrf-manual-hint', false); updateManualControls();
-        var token = ++joinRun; dialog._openttdJoinSessionId = ++joinSessionId; dialog.showModal(); joinAnnounce('NewGRF join dialog opened.');
+        var token = ++joinRun; dialog._openttdJoinSessionId = ++joinSessionId; dialog.showModal(); syncCanvasCursorState(false); joinAnnounce('NewGRF join dialog opened.');
         ['newgrf-build-mismatch-banner', 'newgrf-tab-lock-banner', 'newgrf-quota-banner', 'newgrf-generation-banner', 'newgrf-failure-section'].forEach(function(id) { joinShow(id, false); });
         joinShow('newgrf-progress-section', true); joinText('newgrf-progress-label', 'Checking NewGRF packages…'); getEl('newgrf-progress-bar').removeAttribute('value');
         getEl('newgrf-confirm-btn').disabled = true; getEl('newgrf-cancel-btn').disabled = false;
@@ -1597,7 +2077,7 @@
         var body = dialog.querySelector && dialog.querySelector('.dialog-body');
         if (body) body.addEventListener('scroll', updateJoinScrollCue);
         window.addEventListener('resize', refreshJoinScrollCue);
-        dialog.addEventListener('close', function() { if (dialog.open || dialog._openttdJoinSessionId !== joinSessionId) return; dialog.returnValue = ''; if (joinResolve) joinFinish('cancelled', joinState.result); });
+        dialog.addEventListener('close', function() { if (dialog.open || dialog._openttdJoinSessionId !== joinSessionId) return; dialog.returnValue = ''; syncCanvasCursorState(true); if (joinResolve) joinFinish('cancelled', joinState.result); });
         dialog.addEventListener('cancel', function(ev) { ev.preventDefault(); cancelNewGrfJoin(); });
         ['keydown', 'keyup', 'keypress', 'mousedown', 'mouseup', 'wheel'].forEach(function(name) { dialog.addEventListener(name, function(ev) { if (dialog.open) ev.stopPropagation(); }); });
         getEl('newgrf-close-btn').addEventListener('click', cancelNewGrfJoin);
@@ -1612,6 +2092,13 @@
 
     function bindEvents() {
         bindJoinEvents();
+        bindAudioAndFullscreenControls();
+        bindBrowserInputGuards();
+        syncCanvasCursorState(false);
+        if (typeof MutationObserver === 'function' && document.body) {
+            var dialogObserver = new MutationObserver(function() { syncCanvasCursorState(false); });
+            dialogObserver.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
+        }
         var openBtn = getEl('saves-open-btn');
         if (openBtn && typeof openBtn.addEventListener === 'function') {
             openBtn.addEventListener('click', openDialog);
@@ -1628,6 +2115,7 @@
         window.addEventListener('resize', refreshJoinScrollCue);
         dialog.addEventListener('close', function() {
                     dialog.returnValue = '';
+                    syncCanvasCursorState(true);
                 });
                 /* Isolate modal dialog input from Emscripten SDL2 global window bubble listeners
                  * without calling preventDefault(), preserving native <dialog> Esc and keyboard UX. */
@@ -1640,6 +2128,45 @@
                 });
             }
             installLightDismissFallback(dialog);
+        }
+        var bookmarksOpenBtn = getEl('btn-bookmarks');
+        if (bookmarksOpenBtn && typeof bookmarksOpenBtn.addEventListener === 'function') {
+            bookmarksOpenBtn.addEventListener('click', openBookmarksDialog);
+        }
+        var bookmarksCloseBtn = getEl('bookmarks-close-btn');
+        if (bookmarksCloseBtn && typeof bookmarksCloseBtn.addEventListener === 'function') {
+            bookmarksCloseBtn.addEventListener('click', closeBookmarksDialog);
+        }
+        var bookmarksFooterCloseBtn = getEl('bookmarks-footer-close-btn');
+        if (bookmarksFooterCloseBtn && typeof bookmarksFooterCloseBtn.addEventListener === 'function') {
+            bookmarksFooterCloseBtn.addEventListener('click', closeBookmarksDialog);
+        }
+        var bookmarkForm = getEl('bookmark-add-form');
+        if (bookmarkForm && typeof bookmarkForm.addEventListener === 'function') {
+            bookmarkForm.addEventListener('submit', handleBookmarkSubmit);
+        }
+        var companyReserveForm = getEl('company-reserve-form');
+        if (companyReserveForm && typeof companyReserveForm.addEventListener === 'function') {
+            companyReserveForm.addEventListener('submit', handleCompanyReserveSubmit);
+        }
+        var companyReserveClearBtn = getEl('company-reserve-clear-btn');
+        if (companyReserveClearBtn && typeof companyReserveClearBtn.addEventListener === 'function') {
+            companyReserveClearBtn.addEventListener('click', handleCompanyReserveClear);
+        }
+        var bookmarksDialog = getEl('bookmarks-dialog');
+        if (bookmarksDialog) {
+            if (typeof bookmarksDialog.addEventListener === 'function') {
+                bookmarksDialog.addEventListener('close', function() {
+                    bookmarksDialog.returnValue = '';
+                    syncCanvasCursorState(true);
+                });
+                ['keydown', 'keyup', 'keypress', 'mousedown', 'mouseup', 'wheel'].forEach(function(evtName) {
+                    bookmarksDialog.addEventListener(evtName, function(ev) {
+                        if (bookmarksDialog.open && ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+                    });
+                });
+            }
+            installLightDismissFallback(bookmarksDialog);
         }
         var hud = getEl('save-hud');
         if (hud && typeof hud.addEventListener === 'function') {
@@ -1711,6 +2238,8 @@
             canvas.addEventListener('click', function() {
                 var dlg = getEl('saves-dialog');
                 if (dlg && dlg.open) return;
+                var bookmarksDlg = getEl('bookmarks-dialog');
+                if (bookmarksDlg && bookmarksDlg.open) return;
                 var joinDlg = getEl('newgrf-join-dialog');
                 if (joinDlg && joinDlg.open) return;
                 if (canvas.style && canvas.style.display === 'none') return;
@@ -1736,9 +2265,7 @@
     function bindCorrespondingSource() {
         var link = getEl('source-code-link');
         if (!link || typeof fetch !== 'function') return Promise.resolve();
-        return fetch('./build-manifest.json', { credentials: 'same-origin' }).then(function(res) {
-            return res && res.status === 200 ? res.json() : null;
-        }).then(function(manifest) {
+        return getBuildManifest().then(function(manifest) {
             var source = manifest && manifest.corresponding_source;
             var url = source ? parseSourceArchiveUrl(source.url, source.commit) : null;
             if (!url) return;

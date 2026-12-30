@@ -17,7 +17,7 @@ const expectedRevision = fs.existsSync(binaryPath)
     ? (/OpenTTD\s+(\S+)/.exec(execFileSync(binaryPath, ['-h'], { encoding: 'utf8' }))?.[1] ?? 'jgrpp-0.74.0-15-g842467569')
     : 'jgrpp-0.74.0-15-g842467569';
 
-function makeFixture({ status = 'ready', target = { host: '127.0.0.1', port: 3979 } } = {}) {
+function makeFixture({ status = 'ready', target = { host: '127.0.0.1', port: 3979, spectatorPort: 3980 } } = {}) {
     const store = createRoomStore();
     const session = store.createUserSession({ displayName: 'Resolver Owner' });
     const room = store.createRoomIdempotent({
@@ -40,10 +40,10 @@ function makeFixture({ status = 'ready', target = { host: '127.0.0.1', port: 397
             ...(ticket === null ? [] : [['ticket', ticket]]),
         ]),
     });
-    const issue = (requestedPurpose = 'query') => store.issueSessionTickets({
+    const issue = (requestedPurpose = 'query', effectiveRole = 'room_owner') => store.issueSessionTickets({
         roomId: room.room_id,
         userId: session.user.user_id,
-        effectiveRole: 'room_owner',
+        effectiveRole,
         requestedPurpose,
     });
     return { store, room, session, orchestrator, resolveTarget, makeContext, issue };
@@ -97,6 +97,32 @@ test('query tickets are consumed once and replay is forbidden', async () => {
         const replay = await fixture.resolveTarget(fixture.makeContext('query', tickets.query_ticket));
         assert.equal(replay.statusCode, 403);
         assert.equal(replay.reason, 'already_consumed');
+    } finally {
+        fixture.store.close();
+    }
+});
+
+test('spectator join tickets use the spectator port while players and queries use the game port', async () => {
+    const fixture = makeFixture();
+    try {
+        const spectator = fixture.issue('join', 'spectator');
+        const player = fixture.issue('join', 'player');
+        const query = fixture.issue('query', 'spectator');
+        assert.equal((await fixture.resolveTarget(fixture.makeContext('join', spectator.join_ticket))).port, 3980);
+        assert.equal((await fixture.resolveTarget(fixture.makeContext('join', player.join_ticket))).port, 3979);
+        assert.equal((await fixture.resolveTarget(fixture.makeContext('query', query.query_ticket))).port, 3979);
+    } finally {
+        fixture.store.close();
+    }
+});
+
+test('spectator join tickets fail closed when the target has no spectator port', async () => {
+    const fixture = makeFixture({ target: { host: '127.0.0.1', port: 3979 } });
+    try {
+        const spectator = fixture.issue('join', 'spectator');
+        const result = await fixture.resolveTarget(fixture.makeContext('join', spectator.join_ticket));
+        assert.equal(result.statusCode, 503);
+        assert.equal(result.reason, 'spectator_port_unavailable');
     } finally {
         fixture.store.close();
     }

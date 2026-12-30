@@ -8,16 +8,33 @@
 #include "network_internal.h"
 
 #include "../fileio_func.h"
+#include "../company_base.h"
+#include "../company_cmd.h"
+#include "../company_func.h"
+#include "../command_func.h"
+#include "../map_func.h"
 #include "../newgrf.h"
 #include "../newgrf_config.h"
 #include "../newgrf_type.h"
 #include "../openttd.h"
+#include "../station_base.h"
 #include "../settings_type.h"
+#include "../strings_func.h"
+#include "../table/strings.h"
+#include "../sound/sound_driver.hpp"
+#include "../sound/sdl_s.h"
+#include "../sound_func.h"
+#include "../base_media_sounds.h"
+#include "../base_media_func.h"
 #include "../window_func.h"
+#include "../window_gui.h"
 #include "../window_type.h"
+#include "../viewport_func.h"
 #include "../3rdparty/nlohmann/json.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -162,6 +179,9 @@ std::string g_local_newgrfs_json;
 std::string g_network_status_json;
 std::string g_content_download_json;
 std::string g_content_status_json;
+std::string g_audio_status_json;
+static std::string g_world_view_json;
+static std::string g_company_reserve_json;
 
 void AddContentCallbackOnce()
 {
@@ -219,6 +239,176 @@ std::string TruncateValidUtf8(std::string_view input, size_t limit)
 
 extern "C" {
 
+const char *CDECL em_openttd_get_audio_status_json()
+{
+	SoundDriver *driver = SoundDriver::GetInstance();
+	const SoundsSet *used_set = BaseSounds::GetUsedSet();
+	bool opensfx_available = false;
+	for (int i = 0; i < BaseSounds::GetNumSets(); i++) {
+		const SoundsSet *set = BaseSounds::GetSet(i);
+		if (set != nullptr && set->name == "OpenSFX") {
+			opensfx_available = true;
+			break;
+		}
+	}
+
+	bool paused = false;
+#ifdef WITH_SDL2
+	if (driver != nullptr && driver->GetName() == "sdl") paused = static_cast<const SoundDriver_SDL *>(driver)->IsPaused();
+#endif
+
+	std::string sound_set = used_set != nullptr ? used_set->name : "";
+	std::string sound_set_short;
+	if (used_set != nullptr) {
+		uint32_t shortname = std::byteswap(used_set->shortname);
+		bool printable = true;
+		for (int shift = 24; shift >= 0; shift -= 8) {
+			char c = static_cast<char>((shortname >> shift) & 0xFF);
+			if (c < 0x20 || c > 0x7E) printable = false;
+			sound_set_short.push_back(c);
+		}
+		if (!printable) sound_set_short = fmt::format("{:08X}", shortname);
+	}
+
+	g_audio_status_json = json{
+		{"driver", driver != nullptr ? driver->GetName() : std::string_view("none")},
+		{"sound_set", sound_set},
+		{"sound_set_short", sound_set_short},
+		{"is_no_sound", used_set == nullptr || used_set->name == "NoSound"},
+		{"opensfx_available", opensfx_available},
+		{"paused", paused},
+		{"scroll_mode", static_cast<int>(_settings_client.gui.scroll_mode)},
+	}.dump(-1, ' ', false, json::error_handler_t::replace);
+	return g_audio_status_json.c_str();
+}
+
+int CDECL em_openttd_activate_opensfx()
+{
+	TarScanner ts;
+	for (const char *candidate : { "/home/web_user/.openttd/baseset/opensfx-1.0.3.tar", "/baseset/opensfx-1.0.3.tar" }) {
+		if (FileExists(candidate)) {
+			ts.AddFile(Subdirectory::Baseset, candidate);
+		}
+	}
+	BaseSounds::FindSets();
+	for (int i = 0; i < BaseSounds::GetNumSets(); i++) {
+		const SoundsSet *set = BaseSounds::GetSet(i);
+		if (set != nullptr && set->name == "OpenSFX") {
+			ChangeSoundSet(i);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int CDECL em_openttd_set_audio_paused(int paused)
+{
+	SoundDriver *driver = SoundDriver::GetInstance();
+#ifdef WITH_SDL2
+	if (driver != nullptr && driver->GetName() == "sdl") {
+		static_cast<SoundDriver_SDL *>(driver)->SetPaused(paused != 0);
+		return 1;
+	}
+	return 0;
+#else
+	(void)driver;
+	(void)paused;
+	return 0;
+#endif
+}
+
+const char *CDECL em_openttd_get_world_view_json()
+{
+	if (_game_mode != GameMode::Normal) {
+		g_world_view_json = json{
+			{"in_game", false},
+			{"world_key", ""},
+			{"map_x", 0},
+			{"map_y", 0},
+			{"center_tile", 0},
+			{"center_x", 0},
+			{"center_y", 0},
+			{"local_company", 255},
+			{"stations", json::array()},
+		}.dump();
+		return g_world_view_json.c_str();
+	}
+
+	const std::string world_key = fmt::format("{:08x}-{:08x}-{}x{}", _settings_game.game_creation.generation_unique_id, _settings_game.game_creation.generation_seed, Map::SizeX(), Map::SizeY());
+	TileIndex center_tile = TileXY(Map::SizeX() / 2, Map::SizeY() / 2);
+	Window *w = GetMainWindow();
+	if (w != nullptr && w->viewport != nullptr) {
+		int vx = w->viewport->scrollpos_x + w->viewport->virtual_width / 2;
+		int vy = w->viewport->scrollpos_y + w->viewport->virtual_height / 2;
+		Point pt = InverseRemapCoords2(vx, vy, true);
+		int clamped_x = std::clamp<int>(pt.x, 0, static_cast<int>(Map::MaxX()) * static_cast<int>(TILE_SIZE));
+		int clamped_y = std::clamp<int>(pt.y, 0, static_cast<int>(Map::MaxY()) * static_cast<int>(TILE_SIZE));
+		center_tile = TileVirtXY(static_cast<uint>(clamped_x), static_cast<uint>(clamped_y));
+	}
+
+	json stations = json::array();
+	for (const Station *st : Station::Iterate()) {
+		if (!IsValidTile(st->xy)) continue;
+		stations.push_back({
+			{"id", st->index.base()},
+			{"name", GetString(STR_STATION_NAME, st->index)},
+			{"owner", st->owner.base()},
+			{"tile", st->xy.base()},
+			{"x", TileX(st->xy)},
+			{"y", TileY(st->xy)},
+		});
+		if (stations.size() >= 200) break;
+	}
+
+	g_world_view_json = json{
+		{"in_game", true},
+		{"world_key", world_key},
+		{"map_x", Map::SizeX()},
+		{"map_y", Map::SizeY()},
+		{"center_tile", center_tile.base()},
+		{"center_x", TileX(center_tile)},
+		{"center_y", TileY(center_tile)},
+		{"local_company", _local_company.base()},
+		{"stations", std::move(stations)},
+	}.dump(-1, ' ', false, json::error_handler_t::replace);
+	return g_world_view_json.c_str();
+}
+
+const char *CDECL em_openttd_get_company_reserve_json()
+{
+	const bool in_game = _game_mode == GameMode::Normal;
+	const Company *c = in_game ? Company::GetIfValid(_local_company) : nullptr;
+	int64_t spendable = c != nullptr && c->money > c->cash_reserve ? std::max<int64_t>(0, static_cast<int64_t>(c->money - c->cash_reserve)) : 0;
+	g_company_reserve_json = json{
+		{"in_game", in_game},
+		{"has_company", c != nullptr},
+		{"company_id", _local_company.base()},
+		{"money", c != nullptr ? static_cast<int64_t>(c->money) : 0},
+		{"cash_reserve", c != nullptr ? static_cast<int64_t>(c->cash_reserve) : 0},
+		{"spendable", spendable},
+		{"max_reserve", static_cast<int64_t>(MAX_COMPANY_CASH_RESERVE)},
+	}.dump(-1, ' ', false, json::error_handler_t::replace);
+	return g_company_reserve_json.c_str();
+}
+
+int CDECL em_openttd_set_company_reserve(const char *amount_str)
+{
+	if (_game_mode != GameMode::Normal || !Company::IsValidID(_local_company) || amount_str == nullptr) return 0;
+	std::string_view amount_text(amount_str);
+	if (amount_text.empty() || amount_text.front() == '-') return 0;
+	int64_t amount = 0;
+	auto [ptr, ec] = std::from_chars(amount_text.data(), amount_text.data() + amount_text.size(), amount, 10);
+	if (ec != std::errc{} || ptr != amount_text.data() + amount_text.size() || amount < 0 || amount > MAX_COMPANY_CASH_RESERVE.base()) return 0;
+	return Command<Commands::SetCompanyReserve>::Post(STR_NULL, Money{amount}) ? 1 : 0;
+}
+
+int CDECL em_openttd_scroll_to_tile(uint32_t tile_raw)
+{
+	if (_game_mode != GameMode::Normal || tile_raw >= Map::Size()) return 0;
+	ScrollMainWindowToTile(TileIndex(tile_raw), false);
+	return 1;
+}
+
 const char *CDECL em_openttd_get_local_newgrfs_json()
 {
 	g_local_newgrfs_json = GetLocalNewGRFs().dump(-1, ' ', false, json::error_handler_t::replace);
@@ -258,12 +448,36 @@ int CDECL em_openttd_ensure_client_name(const char *preferred_name)
 	return NetworkValidateOurClientName() ? 1 : 0;
 }
 
+int CDECL em_openttd_connect_game_as(const char *host, int port, int company_id);
+
 int CDECL em_openttd_connect_game(const char *connection_string, const char *client_name, const char *server_password)
 {
 	if (connection_string == nullptr || *connection_string == '\0') return 0;
 	if (!em_openttd_ensure_client_name(client_name)) return 0;
+	if (server_password == nullptr || *server_password == '\0') {
+		uint16_t port = _settings_client.network.server_port;
+		CompanyID company = COMPANY_NEW_COMPANY;
+		std::string host(ParseFullConnectionString(connection_string, port, &company));
+		if (!host.empty()) return em_openttd_connect_game_as(host.c_str(), port, company.base());
+	}
 	NetworkAddServer(connection_string, false, true);
 	return NetworkClientConnectGame(connection_string, COMPANY_NEW_COMPANY, server_password != nullptr ? server_password : "", "") ? 1 : 0;
+}
+
+int CDECL em_openttd_connect_game_as(const char *host, int port, int company_id)
+{
+	if (host == nullptr || *host == '\0' || port < 1 || port > 65535) return 0;
+	uint8_t resolved = COMPANY_NEW_COMPANY.base();
+	if (company_id == COMPANY_SPECTATOR.base() || company_id == COMPANY_NEW_COMPANY.base() || (company_id >= 0 && company_id < MAX_COMPANIES)) resolved = static_cast<uint8_t>(company_id);
+	std::string connection_string;
+	std::string_view host_view(host);
+	if (host_view.starts_with('[') && host_view.ends_with(']')) connection_string = host;
+	else if (host_view.find(':') != std::string_view::npos) connection_string = std::string("[") + host + "]";
+	else connection_string = host;
+	connection_string += ":";
+	connection_string += std::to_string(port);
+	NetworkAddServer(connection_string, false, true);
+	return NetworkClientConnectGame(connection_string, CompanyID(resolved)) ? 1 : 0;
 }
 
 const char *CDECL em_openttd_get_network_status_json()

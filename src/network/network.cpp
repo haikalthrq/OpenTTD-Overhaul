@@ -695,6 +695,17 @@ NetworkAddress ParseConnectionString(std::string_view connection_string, uint16_
 
 	ServerNetworkGameSocketHandler *cs = ServerNetworkGameSocketHandler::Create(s);
 	cs->client_address = address; // Save the IP of the client
+	if (_settings_client.network.spectator_port != 0) {
+		struct sockaddr_storage local_sin{};
+		socklen_t local_len = sizeof(local_sin);
+		if (getsockname(s, reinterpret_cast<struct sockaddr *>(&local_sin), &local_len) != 0) {
+			cs->spectator_locked = true;
+			Debug(net, 1, "[server] getsockname failed; locking accepted connection to spectator fail-closed");
+		} else if (NetworkAddress(local_sin, local_len).GetPort() == _settings_client.network.spectator_port) {
+			cs->spectator_locked = true;
+			Debug(net, 2, "[server] Accepted spectator-locked connection on port {}", _settings_client.network.spectator_port);
+		}
+	}
 
 	InvalidateWindowData(WindowClass::NetworkClientList, 0);
 }
@@ -1049,6 +1060,11 @@ bool NetworkServerStart()
 	NetworkUDPInitialize();
 	Debug(net, 5, "Starting listeners for clients");
 	if (!ServerNetworkGameSocketHandler::Listen(_settings_client.network.server_port)) return false;
+	if (_settings_client.network.spectator_port != 0 && _settings_client.network.spectator_port != _settings_client.network.server_port &&
+			!ServerNetworkGameSocketHandler::ListenAdditional(_settings_client.network.spectator_port)) {
+		ServerNetworkGameSocketHandler::CloseListeners();
+		return false;
+	}
 
 	/* Only listen for admins when the authentication is configured. */
 	if (_settings_client.network.AdminAuthenticationConfigured()) {

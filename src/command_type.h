@@ -770,6 +770,8 @@ enum class Commands : uint8_t {
 	RenamePlan,
 	AcquireUnownedPlan,
 
+	SetCompanyReserve,                      ///< OpenTTD Overhaul: set company protected cash reserve
+
 	DesyncCheck,                            ///< Force desync checks to be run
 
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)

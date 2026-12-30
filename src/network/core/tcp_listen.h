@@ -166,6 +166,16 @@ public:
 		return true;
 	}
 
+	/** Listen on an additional port without requiring an empty listener set. */
+	static bool ListenAdditional(uint16_t port)
+	{
+		NetworkAddressList addresses;
+		GetBindAddresses(&addresses, port);
+		size_t before = sockets.size();
+		for (NetworkAddress &address : addresses) address.Listen(SOCK_STREAM, &sockets);
+		return sockets.size() > before;
+	}
+
 	/** Close the sockets we're listening on. */
 	static void CloseListeners()
 	{

@@ -2642,6 +2642,11 @@ static EventState HandleActiveWidget()
 static EventState HandleViewportScroll()
 {
 	bool scrollwheel_scrolling = _settings_client.gui.scrollwheel_scrolling == ScrollWheelScrolling::ScrollMap && _cursor.wheel_moved;
+	ViewportScrollMode scroll_mode = _settings_client.gui.scroll_mode;
+#ifdef __EMSCRIPTEN__
+	/* Non-pointer-locking Emscripten RMB UX follows embeddedt/OpenTTD-modded commit 883e4ea32. */
+	if (scroll_mode == ViewportScrollMode::ViewportRMBFixed || scroll_mode == ViewportScrollMode::MapRMBFixed) scroll_mode = ViewportScrollMode::MapRMB;
+#endif
 
 	if (_scrolling_viewport == nullptr) return EventState::NotHandled;
 
@@ -2650,7 +2655,7 @@ static EventState HandleViewportScroll()
 	 * outside of the window and should not left-mouse scroll anymore. */
 	if (_last_scroll_window == nullptr) _last_scroll_window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
 
-	if (_last_scroll_window == nullptr || !((_settings_client.gui.scroll_mode != ViewportScrollMode::MapLMB && _right_button_down) || scrollwheel_scrolling || (_settings_client.gui.scroll_mode == ViewportScrollMode::MapLMB && _left_button_down))) {
+	if (_last_scroll_window == nullptr || !((scroll_mode != ViewportScrollMode::MapLMB && _right_button_down) || scrollwheel_scrolling || (scroll_mode == ViewportScrollMode::MapLMB && _left_button_down))) {
 		_cursor.fix_at = false;
 		_scrolling_viewport = nullptr;
 		_last_scroll_window = nullptr;
@@ -2676,7 +2681,7 @@ static EventState HandleViewportScroll()
 		_cursor.v_wheel = std::modf(_cursor.v_wheel, &temp);
 		_cursor.h_wheel = std::modf(_cursor.h_wheel, &temp);
 	} else {
-		if (_settings_client.gui.scroll_mode != ViewportScrollMode::ViewportRMBFixed) {
+		if (scroll_mode != ViewportScrollMode::ViewportRMBFixed) {
 			delta.x = -_cursor.delta.x;
 			delta.y = -_cursor.delta.y;
 		} else {
@@ -3181,8 +3186,12 @@ static void MouseLoop(MouseClick click, int mousewheel)
 				if (!w->flags.Test(WindowFlag::DisableVpScroll) &&
 						_settings_client.gui.scroll_mode != ViewportScrollMode::MapLMB) {
 					_scrolling_viewport = w;
+#ifdef __EMSCRIPTEN__
+					_cursor.fix_at = false;
+#else
 					_cursor.fix_at = (_settings_client.gui.scroll_mode == ViewportScrollMode::ViewportRMBFixed ||
 							_settings_client.gui.scroll_mode == ViewportScrollMode::MapRMBFixed);
+#endif
 					DispatchRightClickEvent(w, x - w->left, y - w->top);
 					return;
 				}

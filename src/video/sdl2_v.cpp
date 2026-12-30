@@ -713,6 +713,7 @@ bool VideoDriver_SDL_Base::PollEvent()
 			int32_t x = ev.motion.x;
 			int32_t y = ev.motion.y;
 
+			#ifndef __EMSCRIPTEN__
 			if (_cursor.fix_at) {
 				/* Get all queued mouse events now in case we have to warp the cursor. In the
 				 * end, we only care about the current mouse position and not bygone events. */
@@ -725,6 +726,9 @@ bool VideoDriver_SDL_Base::PollEvent()
 			if (_cursor.UpdateCursorPosition(x, y)) {
 				SDL_WarpMouseInWindow(this->sdl_window, _cursor.pos.x, _cursor.pos.y);
 			}
+			#else
+			_cursor.UpdateCursorPosition(x, y);
+			#endif
 			HandleMouseEvents();
 			break;
 		}

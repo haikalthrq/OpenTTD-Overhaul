@@ -90,6 +90,7 @@ public:
 	OutgoingCommandQueue outgoing_queue{};        ///< The command-queue awaiting delivery; conceptually more a bucket to gather commands in, after which the whole bucket is sent to the client.
 	size_t receive_limit = 0;                     ///< Amount of bytes that we can receive at this moment
 	bool settings_authed = false;                 ///< Authorised to control all game settings
+	bool spectator_locked = false;                ///< Client is strictly locked to COMPANY_SPECTATOR on the server side
 	bool supports_zstd = false;                   ///< Client supports zstd compression
 
 	std::shared_ptr<struct PacketWriter> savegame = nullptr; ///< Writer used to write the savegame.

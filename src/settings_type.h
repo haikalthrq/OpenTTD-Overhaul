@@ -591,6 +591,7 @@ struct NetworkSettings {
 	uint16_t      max_lag_time;                           ///< maximum amount of time, in game ticks, a client may be lagging behind the server
 	bool        pause_on_join;                            ///< pause the game when people join
 	uint16_t      server_port;                            ///< port the server listens on
+	uint16_t      spectator_port;                         ///< optional dedicated TCP port on which all accepted clients are locked to COMPANY_SPECTATOR (0 = disabled)
 	uint16_t      server_admin_port;                      ///< port the server listens on for the admin network
 	bool        server_admin_chat;                        ///< allow private chat for the server to be distributed to the admin network
 	ServerGameType server_game_type;                      ///< Server type: local / public / invite-only.

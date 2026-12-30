@@ -88,6 +88,8 @@
 
 #include "table/strings.h"
 
+#include <charconv>
+
 #include "safeguards.h"
 
 /* scriptfile handling */
@@ -1210,6 +1212,12 @@ static bool ConMoveClient(std::span<std::string_view> argv)
 		return true;
 	}
 
+	auto *cs = ServerNetworkGameSocketHandler::GetByClientID(*client_id);
+	if (cs != nullptr && cs->spectator_locked && *company_id != COMPANY_SPECTATOR) {
+		IConsolePrint(CC_ERROR, "Cannot move a spectator-locked client into a company. Unlock the client first with 'lock_spectator <client-id> off'.");
+		return true;
+	}
+
 	if (*company_id != COMPANY_SPECTATOR && !Company::IsHumanID(*company_id)) {
 		IConsolePrint(CC_ERROR, "You cannot move clients to AI companies.");
 		return true;
@@ -1228,6 +1236,37 @@ static bool ConMoveClient(std::span<std::string_view> argv)
 	/* we are the server, so force the update */
 	NetworkServerDoMove(ci->client_id, *company_id);
 
+	return true;
+}
+
+/** Lock or unlock a connected client as a spectator. @copydoc IConsoleCmdProc */
+static bool ConLockSpectator(std::span<std::string_view> argv)
+{
+	if (argv.size() < 2) {
+		IConsolePrint(CC_HELP, "Lock or unlock a client as a spectator. Usage: 'lock_spectator <client-id> [on|off]'.");
+		return true;
+	}
+	if (argv.size() > 3) return false;
+	auto client_id = ParseType<ClientID>(argv[1]);
+	if (!client_id.has_value()) { IConsolePrint(CC_ERROR, "The given client-id is not a valid number."); return true; }
+	auto *cs = ServerNetworkGameSocketHandler::GetByClientID(*client_id);
+	if (cs == nullptr) { IConsolePrint(CC_ERROR, "Invalid client-id, check the command 'clients'."); return true; }
+	bool lock = true;
+	if (argv.size() == 3) {
+		if (argv[2] == "on" || argv[2] == "1" || argv[2] == "true") lock = true;
+		else if (argv[2] == "off" || argv[2] == "0" || argv[2] == "false") lock = false;
+		else { IConsolePrint(CC_ERROR, "Use on, 1, true, off, 0, or false."); return true; }
+	}
+	cs->spectator_locked = lock;
+	NetworkClientInfo *ci = cs->GetInfo();
+	if (lock && ci != nullptr && ci->client_playas != COMPANY_SPECTATOR) {
+		if (cs->status == ServerNetworkGameSocketHandler::ClientStatus::Active) {
+			NetworkServerDoMove(cs->client_id, COMPANY_SPECTATOR);
+		} else {
+			ci->client_playas = COMPANY_SPECTATOR;
+		}
+	}
+	IConsolePrint(CC_DEFAULT, "Client {} is {}spectator-locked.", *client_id, lock ? "now " : "no longer ");
 	return true;
 }
 
@@ -2559,6 +2598,62 @@ static bool ConCompanyPasswordHash(std::span<std::string_view> argv)
 		IConsolePrint(CC_WARNING, "Company password hash changed to: {}", password);
 	}
 
+	return true;
+}
+
+static bool ConCompanyReserve(std::span<std::string_view> argv)
+{
+	if (argv.empty()) {
+		IConsolePrint(CC_HELP, "Usage: 'company_reserve [amount]'. View or set your company's protected cash reserve (0..1000000000).");
+		return true;
+	}
+
+	if (_game_mode != GameMode::Normal) {
+		IConsolePrint(CC_ERROR, "company_reserve can only be used in a running game.");
+		return true;
+	}
+
+	if (argv.size() == 1) {
+		if (_network_dedicated) {
+			bool found = false;
+			for (const Company *c : Company::Iterate()) {
+				found = true;
+				Money spendable = c->money <= c->cash_reserve ? Money{0} : (c->money - c->cash_reserve);
+				IConsolePrint(CC_INFO, "Company #{} ({}): cash={}, reserve={}, spendable={}", c->index + 1, GetString(STR_COMPANY_NAME, c->index), c->money, c->cash_reserve, spendable);
+			}
+			if (!found) IConsolePrint(CC_INFO, "No active companies.");
+			return true;
+		}
+
+		const Company *c = Company::GetIfValid(_local_company);
+		if (c == nullptr) {
+			IConsolePrint(CC_ERROR, "Spectators do not own a company.");
+			return true;
+		}
+		Money spendable = c->money <= c->cash_reserve ? Money{0} : (c->money - c->cash_reserve);
+		IConsolePrint(CC_INFO, "Company #{}: cash={}, reserve={}, spendable={}", c->index + 1, c->money, c->cash_reserve, spendable);
+		return true;
+	}
+
+	if (argv.size() != 2) return false;
+	int64_t parsed_amount = 0;
+	std::string_view amount_text = argv[1];
+	if (amount_text.empty() || amount_text.front() == '-') {
+		IConsolePrint(CC_ERROR, "Invalid reserve amount. Expected an integer between 0 and 1000000000.");
+		return true;
+	}
+	auto [ptr, ec] = std::from_chars(amount_text.data(), amount_text.data() + amount_text.size(), parsed_amount, 10);
+	if (ec != std::errc{} || ptr != amount_text.data() + amount_text.size() || parsed_amount < 0 || parsed_amount > MAX_COMPANY_CASH_RESERVE.base()) {
+		IConsolePrint(CC_ERROR, "Invalid reserve amount. Expected an integer between 0 and 1000000000.");
+		return true;
+	}
+	if (!Company::IsValidID(_local_company)) {
+		IConsolePrint(CC_ERROR, "Cannot set company reserve without an active local company.");
+		return true;
+	}
+
+	Command<Commands::SetCompanyReserve>::Post(STR_NULL, Money{parsed_amount});
+	IConsolePrint(CC_INFO, "Requested company cash reserve update to {}.", parsed_amount);
 	return true;
 }
 
@@ -4553,6 +4648,7 @@ void IConsoleStdLibRegister()
 	IConsole::CmdRegister("join",                    ConJoinCompany,      ConHookNeedNonDedicatedOrNoNetwork);
 	IConsole::AliasRegister("spectate",              "join 255");
 	IConsole::CmdRegister("move",                    ConMoveClient,       ConHookServerOnly);
+	IConsole::CmdRegister("lock_spectator",           ConLockSpectator,    ConHookServerOnly);
 	IConsole::CmdRegister("reset_company",           ConResetCompany,     ConHookServerOnly);
 	IConsole::AliasRegister("clean_company",         "reset_company %A");
 	IConsole::CmdRegister("offer_company_sale",      ConOfferCompanySale, ConHookServerOrNoNetwork);
@@ -4571,6 +4667,7 @@ void IConsoleStdLibRegister()
 	IConsole::AliasRegister("ak", "authorized_key %+");
 
 	IConsole::CmdRegister("company_pw",              ConCompanyPassword,  ConHookNeedNetwork);
+	IConsole::CmdRegister("company_reserve",         ConCompanyReserve);
 	IConsole::AliasRegister("company_password",      "company_pw %+");
 	IConsole::CmdRegister("company_pw_hash",         ConCompanyPasswordHash, ConHookServerOnly);
 	IConsole::AliasRegister("company_password_hash", "company_pw %+");

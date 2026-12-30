@@ -32,8 +32,8 @@ static void CDECL fill_sound_buffer(void *, Uint8 *stream, int len)
 
 std::optional<std::string_view> SoundDriver_SDL::Start(const StringList &parm)
 {
-	SDL_AudioSpec spec;
-	SDL_AudioSpec spec_actual;
+	SDL_AudioSpec spec = {};
+	SDL_AudioSpec spec_actual = {};
 
 	/* Only initialise SDL if the video driver hasn't done it already */
 	int ret_code = 0;
@@ -50,17 +50,32 @@ std::optional<std::string_view> SoundDriver_SDL::Start(const StringList &parm)
 	spec.samples = GetDriverParamInt(parm, "samples", 1024);
 	spec.callback = fill_sound_buffer;
 	SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &spec, &spec_actual, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+	if (dev == 0) return SDL_GetError();
 	MxInitialize(spec_actual.freq);
+	this->audio_dev = static_cast<uint32_t>(dev);
+	this->paused = false;
 	SDL_PauseAudioDevice(dev, 0);
 	return std::nullopt;
 }
 
 void SoundDriver_SDL::Stop()
 {
-	SDL_CloseAudio();
+	if (this->audio_dev != 0) {
+		SDL_CloseAudioDevice(static_cast<SDL_AudioDeviceID>(this->audio_dev));
+		this->audio_dev = 0;
+		this->paused = false;
+	}
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 	if (SDL_WasInit(SDL_INIT_EVERYTHING) == 0) {
 		SDL_Quit(); // If there's nothing left, quit SDL
+	}
+}
+
+void SoundDriver_SDL::SetPaused(bool pause)
+{
+	if (this->audio_dev != 0) {
+		SDL_PauseAudioDevice(static_cast<SDL_AudioDeviceID>(this->audio_dev), pause ? 1 : 0);
+		this->paused = pause;
 	}
 }
 

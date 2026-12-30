@@ -42,5 +42,6 @@ DEF_CMD_TUPLE_NT (Commands::BuyShareInCompany,        CmdBuyShareInCompany,     
 DEF_CMD_TUPLE_NT (Commands::SellShareInCompany,       CmdSellShareInCompany,    {},                                         CommandType::MoneyManagement, CmdDataT<CompanyID>)
 DEF_CMD_TUPLE_NT (Commands::BuyCompany,               CmdBuyCompany,            {},                                         CommandType::MoneyManagement, CmdDataT<CompanyID, bool>)
 DEF_CMD_TUPLE_NT (Commands::DeclineBuyCompany,        CmdDeclineBuyCompany,     CMD_NO_EST,                                 CommandType::ServerSetting,   CmdDataT<CompanyID>)
+DEF_CMD_TUPLE_NT (Commands::SetCompanyReserve,        CmdSetCompanyReserve,     CMD_NO_EST,                                 CommandType::MoneyManagement, CmdDataT<Money>)
 
 #endif /* COMPANY_CMD_H */

@@ -13,6 +13,7 @@ const BUILD_MANIFEST_SHA256 = '__DEV__';
 
 var ENGINE_CACHE_BASE_PREFIX = 'openttd-engine-';
 var BASESET_CACHE_BASE_PREFIX = 'openttd-baseset-';
+var WARM_CACHE_BASE_PREFIX = 'openttd-warm-';
 var MANIFEST_REL_PATH = 'build-manifest.json';
 var COMPLETION_MARKER_REL_PATH = '__openttd_engine_complete__';
 var SW_REL_PATH = 'sw.js';
@@ -136,6 +137,10 @@ function getEngineCachePrefix(scopeId) {
 
 function getBasesetCachePrefix(scopeId) {
     return BASESET_CACHE_BASE_PREFIX + (scopeId || getScopeId()) + '-';
+}
+
+function getWarmCacheName(scopeId) {
+    return WARM_CACHE_BASE_PREFIX + (scopeId || getScopeId());
 }
 
 function getBasesetCacheName(scopeId, basesetId, sha256) {
@@ -487,6 +492,30 @@ function validateMimeAndMagic(assetPath, res, bytes) {
     }
 }
 
+function isValidUstarTar(bytes) {
+    if (!bytes || bytes.byteLength < 1024 || bytes.byteLength % 512 !== 0) return false;
+    var offset = 0;
+    var sawEntry = false;
+    var sawEnd = false;
+    while (offset + 512 <= bytes.byteLength) {
+        var header = bytes.subarray(offset, offset + 512);
+        if (header.every(function(b) { return b === 0; })) {
+            sawEnd = true;
+            break;
+        }
+        var magic = readAsciiZ(header, 257, 6);
+        if (magic !== 'ustar' && magic !== 'ustar ') return false;
+        if (!hasValidTarChecksum(header)) return false;
+        var size = parseOctalField(header, 124, 12);
+        if (size === null || offset + 512 + size > bytes.byteLength) return false;
+        sawEntry = true;
+        offset += 512 + Math.ceil(size / 512) * 512;
+    }
+    if (!sawEntry || !sawEnd) return false;
+    for (var i = offset; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
+    return true;
+}
+
 function hasMimeType(assetPath, res) {
     try {
         validateMimeType(assetPath, res);
@@ -543,7 +572,14 @@ function verifyResponseIntegrity(spec, res) {
         if (bytes.byteLength === 0) {
             throw new Error('Asset is empty: ' + spec.path);
         }
-        validateMimeAndMagic(spec.path, res, bytes);
+        if (spec.optionalAsset === 'opensfx') {
+            validateMimeType(spec.path, res);
+            if (looksLikeHtmlBody(bytes) || !isValidUstarTar(bytes)) {
+                throw new Error('Rejected invalid optional OpenSFX tar structure for ' + spec.path);
+            }
+        } else {
+            validateMimeAndMagic(spec.path, res, bytes);
+        }
         if (bytes.byteLength !== spec.sizeBytes) {
             throw new Error(
                 'Size mismatch for ' + spec.path +
@@ -713,11 +749,43 @@ function parseAndValidateManifest(parsed, scopeId, requireStampedMatch) {
         };
     }
 
+    var optionalAssets = Object.create(null);
+    if (parsed.optional_assets !== null && parsed.optional_assets !== undefined) {
+        if (typeof parsed.optional_assets !== 'object' || Array.isArray(parsed.optional_assets)) {
+            throw new Error('Manifest optional_assets must be an object.');
+        }
+        if (parsed.optional_assets.opensfx !== null && parsed.optional_assets.opensfx !== undefined) {
+            var rawOpenSfx = parsed.optional_assets.opensfx;
+            if (typeof rawOpenSfx !== 'object' || Array.isArray(rawOpenSfx)) {
+                throw new Error('Manifest optional_assets.opensfx must be an object.');
+            }
+            var opensfxId = typeof rawOpenSfx.id === 'string' ? rawOpenSfx.id.trim() : '';
+            if (opensfxId !== 'opensfx-1.0.3' || rawOpenSfx.path !== 'baseset/opensfx-1.0.3.tar') {
+                throw new Error('Manifest optional OpenSFX entry has an unsupported id or path.');
+            }
+            var opensfxUrl = validateStaticAssetPath(rawOpenSfx.path, 'baseset');
+            var opensfxBytes = rawOpenSfx.bytes;
+            var opensfxSha = typeof rawOpenSfx.sha256 === 'string' ? rawOpenSfx.sha256.trim().toLowerCase() : '';
+            if (!opensfxUrl || !Number.isSafeInteger(opensfxBytes) || opensfxBytes <= 0 || !SHA256_HEX_REGEX.test(opensfxSha)) {
+                throw new Error('Manifest optional OpenSFX entry has invalid bytes or sha256.');
+            }
+            optionalAssets.opensfx = {
+                id: opensfxId,
+                path: rawOpenSfx.path,
+                url: opensfxUrl,
+                sizeBytes: opensfxBytes,
+                sha256: opensfxSha,
+                optionalAsset: 'opensfx',
+            };
+        }
+    }
+
     return {
         buildId: rawBuildId,
         coreSpecs: coreSpecs,
         coreAssets: coreSpecs.map(function(s) { return s.path; }),
         baseset: baseset,
+        optionalAssets: optionalAssets,
     };
 }
 
@@ -871,6 +939,7 @@ function resolveActiveState() {
             coreSpecs: [],
             coreAssets: REQUIRED_CORE_ASSETS.slice(),
             baseset: null,
+            optionalAssets: null,
             basesetCacheName: null,
             basesetPath: null,
             basesetUrl: null,
@@ -914,6 +983,7 @@ function resolveActiveState() {
                 coreSpecs: [],
                 coreAssets: REQUIRED_CORE_ASSETS.slice(),
                 baseset: null,
+                optionalAssets: null,
                 basesetCacheName: null,
                 basesetPath: null,
                 basesetUrl: null,
@@ -947,6 +1017,7 @@ function resolveActiveState() {
             coreSpecs: chosen.manifest.coreSpecs,
             coreAssets: chosen.manifest.coreAssets,
             baseset: chosen.manifest.baseset,
+            optionalAssets: chosen.manifest.optionalAssets,
             basesetCacheName: chosen.manifest.baseset ? chosen.manifest.baseset.cacheName : null,
             basesetPath: chosen.manifest.baseset ? chosen.manifest.baseset.path : null,
             basesetUrl: chosen.manifest.baseset ? chosen.manifest.baseset.url : null,
@@ -1414,9 +1485,10 @@ function deleteManagedCaches() {
     var scopeId = getScopeId();
     var enginePrefix = getEngineCachePrefix(scopeId);
     var basesetPrefix = getBasesetCachePrefix(scopeId);
+    var warmCacheName = getWarmCacheName(scopeId);
     return caches.keys().then(function(keys) {
         var targets = keys.filter(function(name) {
-            return name.indexOf(enginePrefix) === 0 || name.indexOf(basesetPrefix) === 0;
+            return name.indexOf(enginePrefix) === 0 || name.indexOf(basesetPrefix) === 0 || name === warmCacheName;
         });
         // Hold the mutation lock until every deletion has settled, successful or not.
         return Promise.allSettled(targets.map(function(name) {
@@ -1466,6 +1538,7 @@ function resolveTrustedState() {
             return {
                 coreSpecs: active.coreSpecs,
                 baseset: active.baseset,
+                optionalAssets: active.optionalAssets,
                 response: active.manifestResponse,
                 engineCacheNames: [active.engineCacheName],
             };
@@ -1483,11 +1556,46 @@ function resolveTrustedState() {
                 return {
                     coreSpecs: manifest.coreSpecs,
                     baseset: manifest.baseset,
+                    optionalAssets: manifest.optionalAssets,
                     response: manifest.response,
                     engineCacheNames: engineCacheNames,
                 };
             });
         });
+    });
+}
+
+/* OpenSFX is opt-in, so it lives in a separate warm cache and is never fetched during install. */
+function handleOptionalOpenSfxFetch(assetUrl) {
+    return resolveTrustedState().then(function(trusted) {
+        var spec = trusted.optionalAssets && trusted.optionalAssets.opensfx;
+        if (!spec || spec.url !== assetUrl) return makeIntegrityErrorResponse();
+        var warmCacheName = getWarmCacheName();
+        return matchExisting(warmCacheName, spec.url).then(function(cached) {
+            if (!cached) return null;
+            return verifyResponseIntegrity(spec, cached).then(function() {
+                return cached;
+            }, function() {
+                return null;
+            });
+        }).then(function(verified) {
+            if (verified) return verified;
+            return fetchStrict(spec.url).then(function(res) {
+                return verifyResponseIntegrity(spec, res).then(function() {
+                    return withCacheMutationLock(function() {
+                        return caches.open(warmCacheName).then(function(cache) {
+                            return cache.put(spec.url, res.clone());
+                        });
+                    }).catch(function() {
+                        return undefined;
+                    }).then(function() {
+                        return res;
+                    });
+                });
+            });
+        });
+    }).catch(function() {
+        return makeIntegrityErrorResponse();
     });
 }
 
@@ -1587,6 +1695,12 @@ self.addEventListener('fetch', function(event) {
         return;
     }
     var assetUrl = validateStaticAssetPath(relPath, 'any');
+    if (stamped && relPath === 'baseset/opensfx-1.0.3.tar') {
+        event.respondWith(assetUrl
+            ? handleOptionalOpenSfxFetch(assetUrl)
+            : Promise.resolve(makeIntegrityErrorResponse()));
+        return;
+    }
     if (stamped && /^baseset\/.*\.tar$/i.test(relPath)) {
         // Undeclared or oddly named archives are rejected, not passed through.
         event.respondWith(assetUrl

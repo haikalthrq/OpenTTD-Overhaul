@@ -671,7 +671,7 @@ CommandCost CmdClearArea(DoCommandFlags flags, TileIndex tile, TileIndex start_t
 {
 	if (start_tile >= Map::Size()) return CMD_ERROR;
 
-	Money money = GetAvailableMoneyForCommand();
+	Money money = GetAvailableMoneyForConstruction();
 	CommandCost cost(ExpensesType::Construction);
 	CommandCost last_error = CMD_ERROR;
 	bool had_success = false;

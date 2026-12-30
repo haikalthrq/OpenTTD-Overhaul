@@ -197,6 +197,8 @@ test('renders a constrained local-only config and verifies savegame headers', as
     const vanilla = getPresetById('p0-vanilla');
     const room = { name: 'Room]\nserver_game_type = public', map_width: 256, map_height: 512, landscape: 'temperate', starting_year: 1970, max_players: 16 };
     const config = renderDedicatedConfig({ room, preset: vanilla, serverPort: 12345 });
+    assert.match(config, /spectator_port = 0/);
+    assert.match(renderDedicatedConfig({ room, preset: vanilla, serverPort: 12345, spectatorPort: 12346 }), /spectator_port = 12346/);
     assert.match(config, /server_game_type = local/);
     assert.match(config, /server_name = Roomserver_game_type  public/);
     assert.doesNotMatch(config, /server_game_type = public/);
@@ -231,10 +233,12 @@ test('concurrent startRoom and wakeRoom share one spawn and readiness gate rejec
         fixture.orchestrator.wakeRoom(fixture.room.room_id),
     ]);
     assert.equal(started.port, woken.port);
+    assert.notEqual(started.port, started.spectatorPort);
+    assert.ok(Number.isInteger(started.spectatorPort));
     assert.equal(fixture.spawner.calls.length, 1);
     assert.equal(fixture.store.getRoomInternal(fixture.room.room_id).status, 'ready');
     assert.deepEqual(fixture.orchestrator.resolveRegisteredTarget(fixture.room.room_id), {
-        host: '127.0.0.1', port: started.port, room_id: fixture.room.room_id, world_id: fixture.room.world_id,
+        host: '127.0.0.1', port: started.port, spectatorPort: started.spectatorPort, room_id: fixture.room.room_id, world_id: fixture.room.world_id,
     });
 
     const mismatch = await makeOrchestratorFixture({ queryInfo: readyInfo({ serverRevision: 'wrong-revision' }), readyTimeoutMs: 25 });
@@ -562,7 +566,7 @@ test('real dedicated binary supports query, verified sleep, wake, and crash reco
         assert.equal(info.dedicated, true);
         assert.equal(store.getRoomInternal(room.room_id).status, 'ready');
         assert.deepEqual(orchestrator.resolveRegisteredTarget(room.room_id), {
-            host: '127.0.0.1', port: first.port, room_id: room.room_id, world_id: room.world_id,
+            host: '127.0.0.1', port: first.port, spectatorPort: first.spectatorPort, room_id: room.room_id, world_id: room.world_id,
         });
 
         await orchestrator.sleepRoom(room.room_id);

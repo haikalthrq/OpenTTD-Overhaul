@@ -1723,7 +1723,9 @@ uint SmallMapWindow::PausedAdjustRefreshTimeDelta(uint delta_ms) const
 
 /* virtual */ void SmallMapWindow::OnScroll(Point delta)
 {
+#ifndef __EMSCRIPTEN__
 	if (_settings_client.gui.scroll_mode == ViewportScrollMode::ViewportRMBFixed || _settings_client.gui.scroll_mode == ViewportScrollMode::MapRMBFixed) _cursor.fix_at = true;
+#endif
 
 	this->scroll_x -= delta.x;
 	this->scroll_y -= delta.y;

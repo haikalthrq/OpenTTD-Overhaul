@@ -99,10 +99,16 @@ export function createTicketTargetResolver({ store, orchestrator, wsPathPrefix =
             return { ok: false, statusCode: 409, statusText: 'Conflict', reason: 'world_generation_changed' };
         }
 
+        if (purpose === 'join' && consumed.ticket.effective_role === 'spectator' && (!Number.isInteger(postTarget.spectatorPort) || postTarget.spectatorPort <= 0)) {
+            return { ok: false, statusCode: 503, statusText: 'Service Unavailable', reason: 'spectator_port_unavailable' };
+        }
+        const port = purpose === 'join' && consumed.ticket.effective_role === 'spectator'
+            ? postTarget.spectatorPort
+            : postTarget.port;
         return {
             ok: true,
             host: postTarget.host,
-            port: postTarget.port,
+            port,
             meta: {
                 roomId,
                 purpose,

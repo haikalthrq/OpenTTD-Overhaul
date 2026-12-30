@@ -1054,6 +1054,10 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientIdentify(Packet &
 	CompanyID playas = (Owner)p.Recv_uint8();
 
 	if (this->HasClientQuit()) return NetworkRecvStatus::ClientQuit;
+	if (this->spectator_locked && playas != COMPANY_SPECTATOR) {
+		Debug(net, 1, "[server] Rejecting non-spectator identify (playas={}) on spectator-locked connection", playas.base());
+		return this->SendError(NetworkErrorCode::Cheater);
+	}
 
 	/* join another company does not affect these values */
 	switch (playas.base()) {
@@ -1306,6 +1310,11 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientCommand(Packet &p
 	}
 
 	Commands cmd = cp.command_container.cmd;
+	if (this->spectator_locked && (cmd == Commands::CompanyControl || !GetCommandFlags(cmd).Test(CommandFlag::Spectator) || cp.company != COMPANY_SPECTATOR)) {
+		IConsolePrint(CC_ERROR, "WARNING: spectator-locked client {} (IP: {}) attempted restricted command {} (company {}), kicking...",
+				ci->client_id, this->GetClientIP(), cmd, cp.company.base());
+		return this->SendError(NetworkErrorCode::Cheater);
+	}
 
 	if (GetCommandFlags(cmd).Any({CommandFlag::Server, CommandFlag::ServerNS}) && ci->client_id != ClientID::Server && !this->settings_authed) {
 		IConsolePrint(CC_ERROR, "WARNING: server only command {} from client {} (IP: {}), kicking...", cmd, ci->client_id, this->GetClientIP());
@@ -1821,6 +1830,11 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMove(Packet &p)
 	if (this->status != ClientStatus::Active) return this->SendError(NetworkErrorCode::NotExpected);
 
 	CompanyID company_id = (Owner)p.Recv_uint8();
+	if (this->spectator_locked && company_id != COMPANY_SPECTATOR) {
+		IConsolePrint(CC_ERROR, "WARNING: spectator-locked client {} (IP: {}) attempted to move to company {}, kicking...",
+				this->client_id, this->GetClientIP(), company_id.base());
+		return this->SendError(NetworkErrorCode::Cheater);
+	}
 
 	/* Check if the company is valid, we don't allow moving to AI companies */
 	if (company_id != COMPANY_SPECTATOR && !Company::IsValidHumanID(company_id)) return NetworkRecvStatus::Okay;

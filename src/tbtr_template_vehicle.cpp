@@ -109,7 +109,8 @@ bool ShouldServiceTrainForTemplateReplacement(const Train *t, const TemplateVehi
 	const Company *c = Company::Get(t->owner);
 	if (tv->IsReplaceOldOnly() && !t->NeedsAutorenewing(c, false)) return false;
 	Money needed_money = c->settings.engine_renew_money;
-	if (needed_money > GetAvailableMoney(c->index)) return false;
+	const Money available = GetAvailableMoneyForConstruction(c->index);
+	if (needed_money > available) return false;
 	TBTRDiffFlags diff = TrainTemplateDifference(t, tv);
 	if (diff & TBTRDF_CONSIST) {
 		if (_settings_game.difficulty.infinite_money) return true;
@@ -119,7 +120,7 @@ bool ShouldServiceTrainForTemplateReplacement(const Train *t, const TemplateVehi
 			if (!Engine::Get(tv->engine_type)->company_avail.Test(t->owner)) return false;
 			needed_money += 2 * Engine::Get(tv->engine_type)->GetCost();
 		}
-		return needed_money <= c->money;
+		return needed_money <= available;
 	} else {
 		return diff != TBTRDF_NONE;
 	}

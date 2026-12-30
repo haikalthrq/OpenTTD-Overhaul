@@ -361,7 +361,7 @@ CommandCost CmdLevelLand(DoCommandFlags flags, TileIndex tile, TileIndex start_t
 	/* Check range of destination height */
 	if (h > _settings_game.construction.map_height_limit) return CommandCost((oldh == 0) ? STR_ERROR_ALREADY_AT_SEA_LEVEL : STR_ERROR_TOO_HIGH);
 
-	Money money = GetAvailableMoneyForCommand();
+	Money money = GetAvailableMoneyForConstruction();
 	CommandCost cost(ExpensesType::Construction);
 	CommandCost last_error(lm == LevelMode::Level ? STR_ERROR_ALREADY_LEVELLED : INVALID_STRING_ID);
 	bool had_success = false;

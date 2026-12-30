@@ -1,4 +1,4 @@
-Module.arguments.push('-mnull', '-snull', '-vsdl');
+Module.arguments.push('-vsdl');
 
 var openttdGatewayConfig = (function() {
     var DEFAULT_SERVER = '127.0.0.1:3979';
@@ -3082,7 +3082,7 @@ Module.preRun.push(function() {
         var params = { connectionString: options.connectionString || '', clientName: options.clientName || '', serverPassword: options.serverPassword || '' };
         if (typeof options.requestJoinSession === 'function') Object.assign(params, await options.requestJoinSession({ manifest: plan.manifest, plan: plan }));
         roomCheckAbort(signal);
-        if (params.connectionString && !await api.connectGame(params.connectionString, { clientName: params.clientName, serverPassword: params.serverPassword })) { emit('failed'); return result('connect_failed', 'OpenTTD could not start the multiplayer connection.', { verification: verification }); }
+        if (params.connectionString && !await api.connectGame(params.connectionString, { clientName: params.clientName, serverPassword: params.serverPassword, role: params.role })) { emit('failed'); return result('connect_failed', 'OpenTTD could not start the multiplayer connection.', { verification: verification }); }
         roomCheckAbort(signal);
         emit('completed');
         return { ok: true, cancelled: false, stage: 'completed', connected: Boolean(params.connectionString), downloadedPackages: downloaded, failedPackages: [], verification: verification, plan: plan };
@@ -3273,7 +3273,39 @@ Module.preRun.push(function() {
             if (typeof window !== 'undefined' && window.openttdRoomSession && typeof window.openttdRoomSession.markPendingJoin === 'function') {
                 window.openttdRoomSession.markPendingJoin();
             }
-            return getNewGrfBridge('em_openttd_connect_game', 'number', ['string', 'string', 'string'])(connectionString, options.clientName || '', options.serverPassword || '') === 1;
+            var MAX_COMPANIES = 15;
+            var COMPANY_NEW_COMPANY = 254;
+            var COMPANY_SPECTATOR = 255;
+            var suffixMatch = /#(\d+)$/.exec(connectionString);
+            var parseSuffixCompanyId = function(raw) {
+                if (raw === COMPANY_NEW_COMPANY || raw === COMPANY_SPECTATOR) return raw;
+                if (raw === 0 || raw > MAX_COMPANIES) return COMPANY_SPECTATOR;
+                return raw - 1;
+            };
+            var formatCompanySuffix = function(companyId) {
+                if (companyId === COMPANY_SPECTATOR) return '#' + COMPANY_SPECTATOR;
+                if (companyId >= 0 && companyId < MAX_COMPANIES) return '#' + (companyId + 1);
+                return '';
+            };
+            var suffixCompanyId = suffixMatch ? parseSuffixCompanyId(Number(suffixMatch[1])) : null;
+            var validCompanyId = function(value) {
+                return Number.isInteger(value) && ((value >= 0 && value < MAX_COMPANIES) || value === COMPANY_NEW_COMPANY || value === COMPANY_SPECTATOR);
+            };
+            var endpoint = connectionString.split('#')[0];
+            var parsed = /^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/.exec(endpoint);
+            var explicitCompanyId = options.role === 'spectator' || validCompanyId(options.companyId);
+            var companyId = options.role === 'spectator' ? COMPANY_SPECTATOR
+                : validCompanyId(options.companyId) ? options.companyId
+                    : suffixCompanyId !== null ? suffixCompanyId : COMPANY_NEW_COMPANY;
+            if (parsed && !options.serverPassword && typeof Module._em_openttd_connect_game_as === 'function') {
+                return getNewGrfBridge('em_openttd_connect_game_as', 'number', ['string', 'number', 'number'])(parsed[1] || parsed[2], Number(parsed[3]), companyId) === 1;
+            }
+            var fallbackConnectionString = connectionString;
+            if (explicitCompanyId && connectionString.indexOf('#') !== -1) fallbackConnectionString = endpoint;
+            if (fallbackConnectionString.indexOf('#') === -1 && (companyId === COMPANY_SPECTATOR || (companyId >= 0 && companyId < MAX_COMPANIES))) {
+                fallbackConnectionString += formatCompanySuffix(companyId);
+            }
+            return getNewGrfBridge('em_openttd_connect_game', 'number', ['string', 'string', 'string'])(fallbackConnectionString, options.clientName || '', options.serverPassword || '') === 1;
         },
         getNetworkStatus: function() {
             if (!window.openttdNewGRF.isAvailable()) throw new Error('OpenTTD NewGRF bridge is unavailable');
@@ -3299,3 +3331,420 @@ Module.preRun.push(function() {
         },
     };
 });
+
+(function() {
+    'use strict';
+
+    var OPEN_SFX_PATH = 'baseset/opensfx-1.0.3.tar';
+    var PERSONAL_OPEN_SFX_PATH = '/home/web_user/.openttd/' + OPEN_SFX_PATH;
+    var MEMFS_OPEN_SFX_PATH = '/' + OPEN_SFX_PATH;
+
+    function getModule() {
+        return typeof Module !== 'undefined' && Module ? Module : null;
+    }
+
+    function getFs() {
+        if (typeof FS !== 'undefined' && FS) return FS;
+        var moduleRef = getModule();
+        if (moduleRef && moduleRef.FS) return moduleRef.FS;
+        if (typeof window !== 'undefined' && window && window.FS) return window.FS;
+        if (typeof globalThis !== 'undefined' && globalThis && globalThis.FS) return globalThis.FS;
+        return null;
+    }
+
+    function getContext() {
+        var moduleRef = getModule();
+        return moduleRef && moduleRef.SDL2 && moduleRef.SDL2.audioContext ? moduleRef.SDL2.audioContext : null;
+    }
+
+    function callBridge(name, returnType, argTypes, args) {
+        var moduleRef = getModule();
+        if (!moduleRef) return null;
+        if (typeof moduleRef.cwrap === 'function') {
+            try {
+                return moduleRef.cwrap(name, returnType, argTypes)(...(args || []));
+            } catch (_err) {
+                return null;
+            }
+        }
+        var direct = moduleRef['_' + name];
+        if (typeof direct !== 'function') return null;
+        var value = direct.apply(moduleRef, args || []);
+        if (returnType === 'string' && typeof value === 'number' && typeof moduleRef.UTF8ToString === 'function') {
+            return moduleRef.UTF8ToString(value);
+        }
+        return value;
+    }
+
+    function getStatus() {
+        var ctx = getContext();
+        var raw = callBridge('em_openttd_get_audio_status_json', 'string', [], []);
+        var status = {};
+        try {
+            if (typeof raw === 'string') status = JSON.parse(raw);
+        } catch (_err) {
+            status = {};
+        }
+        status.contextState = ctx ? ctx.state : 'none';
+        status.audioContextAvailable = Boolean(ctx);
+        return status;
+    }
+
+    async function resumeContext() {
+        var ctx = getContext();
+        if (!ctx) return { ok: false, state: 'none' };
+        try {
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') await ctx.resume();
+            return { ok: ctx.state === 'running', state: ctx.state };
+        } catch (_err) {
+            return { ok: false, state: ctx.state || 'unknown' };
+        }
+    }
+
+    async function suspendContext() {
+        var ctx = getContext();
+        if (!ctx) return { ok: false, state: 'none' };
+        try {
+            if (ctx.state === 'running' && typeof ctx.suspend === 'function') await ctx.suspend();
+            return { ok: ctx.state === 'suspended', state: ctx.state };
+        } catch (_err) {
+            return { ok: false, state: ctx.state || 'unknown' };
+        }
+    }
+
+    function fsFileExists(FS, filePath) {
+        try {
+            var stat = FS.stat(filePath);
+            return Boolean(stat && (typeof stat.isFile !== 'function' || stat.isFile()));
+        } catch (_err) {
+            return false;
+        }
+    }
+
+    function ensureFsDirectory(FS, dirPath) {
+        try {
+            FS.stat(dirPath);
+        } catch (_err) {
+            if (typeof FS.mkdirTree === 'function') FS.mkdirTree(dirPath);
+            else FS.mkdir(dirPath);
+        }
+    }
+
+    async function enableOpenSFX(options) {
+        options = options || {};
+        var fsObj = getFs();
+        if (!fsObj) return { ok: false, reason: 'unavailable', message: 'Audio unavailable (OpenSFX storage is unavailable).' };
+
+        try {
+            var entry = options.manifest && options.manifest.optional_assets && options.manifest.optional_assets.opensfx;
+            var existingPath = fsFileExists(fsObj, PERSONAL_OPEN_SFX_PATH) ? PERSONAL_OPEN_SFX_PATH
+                : fsFileExists(fsObj, MEMFS_OPEN_SFX_PATH) ? MEMFS_OPEN_SFX_PATH : null;
+            if (!options.forceReload && existingPath) {
+                var cachedValid = true;
+                if (entry) {
+                    try {
+                        var storedBytes = fsObj.readFile(existingPath);
+                        cachedValid = Boolean(storedBytes && storedBytes.byteLength === entry.bytes);
+                        if (cachedValid && globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === 'function') {
+                            var cachedDigest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', storedBytes));
+                            var cachedSha = Array.from(cachedDigest, function(value) { return value.toString(16).padStart(2, '0'); }).join('');
+                            cachedValid = cachedSha === String(entry.sha256 || '').toLowerCase();
+                        }
+                    } catch (_err) {
+                        cachedValid = false;
+                    }
+                }
+                if (cachedValid && callBridge('em_openttd_activate_opensfx', 'number', [], []) === 1) {
+                    callBridge('em_openttd_set_audio_paused', 'number', ['number'], [0]);
+                    await resumeContext();
+                    return { ok: true, status: getStatus() };
+                }
+                if (entry) {
+                    try { if (typeof fsObj.unlink === 'function') fsObj.unlink(existingPath); } catch (_err) {}
+                } else {
+                    throw new Error('OpenSFX could not be activated.');
+                }
+            }
+
+            if (!entry) return { ok: false, reason: 'unavailable', message: 'Audio unavailable (OpenSFX not staged).' };
+            if (entry.id !== 'opensfx-1.0.3' || entry.path !== OPEN_SFX_PATH ||
+                !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !/^[0-9a-f]{64}$/i.test(String(entry.sha256 || ''))) {
+                throw new Error('OpenSFX manifest entry is invalid.');
+            }
+
+            var rawPath = String(entry.path);
+            if (rawPath.charAt(0) === '/' || rawPath.slice(0, 2) === '//' || /[?#\\\s]/.test(rawPath) || rawPath.indexOf('://') !== -1) {
+                throw new Error('OpenSFX path is not a safe same-origin path.');
+            }
+            var baseUrl = new URL(location.href);
+            var target = new URL('./' + rawPath, baseUrl);
+            if (target.origin !== baseUrl.origin || target.protocol !== baseUrl.protocol) {
+                throw new Error('OpenSFX path is not same-origin.');
+            }
+            var response = await fetch(target.href, { credentials: 'same-origin', redirect: 'error', cache: 'default' });
+            if (!response || response.status !== 200 || response.redirected === true) throw new Error('OpenSFX download failed.');
+            if (response.url) {
+                var responseUrl = new URL(response.url, target.href);
+                if (responseUrl.origin !== target.origin || responseUrl.href !== target.href) throw new Error('OpenSFX download returned an unexpected URL.');
+            }
+            var bytes = new Uint8Array(await response.arrayBuffer());
+            if (bytes.byteLength !== entry.bytes) throw new Error('OpenSFX size mismatch.');
+            if (bytes.byteLength < 512 || String.fromCharCode(bytes[257], bytes[258], bytes[259], bytes[260], bytes[261]) !== 'ustar') {
+                throw new Error('OpenSFX archive is not a USTAR tar file.');
+            }
+            if (!globalThis.crypto || !globalThis.crypto.subtle || typeof globalThis.crypto.subtle.digest !== 'function') {
+                throw new Error('OpenSFX SHA-256 verification is unavailable.');
+            }
+            var digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+            var actualSha = Array.from(digest, function(value) { return value.toString(16).padStart(2, '0'); }).join('');
+            if (actualSha !== String(entry.sha256).toLowerCase()) throw new Error('OpenSFX SHA-256 mismatch.');
+
+            var readOnly = typeof window !== 'undefined' && window &&
+                (window.openttd_fs_tab_locked === true || window.openttd_fs_load_failed === true);
+            var destination = readOnly ? MEMFS_OPEN_SFX_PATH : PERSONAL_OPEN_SFX_PATH;
+            ensureFsDirectory(fsObj, destination.slice(0, destination.lastIndexOf('/')));
+            fsObj.writeFile(destination, bytes);
+            if (!readOnly && window.openttdNewGRF && typeof window.openttdNewGRF.flushStorage === 'function') {
+                await window.openttdNewGRF.flushStorage();
+            }
+
+            if (callBridge('em_openttd_activate_opensfx', 'number', [], []) !== 1) {
+                throw new Error('OpenSFX could not be activated.');
+            }
+            callBridge('em_openttd_set_audio_paused', 'number', ['number'], [0]);
+            await resumeContext();
+            return { ok: true, status: getStatus() };
+        } catch (err) {
+            return { ok: false, reason: 'error', message: err && err.message ? err.message : 'OpenSFX could not be enabled.' };
+        }
+    }
+
+    window.openttdAudio = {
+        getContext: getContext,
+        resumeContext: resumeContext,
+        suspendContext: suspendContext,
+        getStatus: getStatus,
+        setMuted: async function(muted) {
+            callBridge('em_openttd_set_audio_paused', 'number', ['number'], [muted ? 1 : 0]);
+            if (muted) await suspendContext();
+            else await resumeContext();
+            return getStatus();
+        },
+        enableOpenSFX: enableOpenSFX,
+    };
+
+    function resumeForSavedPreference() {
+        try {
+            if (window.localStorage.getItem('openttd.audio.enabled') !== '1') return;
+            var ctx = getContext();
+            if (ctx && ctx.state === 'suspended') resumeContext();
+        } catch (_err) {
+            /* Storage may be blocked; a user gesture still resumes audio through the button. */
+        }
+    }
+    if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pointerdown', resumeForSavedPreference, { passive: true });
+        window.addEventListener('keydown', resumeForSavedPreference, { passive: true });
+    }
+})();
+
+(function() {
+    'use strict';
+
+    var STORAGE_KEY = 'openttd.world_bookmarks.v1';
+    var MAX_WORLDS = 50;
+    var MAX_BOOKMARKS_PER_WORLD = 32;
+
+    function fallbackView() {
+        return { in_game: false, world_key: '', stations: [] };
+    }
+
+    function getModule() {
+        return typeof Module !== 'undefined' && Module ? Module : null;
+    }
+
+    function callBridge(name, returnType, argTypes, args) {
+        var moduleRef = getModule();
+        if (!moduleRef) return null;
+        if (typeof moduleRef.cwrap === 'function') {
+            try {
+                return moduleRef.cwrap(name, returnType, argTypes)(...(args || []));
+            } catch (_err) {
+                return null;
+            }
+        }
+        var direct = moduleRef['_' + name];
+        if (typeof direct !== 'function') return null;
+        try {
+            var value = direct.apply(moduleRef, args || []);
+            if (returnType === 'string' && typeof value === 'number' && typeof moduleRef.UTF8ToString === 'function') {
+                return moduleRef.UTF8ToString(value);
+            }
+            return value;
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    function normalizeWorldKey(worldKey) {
+        if (typeof worldKey !== 'string') return '';
+        var key = worldKey.trim();
+        if (!key || key.length > 128 || /[\u0000-\u001f\u007f]/.test(key)) return '';
+        return key;
+    }
+
+    function validCoordinate(value) {
+        return Number.isSafeInteger(value) && value >= 0;
+    }
+
+    function sanitizeEntry(entry) {
+        if (!entry || typeof entry !== 'object') return null;
+        if (!validCoordinate(entry.tile) || !validCoordinate(entry.x) || !validCoordinate(entry.y)) return null;
+        var label = typeof entry.label === 'string' ? entry.label.trim().slice(0, 64) : '';
+        if (!label) label = 'Tile (' + entry.x + ', ' + entry.y + ')';
+        var id = typeof entry.id === 'string' ? entry.id.trim().slice(0, 128) : '';
+        if (!id) return null;
+        var createdAt = Number.isSafeInteger(entry.createdAt) && entry.createdAt >= 0 ? entry.createdAt : 0;
+        return { id: id, label: label, tile: entry.tile, x: entry.x, y: entry.y, createdAt: createdAt };
+    }
+
+    function readStore() {
+        try {
+            var raw = window.localStorage.getItem(STORAGE_KEY);
+            if (!raw) return {};
+            var parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch (_err) {
+            return {};
+        }
+    }
+
+    function writeStore(store) {
+        try {
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+        } catch (_err) {
+            /* Private browsing or storage policy can make localStorage unavailable. */
+        }
+    }
+
+    function listBookmarks(worldKey) {
+        var key = normalizeWorldKey(worldKey);
+        if (!key) return [];
+        var store = readStore();
+        var raw = store[key];
+        if (!Array.isArray(raw)) return [];
+        return raw.map(sanitizeEntry).filter(Boolean);
+    }
+
+    function addBookmark(worldKey, entry) {
+        var key = normalizeWorldKey(worldKey);
+        if (!key || !entry || typeof entry !== 'object') return [];
+        var clean = sanitizeEntry({
+            id: 'bookmark-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10),
+            label: entry.label,
+            tile: entry.tile,
+            x: entry.x,
+            y: entry.y,
+            createdAt: Date.now(),
+        });
+        if (!clean) return listBookmarks(key);
+
+        var store = readStore();
+        var bookmarks = Array.isArray(store[key]) ? store[key].map(sanitizeEntry).filter(Boolean) : [];
+        var duplicate = bookmarks.find(function(item) { return item.tile === clean.tile; });
+        if (duplicate) {
+            duplicate.label = clean.label;
+        } else {
+            bookmarks.push(clean);
+            if (bookmarks.length > MAX_BOOKMARKS_PER_WORLD) bookmarks.shift();
+        }
+        store[key] = bookmarks;
+
+        var keys = Object.keys(store).filter(function(world) {
+            return normalizeWorldKey(world) && Array.isArray(store[world]);
+        });
+        while (keys.length > MAX_WORLDS) {
+            var oldestKey = keys[0];
+            var oldestAt = Infinity;
+            keys.forEach(function(world) {
+                var entries = store[world].map(sanitizeEntry).filter(Boolean);
+                var firstAt = entries.length ? Math.min.apply(Math, entries.map(function(item) { return item.createdAt; })) : 0;
+                if (firstAt < oldestAt) {
+                    oldestAt = firstAt;
+                    oldestKey = world;
+                }
+            });
+            delete store[oldestKey];
+            keys = keys.filter(function(world) { return world !== oldestKey; });
+        }
+
+        writeStore(store);
+        return listBookmarks(key);
+    }
+
+    function removeBookmark(worldKey, id) {
+        var key = normalizeWorldKey(worldKey);
+        if (!key || typeof id !== 'string') return [];
+        var store = readStore();
+        var bookmarks = Array.isArray(store[key]) ? store[key].map(sanitizeEntry).filter(Boolean) : [];
+        store[key] = bookmarks.filter(function(item) { return item.id !== id; });
+        writeStore(store);
+        return listBookmarks(key);
+    }
+
+    window.openttdBookmarks = {
+        getWorldView: function() {
+            try {
+                var raw = callBridge('em_openttd_get_world_view_json', 'string', [], []);
+                if (typeof raw !== 'string') return fallbackView();
+                var parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallbackView();
+                if (parsed.in_game !== true || typeof parsed.world_key !== 'string' || !Array.isArray(parsed.stations)) return fallbackView();
+                return parsed;
+            } catch (_err) {
+                return fallbackView();
+            }
+        },
+        scrollToTile: function(tile) {
+            if (!validCoordinate(tile)) return false;
+            return callBridge('em_openttd_scroll_to_tile', 'number', ['number'], [tile]) === 1;
+        },
+        listBookmarks: listBookmarks,
+        addBookmark: addBookmark,
+        removeBookmark: removeBookmark,
+    };
+})();
+
+(function() {
+    'use strict';
+
+    function callBridge(name, returnType, argTypes, args) {
+        if (typeof Module === 'undefined' || !Module) return null;
+        if (typeof Module.cwrap !== 'function') return null;
+        try {
+            return Module.cwrap(name, returnType, argTypes)(...(args || []));
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    function emptyStatus() {
+        return { in_game: false, has_company: false, company_id: 255, money: 0, cash_reserve: 0, spendable: 0, max_reserve: 1000000000 };
+    }
+
+    window.openttdCompanyReserve = {
+        getStatus: function() {
+            var raw = callBridge('em_openttd_get_company_reserve_json', 'string', [], []);
+            try {
+                var status = typeof raw === 'string' ? JSON.parse(raw) : null;
+                return status && typeof status === 'object' && !Array.isArray(status) ? status : emptyStatus();
+            } catch (_err) {
+                return emptyStatus();
+            }
+        },
+        setReserve: function(amount) {
+            if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isInteger(amount) || amount < 0 || amount > 1000000000) return false;
+            return callBridge('em_openttd_set_company_reserve', 'number', ['string'], [String(amount)]) === 1;
+        },
+    };
+})();

@@ -136,3 +136,28 @@ Author: Richard Wheeler (Zephyris)
 Upstream: https://github.com/OpenTTD/OpenTTD-TTF
 License: SIL Open Font License, Version 1.1 (embedded in all four .ttf files;
 see also media/baseset/OpenTTD-font.md which lists GPL-2.0 for v0.9.1).
+
+----------------------------------------------------------------------
+8. OpenSFX 1.0.3 — CC-BY-SA-3.0 sound collection
+----------------------------------------------------------------------
+
+Upstream release: https://www.openttd.org/downloads/opensfx-releases/1.0.3
+Official archive: https://cdn.openttd.org/opensfx-releases/1.0.3/opensfx-1.0.3-all.zip
+Inner archive: opensfx-1.0.3.tar (13,291,520 bytes)
+SHA-256: 531a243c5f0742e34d53704263302bbb847a3dc1e618831097ee940088b7b879
+License: CC BY-SA 3.0 for the sound collection. Auxiliary files and scripts
+are licensed GPL-2.0-or-later and CDDL-1.1. The complete upstream license.txt
+and readme.txt are retained inside opensfx-1.0.3.tar.
+License URI: https://creativecommons.org/licenses/by-sa/3.0/
+
+OpenSFX is an optional, user-activated browser asset. It is staged only when
+the optional --opensfx input is supplied and is fetched into the service
+worker's warm cache only when the player enables sound.
+
+----------------------------------------------------------------------
+9. Emscripten RMB viewport scrolling reference
+----------------------------------------------------------------------
+
+Credit: embeddedt/OpenTTD-modded, commit 883e4ea32, for the Emscripten
+non-pointer-locking right-mouse-button viewport scroll and cursor visibility
+reference: https://github.com/embeddedt/OpenTTD-modded/commit/883e4ea32

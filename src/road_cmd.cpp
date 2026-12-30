@@ -1723,7 +1723,7 @@ CommandCost CmdRemoveLongRoad(DoCommandFlags flags, TileIndex end_tile, TileInde
 		FlushDeferredUpdateRoadCachedOneWayStates();
 	});
 
-	Money money_available = GetAvailableMoneyForCommand();
+	Money money_available = GetAvailableMoneyForConstruction();
 	Money money_spent = 0;
 	TileIndex tile = start_tile;
 	CommandCost last_error = CMD_ERROR;

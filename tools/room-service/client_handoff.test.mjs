@@ -141,7 +141,7 @@ function loadWebShell({ fetchImpl, locationHash = '', sessionValues = {} } = {})
         async executeRoomJoin(plan, options) {
             await options.fetchLatestManifest(plan.manifest.room_id);
             const params = await options.requestJoinSession({ manifest: plan.manifest, plan });
-            const connected = await newGrf.connectGame(params.connectionString, { clientName: params.clientName });
+            const connected = await newGrf.connectGame(params.connectionString, { clientName: params.clientName, role: params.role });
             return { ok: connected, connected: Boolean(connected), plan };
         },
         async connectGame(connectionString, options) {
@@ -442,7 +442,8 @@ describe('lobby handoff and room rejoin', () => {
         const result = await launchPromise;
         assert.equal(result.action, 'completed');
         assert.equal(env.connectCalls.length, 1);
-        assert.equal(env.connectCalls[0].connectionString, '127.0.0.1:3979#255');
+        assert.equal(env.connectCalls[0].connectionString, '127.0.0.1:3979');
+        assert.equal(env.connectCalls[0].options.role, 'spectator');
     });
 
     test('rejoin asks for a fresh ticket and a changed world generation returns to consent', async () => {

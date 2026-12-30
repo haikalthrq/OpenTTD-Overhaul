@@ -36,7 +36,7 @@ export async function allocateLoopbackPort() {
 
 function makeRuntime() {
     return {
-        status: 'stopped', child: null, pid: null, port: null, worldDir: null,
+        status: 'stopped', child: null, pid: null, port: null, spectatorPort: null, worldDir: null,
         idleSince: null, lastActivityAt: 0, crashTimes: [], queuedWake: false, startPromise: null,
         sleepPromise: null, exitPromise: null, exitSeen: false, exitInfo: null,
         lockAcquired: false, lockTimer: null, healthTimer: null, autosaveTimer: null,
@@ -50,6 +50,7 @@ function runtimeInfo(room, runtime) {
         worldId: room.world_id,
         host: '127.0.0.1',
         port: runtime.port,
+        spectatorPort: runtime.spectatorPort,
         pid: runtime.pid,
         status: runtime.status,
     };
@@ -465,6 +466,8 @@ export function createRoomOrchestrator(options = {}) {
         runtime.status = 'error';
         runtime.child = null;
         runtime.pid = null;
+        runtime.port = null;
+        runtime.spectatorPort = null;
         store.updateRoomState(roomId, { status: 'error', server_host: null, server_port: null, clients_on: 0, last_error: message });
         emitLog('error', message, { roomId, crashes: runtime.crashTimes.length });
     }
@@ -568,8 +571,10 @@ export function createRoomOrchestrator(options = {}) {
             const manifest = buildRoomManifestForRoom(room, preset);
             const newgrfFiles = await findNewgrfFiles(preset, worldDir, owner);
             const port = await allocateLoopbackPort();
+            let spectatorPort = await allocateLoopbackPort();
+            while (spectatorPort === port) spectatorPort = await allocateLoopbackPort();
             const configPath = path.join(worldDir, 'openttd.cfg');
-            const config = renderDedicatedConfig({ room, preset, newgrfFiles, serverPort: port, allowSmallMapForTest });
+            const config = renderDedicatedConfig({ room, preset, newgrfFiles, serverPort: port, spectatorPort, allowSmallMapForTest });
             await writeFile(configPath, config, { mode: 0o640 });
             if (typeof process.getuid === 'function' && process.getuid() === 0) await chown(configPath, owner.uid, owner.gid);
             const openttdArgs = ['-D', `${backend === 'process' ? '127.0.0.1' : '0.0.0.0'}:${port}`, '-c', backend === 'process' ? configPath : '/world/openttd.cfg', '-x'];
@@ -581,6 +586,7 @@ export function createRoomOrchestrator(options = {}) {
                     image: dockerImage,
                     worldDir,
                     gamePort: port,
+                    spectatorPort,
                     configPath,
                     snapshotPath: restored?.absolute ?? null,
                     uid: owner.uid,
@@ -618,6 +624,7 @@ export function createRoomOrchestrator(options = {}) {
             child.stdin?.on?.('error', () => {});
             runtime.pid = child.pid ?? null;
             runtime.port = port;
+            runtime.spectatorPort = spectatorPort;
             runtime.exitSeen = false;
             runtime.exitInfo = null;
             runtime.intentionalStop = false;
@@ -657,7 +664,7 @@ export function createRoomOrchestrator(options = {}) {
                     if (check.ok) {
                         if (runtime.exitSeen) throw new Error('Dedicated server exited during readiness verification.');
                         runtime.status = 'ready';
-                        liveTargets.set(room.room_id, { host: '127.0.0.1', port, roomId: room.room_id, worldId: room.world_id, pid: runtime.pid });
+                        liveTargets.set(room.room_id, { host: '127.0.0.1', port, spectatorPort, roomId: room.room_id, worldId: room.world_id, pid: runtime.pid });
                         store.updateRoomState(room.room_id, {
                             status: 'ready', server_host: '127.0.0.1', server_port: port,
                             clients_on: gameInfo.clientsOn ?? 0,
@@ -687,6 +694,8 @@ export function createRoomOrchestrator(options = {}) {
             runtime.status = 'error';
             runtime.child = null;
             runtime.pid = null;
+            runtime.port = null;
+            runtime.spectatorPort = null;
             store.updateRoomState(room.room_id, { status: 'error', server_host: null, server_port: null, last_error: error.message });
             throw error;
         }
@@ -774,10 +783,12 @@ export function createRoomOrchestrator(options = {}) {
         } catch (error) {
             if (!runtime.exitSeen && runtime.child) {
                 runtime.status = 'ready';
-                liveTargets.set(roomId, { host: '127.0.0.1', port: runtime.port, roomId, worldId: room.world_id, pid: runtime.pid });
+                liveTargets.set(roomId, { host: '127.0.0.1', port: runtime.port, spectatorPort: runtime.spectatorPort, roomId, worldId: room.world_id, pid: runtime.pid });
                 store.updateRoomState(roomId, { status: 'ready', server_host: '127.0.0.1', server_port: runtime.port, last_error: `Sleep snapshot failed: ${error.message}` });
             } else {
                 runtime.status = 'error';
+                runtime.port = null;
+                runtime.spectatorPort = null;
                 store.updateRoomState(roomId, { status: 'error', last_error: error.message, server_host: null, server_port: null });
                 releaseLock(room, runtime);
             }
@@ -789,6 +800,7 @@ export function createRoomOrchestrator(options = {}) {
         runtime.child = null;
         runtime.pid = null;
         runtime.port = null;
+        runtime.spectatorPort = null;
         runtime.status = 'sleeping';
         store.updateRoomState(roomId, { status: 'sleeping', server_host: null, server_port: null, clients_on: 0 });
         return { roomId, status: 'sleeping' };
@@ -822,6 +834,7 @@ export function createRoomOrchestrator(options = {}) {
             runtime.child = null;
             runtime.pid = null;
             runtime.port = null;
+            runtime.spectatorPort = null;
             runtime.status = 'stopped';
             runtime.intentionalStop = true;
             store.updateRoomState(roomId, {
@@ -908,6 +921,7 @@ export function createRoomOrchestrator(options = {}) {
             runtime.child = null;
             runtime.pid = null;
             runtime.port = null;
+            runtime.spectatorPort = null;
             runtime.status = 'error';
             liveTargets.delete(roomId);
             if (room) store.updateRoomState(roomId, { status: 'error', server_host: null, server_port: null, last_error: `Shutdown failed: ${outcomes[index].reason?.message ?? 'unknown error'}` });
@@ -919,7 +933,7 @@ export function createRoomOrchestrator(options = {}) {
         const target = liveTargets.get(roomId);
         const room = store.getRoomInternal(roomId);
         if (!target || !room || room.status !== 'ready') return null;
-        return { host: target.host, port: target.port, room_id: room.room_id, world_id: room.world_id };
+        return { host: target.host, port: target.port, spectatorPort: target.spectatorPort, room_id: room.room_id, world_id: room.world_id };
     }
 
     function getRuntimeState(roomId) {

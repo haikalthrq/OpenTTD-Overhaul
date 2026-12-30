@@ -7552,6 +7552,10 @@ static CommandCost CmdTemplateReplaceVehicle(DoCommandFlags flags, Train *incomi
 		} else if (!CheckCompanyHasMoney(buy_cost)) {
 			return CommandCost(STR_ERROR_NOT_ENOUGH_CASH_REQUIRES_CURRENCY);
 		}
+	} else if (need_refit && refit_to_template && flags.Test(DoCommandFlag::Execute)) {
+		CommandCost raw_refit = CmdRefitTrainFromTemplate(incoming, tv, DoCommandFlags{flags}.Reset(DoCommandFlag::Execute));
+		CommandCost refit_check(ExpensesType::NewVehicles, raw_refit.GetCost());
+		if (raw_refit.Succeeded() && !CheckCompanyHasMoney(refit_check)) return refit_check;
 	}
 
 	if (tv->IsFreeWagonChain()) {

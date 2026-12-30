@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
@@ -508,7 +508,7 @@ function loadPreJs({
 describe('os/emscripten/pre.js solo behavior', () => {
     test('preserves solo defaults when no gateway or config is supplied', () => {
         const env = loadPreJs({ protocol: 'http:', search: '' });
-        assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl']);
+        assert.deepEqual(env.Module.arguments, ['-vsdl']);
         assert.equal(
             env.Module.websocket.url('content.openttd.org', 3978, 'tcp'),
             'wss://bananas-server.openttd.org/'
@@ -544,8 +544,6 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             search: `?gateway=${encodeURIComponent(gw)}&join=1&debug=net=3,desync=1`,
         });
         assert.deepEqual(env.Module.arguments, [
-            '-mnull',
-            '-snull',
             '-vsdl',
             '-n',
             '127.0.0.1:3979',
@@ -578,7 +576,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             protocol: 'https:',
             search: `?gateway=${encodeURIComponent(gw)}&server=${encodeURIComponent('[::1]:3979')}&join=true`,
         });
-        assert.deepEqual(envV6.Module.arguments, ['-mnull', '-snull', '-vsdl', '-n', '[::1]:3979']);
+        assert.deepEqual(envV6.Module.arguments, ['-vsdl', '-n', '[::1]:3979']);
         assert.equal(envV6.Module.websocket.url('[::1]', 3979, 'tcp'), gw);
         assert.equal(envV6.Module.websocket.url('::1', 3979, 'tcp'), gw);
         assert.equal(envV6.Module.websocket.url('0:0:0:0:0:0:0:1', 3979, 'tcp'), gw);
@@ -605,8 +603,6 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
         );
         assert.equal(env.Module.websocket.url('play.example.com', 4000, 'tcp'), null);
         assert.deepEqual(env.Module.arguments, [
-            '-mnull',
-            '-snull',
             '-vsdl',
             '-n',
             'play.example.com:4000#2',
@@ -680,7 +676,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                 search: `?gateway=ws://127.0.0.1:18082/ws&server=${encodeURIComponent(badServer)}&join=1`,
             });
             assert.equal(env.Module.websocket.url('127.0.0.1', 3979, 'tcp'), null, badServer);
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl'], badServer);
+            assert.deepEqual(env.Module.arguments, ['-vsdl'], badServer);
             env.runPreRun();
             env.window.openttd_server_list();
             assert.deepEqual(env.addedServers, [], badServer);
@@ -699,7 +695,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                 protocol: 'http:',
                 search: `?gateway=ws://127.0.0.1:18082/ws&server=${encodeURIComponent(goodServer)}&join=1`,
             });
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl', '-n', goodServer], goodServer);
+            assert.deepEqual(env.Module.arguments, ['-vsdl', '-n', goodServer], goodServer);
             assert.equal(env.logs.warn.length, 0, goodServer);
         }
 
@@ -708,16 +704,16 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             protocol: 'http:',
             search: `?join=${encodeURIComponent('127.0.0.1:3979;rm')}&debug=${encodeURIComponent('NET=3')}`,
         });
-        assert.deepEqual(badArgs.Module.arguments, ['-mnull', '-snull', '-vsdl']);
+        assert.deepEqual(badArgs.Module.arguments, ['-vsdl']);
 
         const flagLikeJoin = loadPreJs({
             protocol: 'http:',
             search: `?join=${encodeURIComponent('-f')}&debug=${encodeURIComponent('a'.repeat(65))}`,
         });
-        assert.deepEqual(flagLikeJoin.Module.arguments, ['-mnull', '-snull', '-vsdl']);
+        assert.deepEqual(flagLikeJoin.Module.arguments, ['-vsdl']);
 
         const joinWithoutGateway = loadPreJs({ protocol: 'http:', search: '?join=1' });
-        assert.deepEqual(joinWithoutGateway.Module.arguments, ['-mnull', '-snull', '-vsdl']);
+        assert.deepEqual(joinWithoutGateway.Module.arguments, ['-vsdl']);
     });
 
     test('validates debug strictly against canonical JGRPP categories and levels 0..9 (H-R2-1)', () => {
@@ -744,7 +740,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                 protocol: 'http:',
                 search: `?debug=${encodeURIComponent(dbg)}`,
             });
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl'], dbg);
+            assert.deepEqual(env.Module.arguments, ['-vsdl'], dbg);
             assert.ok(env.logs.warn.length >= 1, `Expected warning for rejected debug=${dbg}`);
         }
 
@@ -761,7 +757,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                 protocol: 'http:',
                 search: `?debug=${encodeURIComponent(dbg)}`,
             });
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl', '-d', dbg], dbg);
+            assert.deepEqual(env.Module.arguments, ['-vsdl', '-d', dbg], dbg);
             assert.equal(env.logs.warn.length, 0, `Unexpected warning for valid debug=${dbg}`);
         }
     });
@@ -772,7 +768,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                 protocol: 'http:',
                 search: `?gateway=ws://127.0.0.1:18082/ws&${search.slice(1)}`,
             });
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl'], search);
+            assert.deepEqual(env.Module.arguments, ['-vsdl'], search);
             assert.equal(env.logs.warn.length, 0, search);
         }
         for (const joinVal of [false, 0, 'false', '0']) {
@@ -783,7 +779,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
                     join: joinVal,
                 },
             });
-            assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl'], String(joinVal));
+            assert.deepEqual(env.Module.arguments, ['-vsdl'], String(joinVal));
             assert.equal(env.logs.warn.length, 0, String(joinVal));
         }
     });
@@ -793,7 +789,7 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
             protocol: 'https:',
             search: `?gateway=${encodeURIComponent('wss://gw.example.com/ws/test')}&join=${encodeURIComponent('[::1]:3979')}`,
         });
-        assert.deepEqual(env.Module.arguments, ['-mnull', '-snull', '-vsdl', '-n', '[::1]:3979']);
+        assert.deepEqual(env.Module.arguments, ['-vsdl', '-n', '[::1]:3979']);
         assert.equal(env.logs.warn.length, 0);
     });
 
@@ -1066,12 +1062,12 @@ describe('os/emscripten/shell.html persistent onSyncFsError handler (M3)', () =>
         // Storage bootstrap failure shows storage-specific recovery guidance (L-R2-6).
         const msgEl = getEl('message');
         sandbox.Module.onBootstrapFailed('storage');
-        assert.match(msgEl.innerHTML, /browser storage/i);
-        assert.doesNotMatch(msgEl.innerHTML, /Internet connection/i);
+        assert.match(msgEl.textContent, /browser storage/i);
+        assert.doesNotMatch(msgEl.textContent, /Internet connection/i);
 
         // Download bootstrap failure retains connectivity guidance.
         sandbox.Module.onBootstrapFailed();
-        assert.match(msgEl.innerHTML, /Internet connection/i);
+        assert.match(msgEl.textContent, /Internet connection/i);
     });
 });
 
@@ -2873,6 +2869,41 @@ describe('os/emscripten/pre.js window.openttdNewGRF API (Phase D1)', () => {
         assert.equal(bridge.calls.names[1], 'Pilot');
     });
 
+    test('uses one-based company suffixes and spectator selection when connecting', async () => {
+        const asCalls = [];
+        const bridge = makeNewGrfBridgeExports({
+            em_openttd_connect_game_as: (...args) => { asCalls.push(args); return 1; },
+        });
+        const env = loadPreJs({ bridgeExports: bridge.exports });
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.runPostRun();
+        assert.equal(await env.window.openttdNewGRF.connectGame('127.0.0.1:3979#3'), true);
+        assert.equal(await env.window.openttdNewGRF.connectGame('127.0.0.1:3979#1'), true);
+        assert.equal(await env.window.openttdNewGRF.connectGame('127.0.0.1:3979#0'), true);
+        assert.deepEqual(asCalls, [
+            ['127.0.0.1', 3979, 2],
+            ['127.0.0.1', 3979, 0],
+            ['127.0.0.1', 3979, 255],
+        ]);
+
+        const passwordBridge = makeNewGrfBridgeExports();
+        const passwordEnv = loadPreJs({ bridgeExports: passwordBridge.exports });
+        passwordEnv.runPreRun();
+        passwordEnv.syncfsCalls[0].finish(null);
+        passwordEnv.runPostRun();
+        assert.equal(await passwordEnv.window.openttdNewGRF.connectGame('127.0.0.1:3979', { companyId: 0, serverPassword: 'pw' }), true);
+        assert.equal(await passwordEnv.window.openttdNewGRF.connectGame('127.0.0.1:3979', { companyId: 2, serverPassword: 'pw' }), true);
+        assert.equal(await passwordEnv.window.openttdNewGRF.connectGame('127.0.0.1:3979', { role: 'spectator', serverPassword: 'pw' }), true);
+        assert.equal(await passwordEnv.window.openttdNewGRF.connectGame('127.0.0.1:3979#2', { role: 'spectator', serverPassword: 'pw' }), true);
+        assert.deepEqual(passwordBridge.calls.connects, [
+            ['127.0.0.1:3979#1', '', 'pw'],
+            ['127.0.0.1:3979#3', '', 'pw'],
+            ['127.0.0.1:3979#255', '', 'pw'],
+            ['127.0.0.1:3979#255', '', 'pw'],
+        ]);
+    });
+
     test('rescan waits for scan generation to advance before returning local results', async () => {
         const bridge = makeNewGrfBridgeExports({
             em_openttd_rescan_newgrfs: () => {
@@ -3242,5 +3273,116 @@ describe('os/emscripten/pre.js Phase D3 local NewGRF fallback importer', () => {
             const result = await api.executeRoomJoin(manifest, { connectionString: 'server' });
             assert.equal(result.stage, 'generation_check_required'); assert.equal(result.downloadedPackages.length, 0);
         }
+    });
+});
+
+describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () => {
+    const opensfxPath = 'baseset/opensfx-1.0.3.tar';
+    const opensfxBytes = makeUstarTarBytes([{ name: 'opensfx/sound.dat', bytes: 'sound-data' }]);
+    const opensfxSha = createHash('sha256').update(opensfxBytes).digest('hex');
+    const manifest = { optional_assets: { opensfx: { id: 'opensfx-1.0.3', path: opensfxPath, bytes: opensfxBytes.byteLength, sha256: opensfxSha } } };
+    const responseFor = (bytes) => ({
+        status: 200,
+        redirected: false,
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    });
+    function audioContext() {
+        return {
+            state: 'suspended',
+            async resume() { this.state = 'running'; },
+            async suspend() { this.state = 'suspended'; },
+        };
+    }
+
+    test('returns unavailable when manifest has no optional OpenSFX entry', async () => {
+        const env = loadPreJs();
+        const result = await env.window.openttdAudio.enableOpenSFX({ manifest: {} });
+        assert.equal(result.ok, false);
+        assert.equal(result.reason, 'unavailable');
+        assert.match(result.message, /OpenSFX not staged/);
+    });
+
+    test('verifies tar digest, hydrates MEMFS, activates OpenSFX, and resumes AudioContext', async () => {
+        const calls = [];
+        const context = audioContext();
+        const env = loadPreJs({
+            protocol: 'https:',
+            memFs: createMockMemFs(),
+            cryptoImpl: webcrypto,
+            fetchImpl: async (url, options) => {
+                calls.push({ url, options });
+                return responseFor(opensfxBytes);
+            },
+            bridgeExports: {
+                em_openttd_activate_opensfx: () => { calls.push('activate'); return 1; },
+                em_openttd_set_audio_paused: (paused) => { calls.push(['pause', paused]); return 1; },
+                em_openttd_get_audio_status_json: () => JSON.stringify({ driver: 'sdl', sound_set: 'OpenSFX', paused: false }),
+            },
+        });
+        env.Module.SDL2 = { audioContext: context };
+        env.window.openttd_fs_tab_locked = true;
+
+        const result = await env.window.openttdAudio.enableOpenSFX({ manifest });
+        assert.equal(result.ok, true);
+        assert.equal(result.status.sound_set, 'OpenSFX');
+        assert.equal(result.status.contextState, 'running');
+        assert.deepEqual(Array.from(env.memFs.files.get('/baseset/opensfx-1.0.3.tar').bytes), Array.from(opensfxBytes));
+        assert.ok(calls[0].url.endsWith('/baseset/opensfx-1.0.3.tar'));
+        assert.equal(calls[0].options.redirect, 'error');
+        assert.equal(calls[0].options.cache, 'default');
+        assert.ok(calls.includes('activate'));
+        assert.ok(calls.some((call) => Array.isArray(call) && call[0] === 'pause' && call[1] === 0));
+
+        await env.window.openttdAudio.setMuted(true);
+        assert.equal(context.state, 'suspended');
+        await env.window.openttdAudio.setMuted(false);
+        assert.equal(context.state, 'running');
+        assert.deepEqual(calls.filter((call) => Array.isArray(call) && call[0] === 'pause').map((call) => call[1]), [0, 1, 0]);
+    });
+
+    test('rejects tampered OpenSFX bytes before writing or activating', async () => {
+        let activated = false;
+        const calls = [];
+        const tampered = opensfxBytes.slice();
+        tampered[tampered.length - 1] = 1;
+        const env = loadPreJs({
+            memFs: createMockMemFs(),
+            cryptoImpl: webcrypto,
+            fetchImpl: async (url, options) => { calls.push({ url, options }); return responseFor(tampered); },
+            bridgeExports: { em_openttd_activate_opensfx: () => { activated = true; return 1; } },
+        });
+        env.window.openttd_fs_tab_locked = true;
+        const result = await env.window.openttdAudio.enableOpenSFX({ manifest });
+        assert.equal(result.ok, false);
+        assert.match(result.message, /SHA-256 mismatch/);
+        assert.ok(calls[0].url.endsWith('/baseset/opensfx-1.0.3.tar'));
+        assert.equal(env.memFs.files.has('/baseset/opensfx-1.0.3.tar'), false);
+        assert.equal(activated, false);
+    });
+
+    test('discards a corrupt cached OpenSFX tar and downloads the verified copy', async () => {
+        const corrupt = opensfxBytes.slice();
+        corrupt[512] ^= 1;
+        const memFs = createMockMemFs({ ['/baseset/opensfx-1.0.3.tar']: { bytes: corrupt } });
+        const unlinked = [];
+        const originalUnlink = memFs.FS.unlink;
+        memFs.FS.unlink = (filePath) => { unlinked.push(filePath); return originalUnlink(filePath); };
+        let fetchCount = 0;
+        const env = loadPreJs({
+            memFs,
+            cryptoImpl: webcrypto,
+            fetchImpl: async () => { fetchCount += 1; return responseFor(opensfxBytes); },
+            bridgeExports: {
+                em_openttd_activate_opensfx: () => 1,
+                em_openttd_set_audio_paused: () => 1,
+                em_openttd_get_audio_status_json: () => JSON.stringify({ driver: 'sdl', sound_set: 'OpenSFX', paused: false }),
+            },
+        });
+        env.window.openttd_fs_tab_locked = true;
+        const result = await env.window.openttdAudio.enableOpenSFX({ manifest });
+        assert.equal(result.ok, true);
+        assert.equal(fetchCount, 1);
+        assert.deepEqual(unlinked, ['/baseset/opensfx-1.0.3.tar']);
+        assert.deepEqual(Array.from(memFs.files.get('/baseset/opensfx-1.0.3.tar').bytes), Array.from(opensfxBytes));
     });
 });

@@ -35,9 +35,22 @@ class MockElement {
         this.focused = false;
         this.clicked = false;
         this.attributes = {};
+        this.classList = {
+            contains: (name) => String(this.className).split(/\s+/).includes(name),
+            toggle: (name, force) => {
+                const classes = String(this.className).split(/\s+/).filter(Boolean);
+                const has = classes.includes(name);
+                const add = force === undefined ? !has : Boolean(force);
+                if (add && !has) classes.push(name);
+                if (!add && has) classes.splice(classes.indexOf(name), 1);
+                this.className = classes.join(' ');
+                return add;
+            },
+        };
         this._rect = { left: 100, right: 500, top: 100, bottom: 400 };
     }
     setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
     removeAttribute(name) { delete this.attributes[name]; if (name === 'value') this.value = ''; }
     get firstChild() {
         return this.children.length > 0 ? this.children[0] : null;
@@ -93,6 +106,7 @@ function loadWebShell({
     onLine = true,
     protocol = 'https:',
     fetchImpl = undefined,
+    setTimeoutImpl = undefined,
 } = {}) {
     const elements = new Map();
     const register = (tag, id) => {
@@ -112,10 +126,29 @@ function loadWebShell({
         ['span', 'save-hud-dot'],
         ['span', 'save-hud-label'],
         ['button', 'saves-open-btn'],
+        ['button', 'btn-bookmarks'],
+        ['button', 'btn-sound'],
+        ['button', 'btn-fullscreen'],
         ['div', 'sr-status'],
         ['dialog', 'saves-dialog'],
         ['div', 'dialog-sr-status'],
         ['button', 'saves-close-btn'],
+        ['dialog', 'bookmarks-dialog'],
+        ['button', 'bookmarks-close-btn'],
+        ['p', 'bookmarks-world-meta'],
+        ['p', 'bookmarks-feedback'],
+        ['form', 'bookmark-add-form'],
+        ['input', 'bookmark-label-input'],
+        ['button', 'bookmark-add-btn'],
+        ['section', 'company-reserve-section'],
+        ['p', 'company-reserve-summary'],
+        ['form', 'company-reserve-form'],
+        ['input', 'company-reserve-input'],
+        ['button', 'company-reserve-set-btn'],
+        ['button', 'company-reserve-clear-btn'],
+        ['ul', 'bookmarks-list'],
+        ['ul', 'bookmarks-stations-list'],
+        ['div', 'bookmarks-sr-status'],
         ['dd', 'storage-state-text'],
         ['dd', 'storage-last-saved'],
         ['dd', 'storage-build-id'],
@@ -152,6 +185,10 @@ function loadWebShell({
         ['a', 'source-code-link'],
     ];
     for (const [tag, id] of ids) register(tag, id);
+    elements.get('btn-sound').textContent = 'Sound: Off';
+    elements.get('btn-sound').setAttribute('aria-pressed', 'false');
+    elements.get('btn-fullscreen').textContent = 'Fullscreen';
+    elements.get('btn-fullscreen').setAttribute('aria-pressed', 'false');
 
     const joinBody = new MockElement('div');
     joinBody.scrollHeight = 0; joinBody.clientHeight = 0; joinBody.scrollTop = 0;
@@ -160,15 +197,40 @@ function loadWebShell({
     const HTMLDialogElement = function() {};
     HTMLDialogElement.prototype = hasClosedBy ? { closedBy: 'any' } : {};
 
+    const documentListeners = new Map();
     const document = {
         body,
+        activeElement: null,
+        fullscreenEnabled: true,
+        fullscreenElement: null,
         getElementById: (id) => elements.get(id) || null,
+        querySelectorAll: (selector) => selector === 'dialog[open]'
+            ? [...elements.values()].filter((el) => el.tagName === 'DIALOG' && el.open) : [],
+        addEventListener(type, fn) {
+            if (!documentListeners.has(type)) documentListeners.set(type, []);
+            documentListeners.get(type).push(fn);
+        },
+        dispatch(type, ev = {}) {
+            for (const fn of documentListeners.get(type) || []) fn(ev);
+        },
         createTextNode: (text) => { const el = new MockElement('text'); el.textContent = text; return el; },
         createElement: (tag) => {
             const el = new MockElement(tag);
             if (tag === 'a') createdDownloads.push(el);
             return el;
         },
+    };
+    document.documentElement = {
+        requestFullscreen: () => {
+            document.fullscreenElement = document.documentElement;
+            document.dispatch('fullscreenchange');
+            return Promise.resolve();
+        },
+    };
+    document.exitFullscreen = () => {
+        document.fullscreenElement = null;
+        document.dispatch('fullscreenchange');
+        return Promise.resolve();
     };
     if (hasAriaNotify) {
         document.ariaNotify = (msg) => notifications.push(msg);
@@ -180,6 +242,12 @@ function loadWebShell({
 
     const windowListeners = new Map();
     const navigator = { onLine };
+    const localStorageValues = new Map();
+    const localStorage = {
+        getItem(key) { return localStorageValues.has(key) ? localStorageValues.get(key) : null; },
+        setItem(key, value) { localStorageValues.set(String(key), String(value)); },
+        removeItem(key) { localStorageValues.delete(String(key)); },
+    };
     if (serviceWorkerImpl !== undefined) {
         navigator.serviceWorker = serviceWorkerImpl;
     }
@@ -197,6 +265,7 @@ function loadWebShell({
         Module,
         document,
         navigator,
+        localStorage,
         HTMLDialogElement,
         AbortController,
         CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
@@ -221,6 +290,7 @@ function loadWebShell({
             windowListeners.get(type).push(fn);
         },
         setTimeout: (fn, ms) => {
+            if (setTimeoutImpl) return setTimeoutImpl(fn, ms);
             if (ms === undefined || ms <= 1000) {
                 fn();
                 return 1;
@@ -250,13 +320,333 @@ function loadWebShell({
         createdDownloads,
         revokedUrls,
         get: (id) => elements.get(id),
-        dispatchWindow: (type) => {
-            for (const fn of windowListeners.get(type) || []) fn({});
+        document,
+        localStorage,
+        dispatchWindow: (type, event = {}) => {
+            for (const fn of windowListeners.get(type) || []) fn(event);
         },
     };
 }
 
+function attachBookmarksApi(env, initialView) {
+    const storageKey = 'openttd.world_bookmarks.v1';
+    let view = initialView;
+    let nextId = 1;
+    const scrollCalls = [];
+    const readStore = () => {
+        try { return JSON.parse(env.localStorage.getItem(storageKey) || '{}'); }
+        catch { return {}; }
+    };
+    const writeStore = (store) => env.localStorage.setItem(storageKey, JSON.stringify(store));
+    const api = {
+        getWorldView: () => view,
+        listBookmarks(worldKey) {
+            const value = readStore()[worldKey];
+            return Array.isArray(value) ? value : [];
+        },
+        addBookmark(worldKey, entry) {
+            const store = readStore();
+            const list = Array.isArray(store[worldKey]) ? store[worldKey] : [];
+            const label = String(entry.label || '').trim().slice(0, 64) || `Tile (${entry.x}, ${entry.y})`;
+            const duplicate = list.find((item) => item.tile === entry.tile);
+            if (duplicate) duplicate.label = label;
+            else list.push({ id: `bookmark-${nextId++}`, label, tile: entry.tile, x: entry.x, y: entry.y, createdAt: Date.now() });
+            store[worldKey] = list;
+            writeStore(store);
+            return list;
+        },
+        removeBookmark(worldKey, id) {
+            const store = readStore();
+            store[worldKey] = (Array.isArray(store[worldKey]) ? store[worldKey] : []).filter((item) => item.id !== id);
+            writeStore(store);
+            return store[worldKey];
+        },
+        scrollToTile(tile) { scrollCalls.push(tile); return true; },
+        setView(nextView) { view = nextView; },
+        scrollCalls,
+    };
+    env.window.openttdBookmarks = api;
+    return api;
+}
+
+function attachCompanyReserveApi(env, initialStatus) {
+    const calls = [];
+    const status = { ...initialStatus };
+    env.window.openttdCompanyReserve = {
+        getStatus: () => ({ ...status }),
+        setReserve(amount) {
+            calls.push(amount);
+            status.cash_reserve = amount;
+            status.spendable = Math.max(0, status.money - amount);
+            return true;
+        },
+    };
+    return { calls, status };
+}
+
 describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () => {
+    test('adds classic HUD sound/fullscreen controls and conditional canvas cursor rule', () => {
+        assert.match(SHELL_HTML_SOURCE, /<div id="web-hud">[\s\S]*id="btn-sound"[^>]*>Sound: Off<\/button>[\s\S]*id="btn-fullscreen"[^>]*>Fullscreen<\/button>/);
+        assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\.ottd-cursor-active\s*\{\s*cursor:\s*none !important;/);
+        assert.match(SHELL_HTML_SOURCE, /#fcf880/);
+        assert.match(SHELL_HTML_SOURCE, /#101010/);
+    });
+
+    test('sound button transitions Off → Loading → On → Off and reports unavailable OpenSFX', async () => {
+        const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+        let resolveEnable;
+        const env = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({ optional_assets: { opensfx: {} } }) }) });
+        const muted = [];
+        env.window.openttdAudio = {
+            enableOpenSFX: () => new Promise((resolve) => { resolveEnable = resolve; }),
+            setMuted: async (value) => { muted.push(value); },
+        };
+        const button = env.get('btn-sound');
+        button.dispatch('click');
+        assert.equal(button.textContent, 'Sound: Loading…');
+        await tick();
+        resolveEnable({ ok: true, status: {} });
+        await tick();
+        assert.equal(button.textContent, 'Sound: On');
+        assert.equal(button.getAttribute('aria-pressed'), 'true');
+        button.dispatch('click');
+        await tick();
+        assert.deepEqual(muted, [true]);
+        assert.equal(button.textContent, 'Sound: Off');
+        assert.equal(button.getAttribute('aria-pressed'), 'false');
+
+        const unavailable = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({}) }) });
+        unavailable.window.openttdAudio = { enableOpenSFX: async () => ({ ok: false, message: 'Audio unavailable (OpenSFX not staged).' }) };
+        unavailable.get('btn-sound').dispatch('click');
+        await tick();
+        await tick();
+        assert.equal(unavailable.get('btn-sound').textContent, 'Sound: Unavailable');
+        assert.match(unavailable.get('btn-sound').title, /OpenSFX not staged/);
+    });
+
+    test('keeps a saved Sound: Off preference muted after SDL audio starts', async () => {
+        const env = loadWebShell();
+        const muted = [];
+        env.localStorage.setItem('openttd.audio.enabled', '0');
+        env.window.openttdAudio = {
+            getStatus: () => ({ driver: 'sdl', paused: false }),
+            setMuted: async (value) => { muted.push(value); },
+        };
+        env.Module.onRuntimeInitialized();
+        await Promise.resolve();
+        assert.deepEqual(muted, [true]);
+        assert.equal(env.get('btn-sound').textContent, 'Sound: Off');
+        assert.equal(env.get('btn-sound').getAttribute('aria-pressed'), 'false');
+    });
+
+    test('aborts pending Sound: Off mute retries after Sound: On is selected', () => {
+        const preparePendingMute = (extra = {}) => {
+            const timers = [];
+            const env = loadWebShell({ ...extra, setTimeoutImpl: (fn) => { timers.push(fn); return timers.length; } });
+            const muted = [];
+            env.localStorage.setItem('openttd.audio.enabled', '0');
+            env.window.openttdAudio = {
+                getStatus: () => ({ driver: 'none', paused: false }),
+                enableOpenSFX: () => new Promise(() => {}),
+                setMuted: async (value) => { muted.push(value); },
+            };
+            env.Module.onRuntimeInitialized();
+            assert.equal(timers.length, 1);
+            return { env, muted, retry: timers.shift(), timers };
+        };
+
+        const preferenceCase = preparePendingMute();
+        preferenceCase.env.localStorage.setItem('openttd.audio.enabled', '1');
+        preferenceCase.retry();
+        assert.deepEqual(preferenceCase.muted, []);
+        assert.equal(preferenceCase.timers.length, 0);
+
+        const clickCase = preparePendingMute({ fetchImpl: async () => ({ status: 200, json: async () => ({}) }) });
+        clickCase.env.get('btn-sound').dispatch('click');
+        assert.equal(clickCase.env.get('btn-sound').getAttribute('aria-busy'), 'true');
+        clickCase.retry();
+        assert.deepEqual(clickCase.muted, []);
+        assert.equal(clickCase.timers.length, 0);
+    });
+
+    test('retries a failed build manifest fetch on the next Sound click', async () => {
+        let fetchCount = 0;
+        const env = loadWebShell({ fetchImpl: async () => {
+            fetchCount += 1;
+            if (fetchCount === 1) throw new Error('temporary manifest failure');
+            return { status: 200, json: async () => ({ optional_assets: { opensfx: {} } }) };
+        } });
+        env.window.openttdAudio = { enableOpenSFX: async () => ({ ok: true }) };
+        const button = env.get('btn-sound');
+        button.dispatch('click');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(button.textContent, 'Sound: Unavailable');
+        button.dispatch('click');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(fetchCount, 2);
+        assert.equal(button.textContent, 'Sound: On');
+    });
+
+    test('fullscreen label follows fullscreenchange and canvas cursor follows modal dialogs', () => {
+        const env = loadWebShell();
+        const fullscreen = env.get('btn-fullscreen');
+        fullscreen.dispatch('click');
+        assert.equal(fullscreen.textContent, 'Exit full');
+        assert.equal(fullscreen.getAttribute('aria-pressed'), 'true');
+        fullscreen.dispatch('click');
+        assert.equal(fullscreen.textContent, 'Fullscreen');
+        assert.equal(fullscreen.getAttribute('aria-pressed'), 'false');
+
+        const canvas = env.get('canvas');
+        assert.equal(canvas.classList.contains('ottd-cursor-active'), true);
+        env.window.openttdWebShell.openDialog();
+        assert.equal(canvas.classList.contains('ottd-cursor-active'), false);
+        env.window.openttdWebShell.closeDialog();
+        assert.equal(canvas.classList.contains('ottd-cursor-active'), true);
+        assert.equal(canvas.focused, true);
+    });
+
+    test('bookmarks dialog disables title-screen entry and isolates saved locations by world', () => {
+        const titleEnv = loadWebShell();
+        attachBookmarksApi(titleEnv, { in_game: false, world_key: '', stations: [] });
+        titleEnv.get('btn-bookmarks').dispatch('click');
+        assert.equal(titleEnv.get('bookmarks-dialog').open, true);
+        assert.equal(titleEnv.get('bookmark-add-btn').disabled, true);
+        assert.equal(titleEnv.get('bookmark-label-input').disabled, true);
+        assert.match(titleEnv.get('bookmarks-world-meta').textContent, /Start or load a game/);
+        assert.match(titleEnv.get('bookmarks-feedback').textContent, /Start or load a game/);
+
+        const env = loadWebShell();
+        const firstWorld = {
+            in_game: true,
+            world_key: '00112233-44556677-256x256',
+            center_tile: 99,
+            center_x: 9,
+            center_y: 6,
+            stations: [{ id: 7, name: 'North Yard', tile: 133, x: 13, y: 8 }],
+        };
+        const api = attachBookmarksApi(env, firstWorld);
+        const storageKey = 'openttd.world_bookmarks.v1';
+        const savedList = env.get('bookmarks-list');
+        const findRow = (list, label) => list.children.find((row) => row.children.some((child) => child.textContent === label));
+        const findButton = (row, label) => row.children.find((child) => child.tagName === 'BUTTON' && child.textContent === label);
+
+        env.get('btn-bookmarks').dispatch('click');
+        assert.equal(env.get('bookmark-add-btn').disabled, false);
+        assert.equal(env.get('bookmark-label-input').disabled, false);
+        env.get('bookmark-label-input').value = 'Central Hub';
+        env.get('bookmark-add-form').dispatch('submit', { preventDefault() {} });
+        assert.equal(env.get('bookmarks-feedback').textContent, 'Bookmark saved.');
+        let stored = JSON.parse(env.localStorage.getItem(storageKey));
+        assert.equal(stored[firstWorld.world_key][0].label, 'Central Hub');
+        assert.equal(stored[firstWorld.world_key][0].tile, 99);
+
+        const stationRow = findRow(env.get('bookmarks-stations-list'), 'North Yard');
+        assert.ok(stationRow);
+        findButton(stationRow, 'Pin').dispatch('click');
+        stored = JSON.parse(env.localStorage.getItem(storageKey));
+        assert.equal(stored[firstWorld.world_key].some((item) => item.label === 'North Yard' && item.tile === 133), true);
+
+        const centralRow = findRow(savedList, 'Central Hub');
+        assert.ok(centralRow);
+        findButton(centralRow, 'Delete').dispatch('click');
+        assert.equal(api.listBookmarks(firstWorld.world_key).some((item) => item.label === 'Central Hub'), false);
+        assert.equal(env.get('bookmarks-feedback').textContent, 'Bookmark deleted.');
+
+        env.get('bookmarks-close-btn').dispatch('click');
+        const secondWorld = {
+            in_game: true,
+            world_key: '8899aabb-ccddeeff-128x128',
+            center_tile: 12,
+            center_x: 3,
+            center_y: 4,
+            stations: [],
+        };
+        api.setView(secondWorld);
+        env.get('btn-bookmarks').dispatch('click');
+        assert.equal(env.get('bookmarks-world-meta').textContent, 'Viewport (3, 4) · Map 128×128');
+        assert.equal(env.get('bookmarks-world-meta').title, 'World key: 8899aabb-ccddeeff-128x128');
+        assert.equal(api.listBookmarks(secondWorld.world_key).length, 0);
+        env.get('bookmark-label-input').value = 'Second World Depot';
+        env.get('bookmark-add-form').dispatch('submit', { preventDefault() {} });
+        stored = JSON.parse(env.localStorage.getItem(storageKey));
+        assert.equal(stored[secondWorld.world_key][0].label, 'Second World Depot');
+        assert.equal(stored[firstWorld.world_key].some((item) => item.label === 'North Yard'), true);
+
+        env.get('bookmarks-close-btn').dispatch('click');
+        api.setView(firstWorld);
+        env.get('btn-bookmarks').dispatch('click');
+        const pinnedRow = findRow(savedList, 'North Yard');
+        assert.ok(pinnedRow);
+        findButton(pinnedRow, 'Go to').dispatch('click');
+        assert.deepEqual(api.scrollCalls, [133]);
+        assert.equal(env.get('bookmarks-dialog').open, false);
+    });
+
+    test('company reserve controls track company status and submit, clear, and validate amounts', () => {
+        const titleEnv = loadWebShell();
+        attachCompanyReserveApi(titleEnv, { in_game: false, has_company: false, money: 0, cash_reserve: 0, spendable: 0 });
+        titleEnv.get('btn-bookmarks').dispatch('click');
+        assert.equal(titleEnv.get('company-reserve-section').hidden, false);
+        assert.equal(titleEnv.get('company-reserve-input').disabled, true);
+        assert.equal(titleEnv.get('company-reserve-set-btn').disabled, true);
+        assert.equal(titleEnv.get('company-reserve-clear-btn').disabled, true);
+        assert.equal(titleEnv.get('company-reserve-summary').textContent, 'Join or start a company to configure a protected cash reserve.');
+
+        const spectatorEnv = loadWebShell();
+        attachCompanyReserveApi(spectatorEnv, { in_game: true, has_company: false, money: 0, cash_reserve: 0, spendable: 0 });
+        spectatorEnv.get('btn-bookmarks').dispatch('click');
+        assert.equal(spectatorEnv.get('company-reserve-set-btn').disabled, true);
+
+        const env = loadWebShell();
+        const api = attachCompanyReserveApi(env, { in_game: true, has_company: true, company_id: 2, money: 800000, cash_reserve: 150000, spendable: 650000 });
+        env.get('btn-bookmarks').dispatch('click');
+        assert.equal(env.get('company-reserve-input').disabled, false);
+        assert.equal(env.get('company-reserve-input').value, '150000');
+        assert.equal(env.get('company-reserve-summary').textContent, 'Cash: £800,000 · Reserve: £150,000 · Spendable: £650,000');
+
+        env.get('company-reserve-input').value = '250000';
+        env.get('company-reserve-form').dispatch('submit', { preventDefault() {} });
+        assert.deepEqual(api.calls, [250000]);
+        assert.equal(env.get('company-reserve-summary').textContent, 'Cash: £800,000 · Reserve: £250,000 · Spendable: £550,000');
+
+        env.get('company-reserve-clear-btn').dispatch('click');
+        assert.deepEqual(api.calls, [250000, 0]);
+        assert.equal(env.get('company-reserve-summary').textContent, 'Cash: £800,000 · Reserve: £0 · Spendable: £800,000');
+
+        env.get('company-reserve-input').value = '-1';
+        env.get('company-reserve-form').dispatch('submit', { preventDefault() {} });
+        assert.equal(env.get('bookmarks-feedback').dataset.kind, 'error');
+        assert.match(env.get('bookmarks-feedback').textContent, /integer between 0 and 1000000000/);
+        env.get('company-reserve-input').value = '1000000001';
+        env.get('company-reserve-form').dispatch('submit', { preventDefault() {} });
+        assert.equal(env.get('bookmarks-feedback').dataset.kind, 'error');
+        assert.deepEqual(api.calls, [250000, 0]);
+    });
+
+    test('browser shortcut guard skips editable controls and every open dialog', () => {
+        const env = loadWebShell();
+        const keyEvent = (key, extra = {}) => {
+            let prevented = false;
+            env.dispatchWindow('keydown', { key, ctrlKey: true, preventDefault() { prevented = true; }, ...extra });
+            return prevented;
+        };
+        env.document.activeElement = env.get('canvas');
+        assert.equal(keyEvent('s'), true);
+        assert.equal(keyEvent('F3', { ctrlKey: false }), true);
+        env.document.activeElement = env.get('import-sav-input');
+        assert.equal(keyEvent('s'), false);
+        env.document.activeElement = env.get('canvas');
+        env.get('newgrf-join-dialog').open = true;
+        assert.equal(keyEvent('f'), false);
+        env.get('newgrf-join-dialog').open = false;
+        let middlePrevented = false;
+        env.get('canvas').dispatch('mousedown', { button: 1, preventDefault() { middlePrevented = true; } });
+        assert.equal(middlePrevented, true);
+    });
+
     test('loads web_shell.js after inline Module and before {{{ SCRIPT }}}, and copies it in CMake', () => {
         const moduleScriptIdx = SHELL_HTML_SOURCE.indexOf("<script type='text/javascript'>");
         const webShellIdx = SHELL_HTML_SOURCE.indexOf('<script src="web_shell.js"></script>');
@@ -278,6 +668,26 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.doesNotMatch(SHELL_HTML_SOURCE, /role="dialog"/);
         assert.doesNotMatch(SHELL_HTML_SOURCE, /aria-modal=/);
         assert.match(SHELL_HTML_SOURCE, /<h1 id="saves-dialog-title">Local Saves &amp; Storage<\/h1>/);
+        assert.match(SHELL_HTML_SOURCE, /<dialog id="bookmarks-dialog" closedby="any" aria-labelledby="bookmarks-dialog-title">/);
+        assert.match(SHELL_HTML_SOURCE, /<h1 id="bookmarks-dialog-title">World Bookmarks &amp; Company Reserve<\/h1>/);
+        assert.match(SHELL_HTML_SOURCE, /<header id="browser-topbar">[\s\S]*id="filesystem"[\s\S]*id="save-hud"/);
+        assert.match(SHELL_HTML_SOURCE, /#browser-topbar\s*\{[^}]*height:\s*30px;[^}]*position:\s*fixed;[^}]*top:\s*0;[^}]*z-index:\s*5/);
+        assert.match(SHELL_HTML_SOURCE, /#save-hud\s*\{\s*align-items:\s*center;\s*background:\s*transparent;[^}]*position:\s*static/);
+        assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\s*\{[^}]*height:\s*calc\(100% - 30px\)[^}]*left:\s*0[^}]*top:\s*30px/);
+        assert.match(SHELL_HTML_SOURCE, /onWarningFs:\s*function\(\)[\s\S]*filesystem-dismiss-btn[\s\S]*filesystemWarningTimer/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /\.innerHTML/);
+        assert.match(SHELL_HTML_SOURCE, /<button id="bookmarks-close-btn" type="button" class="btn-secondary btn-small" aria-label="Close">×<\/button>\s*<h1 id="bookmarks-dialog-title">/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /bookmarks-footer-close-btn/);
+        assert.match(WEB_SHELL_SOURCE, /if \(bookmarksFooterCloseBtn && typeof bookmarksFooterCloseBtn\.addEventListener === 'function'\)/);
+        assert.match(SHELL_HTML_SOURCE, /placeholder="Bookmark name"/);
+        assert.match(SHELL_HTML_SOURCE, /dialog::backdrop\s*\{[^}]*background:\s*rgba\(0,\s*0,\s*0,\s*0\.30\)/);
+        assert.match(SHELL_HTML_SOURCE, /::-webkit-scrollbar-button\s*\{[^}]*height:\s*14px;[^}]*width:\s*14px/);
+        assert.match(SHELL_HTML_SOURCE, /<section id="company-reserve-section" class="company-reserve-section"/);
+        assert.match(SHELL_HTML_SOURCE, /id="company-reserve-input" type="number" min="0" max="1000000000" step="1000"/);
+        assert.match(SHELL_HTML_SOURCE, /id="bookmarks-feedback" class="feedback" role="status"/);
+        assert.match(SHELL_HTML_SOURCE, /id="bookmarks-dialog"[\s\S]*id="bookmarks-sr-status"[^>]*aria-live="polite"[\s\S]*<\/dialog>/);
+        assert.match(SHELL_HTML_SOURCE, /#bookmarks-dialog \.bookmarks-dialog-body\s*\{[^}]*scrollbar-width:\s*auto;[^}]*scrollbar-color:\s*auto/);
+        assert.match(SHELL_HTML_SOURCE, /#bookmarks-dialog \.bookmarks-dialog-body::-webkit-scrollbar\s*\{\s*width:\s*14px/);
         assert.match(SHELL_HTML_SOURCE, /<button[^>]*id="saves-close-btn"[^>]*autofocus/);
         assert.match(SHELL_HTML_SOURCE, /<div id="sr-status"[^>]*aria-live="polite"/);
         assert.match(SHELL_HTML_SOURCE, /<div id="dialog-sr-status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);

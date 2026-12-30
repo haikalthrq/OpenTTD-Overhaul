@@ -299,6 +299,27 @@ Money GetAvailableMoneyForCommand()
 	return GetAvailableMoney(_current_company);
 }
 
+Money GetAvailableMoneyForConstruction(CompanyID company)
+{
+	if (_settings_game.difficulty.infinite_money) return INT64_MAX;
+	const Company *c = Company::GetIfValid(company);
+	if (c == nullptr) return INT64_MAX;
+	if (c->cash_reserve > 0) {
+		return c->money <= c->cash_reserve ? Money{0} : (c->money - c->cash_reserve);
+	}
+	return c->money;
+}
+
+Money GetAvailableMoneyForConstruction()
+{
+	return GetAvailableMoneyForConstruction(_current_company);
+}
+
+static inline bool IsReserveProtectedExpense(ExpensesType et)
+{
+	return et == ExpensesType::Construction || et == ExpensesType::NewVehicles || et == ExpensesType::Property;
+}
+
 /**
  * Verify whether the company can pay the bill.
  * @param[in,out] cost Money to pay, is changed to an error if the company does not have enough money.
@@ -311,7 +332,12 @@ bool CheckCompanyHasMoney(CommandCost &cost)
 	if (_settings_game.difficulty.infinite_money) return true;
 
 	const Company *c = Company::GetIfValid(_current_company);
-	if (c != nullptr && cost.GetCost() > c->money) {
+	if (c != nullptr) {
+		bool insufficient = cost.GetCost() > c->money;
+		if (!insufficient && c->cash_reserve > 0 && IsReserveProtectedExpense(cost.GetExpensesType())) {
+			insufficient = (c->money < c->cash_reserve) || (cost.GetCost() > c->money - c->cash_reserve);
+		}
+		if (!insufficient) return true;
 		cost.MakeError(STR_ERROR_NOT_ENOUGH_CASH_REQUIRES_CURRENCY);
 		if (IsLocalCompany()) {
 			cost.SetEncodedMessage(GetEncodedString(STR_ERROR_NOT_ENOUGH_CASH_REQUIRES_CURRENCY, cost.GetCost()));
@@ -319,6 +345,21 @@ bool CheckCompanyHasMoney(CommandCost &cost)
 		return false;
 	}
 	return true;
+}
+
+CommandCost CmdSetCompanyReserve(DoCommandFlags flags, Money reserve)
+{
+	Company *c = Company::GetIfValid(_current_company);
+	if (c == nullptr) return CMD_ERROR;
+	if (reserve < 0 || reserve > MAX_COMPANY_CASH_RESERVE) return CMD_ERROR;
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		c->cash_reserve = reserve;
+		SetWindowDirty(WindowClass::Company, c->index);
+		SetWindowDirty(WindowClass::Finances, c->index);
+	}
+
+	return CommandCost();
 }
 
 /**

@@ -30,6 +30,8 @@ void UpdateCompanyLiveries(Company *c);
 
 Money GetAvailableMoney(CompanyID company);
 Money GetAvailableMoneyForCommand();
+Money GetAvailableMoneyForConstruction(CompanyID company);
+Money GetAvailableMoneyForConstruction();
 bool CheckCompanyHasMoney(CommandCost &cost);
 void SubtractMoneyFromCompany(Company *c, const CommandCost &cost);
 void SubtractMoneyFromCompany(CompanyID company, const CommandCost &cost);

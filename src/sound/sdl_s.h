@@ -10,6 +10,8 @@
 #ifndef SOUND_SDL_H
 #define SOUND_SDL_H
 
+#include <cstdint>
+
 #include "sound_driver.hpp"
 
 /** Implementation of the SDL sound driver. */
@@ -18,7 +20,13 @@ public:
 	std::optional<std::string_view> Start(const StringList &param) override;
 
 	void Stop() override;
+	void SetPaused(bool paused);
+	bool IsPaused() const { return this->paused; }
 	std::string_view GetName() const override { return "sdl"; }
+
+private:
+	uint32_t audio_dev = 0;
+	bool paused = false;
 };
 
 /** Factory for the SDL sound driver. */

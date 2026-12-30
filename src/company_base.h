@@ -21,6 +21,7 @@
 #include <string>
 
 static const Money COMPANY_MAX_LOAN_DEFAULT = INT64_MIN;
+static constexpr Money MAX_COMPANY_CASH_RESERVE = 1'000'000'000;
 
 /** Statistics about the economy. */
 struct CompanyEconomyEntry {
@@ -97,6 +98,7 @@ struct CompanyProperties {
 	CompanyManagerFace face{};               ///< Face description of the president.
 
 	Money money = 0;                         ///< Money owned by the company.
+	Money cash_reserve = 0;                  ///< Protected cash reserve below which capital purchases are blocked.
 	uint8_t money_fraction = 0;              ///< Fraction of money of the company, too small to represent in #money.
 	Money current_loan = 0;                  ///< Amount of money borrowed from the bank.
 	Money max_loan = COMPANY_MAX_LOAN_DEFAULT; ///< Max allowed amount of the loan or COMPANY_MAX_LOAN_DEFAULT.

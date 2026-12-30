@@ -810,22 +810,48 @@ CommandCost CmdDepotMassAutoReplace(DoCommandFlags flags, TileIndex tile, Vehicl
 
 	/* Get the list of vehicles in the depot */
 	BuildDepotVehicleList(vehicle_type, tile, &list, &list, true);
+	Money available = GetAvailableMoneyForConstruction();
 
 	for (const Vehicle *v : list) {
 		/* Ensure that the vehicle completely in the depot */
 		if (!v->IsChainInDepot()) continue;
 
-		if (v->type == VehicleType::Train) {
-			CommandCost ret = Command<Commands::TemplateReplaceVehicle>::Do(flags, v->index);
-			if (ret.Succeeded()) cost.AddCost(ret.GetCost());
-			if (auto result_v = ret.GetResultData<VehicleID>(); result_v.has_value()) {
-				v = Vehicle::Get(*result_v);
+		if (flags.Test(DoCommandFlag::Execute)) {
+			if (v->type == VehicleType::Train) {
+				CommandCost test_ret = Command<Commands::TemplateReplaceVehicle>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), v->index);
+				if (test_ret.Succeeded() && (test_ret.GetCost() <= 0 || test_ret.GetCost() <= available)) {
+					CommandCost ret = Command<Commands::TemplateReplaceVehicle>::Do(flags, v->index);
+					if (ret.Succeeded()) {
+						cost.AddCost(ret.GetCost());
+						if (available != Money{INT64_MAX}) available -= ret.GetCost();
+						if (auto result_v = ret.GetResultData<VehicleID>(); result_v.has_value()) {
+							v = Vehicle::Get(*result_v);
+						}
+					}
+				}
 			}
+
+			CommandCost test_ret = Command<Commands::AutoreplaceVehicle>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), v->index, false);
+			if (test_ret.Succeeded() && (test_ret.GetCost() <= 0 || test_ret.GetCost() <= available)) {
+				CommandCost ret = Command<Commands::AutoreplaceVehicle>::Do(flags, v->index, false);
+				if (ret.Succeeded()) {
+					cost.AddCost(ret.GetCost());
+					if (available != Money{INT64_MAX}) available -= ret.GetCost();
+				}
+			}
+		} else {
+			if (v->type == VehicleType::Train) {
+				CommandCost ret = Command<Commands::TemplateReplaceVehicle>::Do(flags, v->index);
+				if (ret.Succeeded()) cost.AddCost(ret.GetCost());
+				if (auto result_v = ret.GetResultData<VehicleID>(); result_v.has_value()) {
+					v = Vehicle::Get(*result_v);
+				}
+			}
+
+			CommandCost ret = Command<Commands::AutoreplaceVehicle>::Do(flags, v->index, false);
+
+			if (ret.Succeeded()) cost.AddCost(ret.GetCost());
 		}
-
-		CommandCost ret = Command<Commands::AutoreplaceVehicle>::Do(flags, v->index, false);
-
-		if (ret.Succeeded()) cost.AddCost(ret.GetCost());
 	}
 	return cost;
 }
@@ -1589,6 +1615,7 @@ CommandCost CmdCloneVehicleFromTemplate(DoCommandFlags flags, TileIndex tile, Te
 
 	Train *virt = Train::Get(*result_v);
 
+	/* CmdCloneVehicle checks its full Execute cost with CheckCompanyHasMoney, including cash_reserve; every successful execution reaches that check. */
 	ret = Command<Commands::CloneVehicle>::Do(flags, tile, *result_v, false);
 
 	delete virt;

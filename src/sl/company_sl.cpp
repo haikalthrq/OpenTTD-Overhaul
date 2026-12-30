@@ -507,6 +507,7 @@ static const NamedSaveLoad _company_desc[] = {
 	NSL("tree_limit",                   SLE_CONDVAR(CompanyProperties, tree_limit,            SLE_UINT32,                SLV_175, SL_MAX_VERSION)),
 	NSL("purchase_land_limit",        SLE_CONDVAR_X(CompanyProperties, purchase_land_limit, SLE_UINT32,         SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BUY_LAND_RATE_LIMIT))),
 	NSL("build_object_limit",         SLE_CONDVAR_X(CompanyProperties, build_object_limit,  SLE_UINT32,         SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BUILD_OBJECT_RATE_LIMIT))),
+	NSL("cash_reserve", SLE_CONDVAR_X(CompanyProperties, cash_reserve, SLE_INT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_OVERHAUL_COMPANY_RESERVE))),
 
 	NSLT_STRUCT<CompanySettingsStructHandler>("settings"),
 	NSLT_STRUCT<CompanyExtraSettingsStructHandler>("extra_settings"),
@@ -598,6 +599,7 @@ static void Load_PLYR()
 		if (!SlIsTableChunk()) {
 			helper.Load_PLYR_common(c, cprops);
 		}
+		c->cash_reserve = std::clamp<Money>(c->cash_reserve, Money{0}, MAX_COMPANY_CASH_RESERVE);
 		_company_colours[CompanyID(index)] = (Colours)c->colour;
 
 		/* settings moved from game settings to company settings */
