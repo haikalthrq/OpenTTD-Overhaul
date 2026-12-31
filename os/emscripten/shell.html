@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=overlays-content">
     <meta name="theme-color" content="#25303b">
     <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" type="image/png" href="icons/openttd-128.png">
@@ -744,6 +744,35 @@
       #btn-landscape-enter, #btn-landscape-dismiss { border-radius: 0; border: 1px solid #101010; box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70; background: #c8ccd0; color: #101010; font-weight: 600; min-height: 36px; padding: 0 12px; }
       #btn-landscape-enter { background: #4d8c3a; color: #fcfcfc; box-shadow: inset 1px 1px #fcfcfc, inset -1px -1px #285321; }
       .landscape-prompt-actions { display: flex; gap: 8px; justify-content: flex-end; }
+      #mobile-place-bar {
+        align-items: center;
+        background: #9ca4ac;
+        border: 2px solid #283038;
+        bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+        box-shadow: inset 1px 1px #dce2e8, inset -1px -1px #525a62, 0 4px 12px rgba(0, 0, 0, 0.45);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: center;
+        left: 50%;
+        max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+        padding: 6px 10px;
+        position: fixed;
+        transform: translateX(-50%);
+        z-index: 25;
+      }
+      #mobile-place-bar[hidden] { display: none; }
+      #mobile-place-label { color: #101010; font-size: 12px; font-weight: bold; margin-right: 4px; white-space: nowrap; }
+      #btn-place-confirm {
+        background: #3c7a28; border: 1px solid #183410;
+        box-shadow: inset 1px 1px #6fb854, inset -1px -1px #244a18;
+        color: #ffffff; cursor: pointer; font-size: 13px; font-weight: bold; min-height: 44px; padding: 0 14px;
+      }
+      #btn-place-cancel {
+        background: #c8ccd0; border: 1px solid #283038;
+        box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
+        color: #101010; cursor: pointer; font-size: 13px; font-weight: bold; min-height: 44px; padding: 0 14px;
+      }
       #browser-topbar { box-sizing: border-box; height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
       #btn-touch-mode[hidden], #btn-mobile-kbd[hidden] { display: none; }
       .hud-btn {
@@ -1279,13 +1308,18 @@
           <button id="btn-music" type="button" class="hud-btn" aria-pressed="false" title="Toggle OpenMSX music">Music: Off</button>
             <div id="mobile-drawer-storage-note" class="mobile-drawer-storage-note mobile-only" hidden></div>
           </div>
-          <button id="btn-touch-mode" type="button" class="hud-btn" hidden title="Switch 1-finger touch between Pan map and Build/Drag">Pan</button>
+          <button id="btn-touch-mode" type="button" class="hud-btn" hidden title="Switch touch drag: Pan (1-finger map drag) or Build (1-finger drag build, 2-finger pan &amp; zoom)">Pan</button>
           <button id="btn-mobile-kbd" type="button" class="hud-btn" hidden title="Open virtual keyboard for in-game text fields">Keys</button>
           <button id="btn-fullscreen" type="button" class="hud-btn" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
         </div>
       </div>
     </header>
     <div id="landscape-prompt" class="landscape-prompt" role="dialog" aria-modal="false" aria-labelledby="landscape-prompt-title" hidden><h2 id="landscape-prompt-title">Rotate for Best Experience</h2><p>OpenTTD plays best in landscape mode with full toolbar and map view.</p><div class="landscape-prompt-actions"><button id="btn-landscape-enter" type="button" class="btn-primary">Enter Landscape &amp; Fullscreen</button><button id="btn-landscape-dismiss" type="button" class="btn-secondary">Continue in Portrait</button></div></div>
+    <div id="mobile-place-bar" role="region" aria-label="Confirm placement" hidden>
+      <span id="mobile-place-label">Tap map to adjust position</span>
+      <button id="btn-place-confirm" type="button">Confirm</button>
+      <button id="btn-place-cancel" type="button">Cancel</button>
+    </div>
     <div class="background">
       <div id="box">
         <div id="title">

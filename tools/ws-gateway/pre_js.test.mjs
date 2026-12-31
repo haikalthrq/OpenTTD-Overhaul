@@ -3544,6 +3544,136 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         uninstall(); assert.equal(listeners.size, 0);
     });
 
+    test('routes mobile list scroll, two-finger pan, smart build drag, and placement preview', () => {
+        let touchFlags = 2;
+        const bridgeCalls = [];
+        const order = [];
+        const env = loadPreJs({ navigatorImpl: { maxTouchPoints: 1 }, bridgeExports: {
+            em_openttd_get_touch_context: (x, y) => { bridgeCalls.push(['context', x, y]); return touchFlags; },
+            em_openttd_cancel_place_tool: () => { bridgeCalls.push(['cancel-place']); order.push('cancel-place'); return 1; },
+        } });
+        const mobile = env.window.openttdMobile;
+        mobile.setTouchMode('build');
+        const listeners = new Map(), emitted = [];
+        const canvas = { addEventListener(type, fn) { listeners.set(type, fn); }, removeEventListener(type) { listeners.delete(type); }, dispatchEvent(event) { emitted.push(event); if (event.type === 'mouseup') order.push(`mouseup-${event.button}`); return true; } };
+        mobile.installCanvasTouchBridge(canvas);
+        const touch = (x, y) => ({ clientX: x, clientY: y });
+        const event = (touches, changedTouches = touches) => ({ touches, changedTouches, preventDefault() {} });
+        const fire = (type, touches, changed) => listeners.get(type)(event(touches, changed));
+        const mouseEvents = () => emitted.filter((e) => ['mousemove', 'mousedown', 'mouseup'].includes(e.type));
+
+        // A slowly accumulating two-finger pan crosses the threshold from its original midpoint.
+        touchFlags = 0;
+        emitted.length = 0;
+        fire('touchstart', [touch(10, 10), touch(30, 10)]);
+        for (let i = 1; i <= 10; i++) fire('touchmove', [touch(10 + i * 4, 10), touch(30 + i * 4, 10)]);
+        fire('touchend', []);
+        assert.ok(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 2));
+        assert.ok(mouseEvents().some((e) => e.type === 'mousemove' && e.buttons === 2));
+        assert.ok(mouseEvents().some((e) => e.type === 'mouseup' && e.button === 2));
+
+        // Scrollable horizontal swipes are movement, never tap clicks.
+        touchFlags = 2;
+        emitted.length = 0;
+        fire('touchstart', [touch(10, 10)]);
+        fire('touchmove', [touch(110, 10)]);
+        fire('touchend', [], [touch(110, 10)]);
+        assert.equal(mouseEvents().filter((e) => e.type === 'mousedown' || e.type === 'mouseup').length, 0);
+
+        // Aborting a live build drag cancels the C++ place tool before releasing LMB.
+        touchFlags = 5;
+        emitted.length = 0; order.length = 0;
+        fire('touchstart', [touch(10, 10)]);
+        fire('touchmove', [touch(20, 10)]);
+        fire('touchstart', [touch(20, 10), touch(40, 10)]);
+        fire('touchend', []);
+        assert.deepEqual(order.slice(0, 2), ['cancel-place', 'mouseup-0']);
+        assert.equal(bridgeCalls.at(-1)[0], 'cancel-place');
+
+        touchFlags = 2;
+        fire('touchstart', [touch(20, 20)]);
+        fire('touchmove', [touch(20, 65)]);
+        fire('touchmove', [touch(20, 100)]);
+        fire('touchend', [], [touch(20, 100)]);
+        assert.ok(emitted.some((e) => e.type === 'wheel'));
+        assert.equal(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 2), false);
+
+        touchFlags = 0;
+        emitted.length = 0;
+        fire('touchstart', [touch(10, 10), touch(30, 10)]);
+        fire('touchmove', [touch(0, 10), touch(45, 10)]);
+        fire('touchmove', [touch(15, 25), touch(60, 25)]);
+        fire('touchmove', [touch(25, 35), touch(70, 35)]);
+        fire('touchend', []);
+        assert.ok(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 2));
+        assert.ok(mouseEvents().some((e) => e.type === 'mousemove' && e.buttons === 2));
+        assert.ok(mouseEvents().some((e) => e.type === 'mouseup' && e.button === 2));
+        assert.ok(emitted.some((e) => e.type === 'wheel' && e.deltaY === -120));
+
+        emitted.length = 0;
+        touchFlags = 1;
+        fire('touchstart', [touch(10, 10)]); fire('touchmove', [touch(30, 10)]); fire('touchend', [], [touch(30, 10)]);
+        assert.ok(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 2));
+        emitted.length = 0;
+        touchFlags = 5;
+        fire('touchstart', [touch(10, 10)]); fire('touchmove', [touch(30, 10)]); fire('touchend', [], [touch(30, 10)]);
+        assert.ok(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 0));
+
+        const previews = [];
+        mobile.onPlacementPreviewChange((state) => previews.push({ ...state }));
+        touchFlags = 13;
+        emitted.length = 0;
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        assert.deepEqual(mouseEvents().map((e) => e.type), ['mousemove']);
+        assert.deepEqual(previews.at(-1), { active: true, x: 50, y: 60 });
+        assert.equal(mobile.confirmPendingPlacement(), true);
+        assert.deepEqual(mouseEvents().map((e) => e.type), ['mousemove', 'mousemove', 'mousedown', 'mouseup']);
+        assert.deepEqual(previews.at(-1), { active: false, x: 0, y: 0 });
+
+        // Confirm revalidates the placement context after the preview is shown.
+        emitted.length = 0;
+        touchFlags = 13;
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        touchFlags = 1;
+        emitted.length = 0;
+        assert.equal(mobile.confirmPendingPlacement(), false);
+        assert.equal(mouseEvents().length, 0);
+        assert.equal(mobile.getPendingPlacement(), null);
+
+        let centerTile = 'tile-a';
+        env.window.openttdBookmarks = { getWorldView: () => ({ center_tile: centerTile }) };
+        touchFlags = 13;
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        centerTile = 'tile-b';
+        emitted.length = 0;
+        assert.equal(mobile.confirmPendingPlacement(), false);
+        assert.equal(mouseEvents().length, 0);
+        assert.equal(mobile.getPendingPlacement(), null);
+        env.window.openttdBookmarks = undefined;
+
+        // In pan mode, starting a one-finger pan clears an existing preview.
+        mobile.setTouchMode('pan');
+        touchFlags = 13;
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        assert.ok(mobile.getPendingPlacement());
+        fire('touchstart', [touch(10, 10)]);
+        fire('touchmove', [touch(30, 10)]);
+        assert.equal(mobile.getPendingPlacement(), null);
+        assert.deepEqual(previews.at(-1), { active: false, x: 0, y: 0 });
+        fire('touchend', [], [touch(30, 10)]);
+        mobile.setTouchMode('build');
+
+        emitted.length = 0;
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        assert.equal(mobile.getPendingPlacement().x, 50);
+        fire('touchstart', [touch(10, 10)]); fire('touchmove', [touch(30, 10)]); fire('touchend', [], [touch(30, 10)]);
+        assert.equal(mobile.getPendingPlacement(), null);
+        fire('touchstart', [touch(50, 60)]); fire('touchend', [], [touch(50, 60)]);
+        assert.equal(mobile.cancelPendingPlacement(), true);
+        assert.ok(bridgeCalls.some((call) => call[0] === 'cancel-place'));
+        assert.deepEqual(previews.at(-1), { active: false, x: 0, y: 0 });
+    });
+
     test('rejects tampered OpenSFX bytes before writing or activating', async () => {
         let activated = false;
         const calls = [];

@@ -384,18 +384,21 @@ static bool ConZoomToLevel(std::span<std::string_view> argv)
 			return true;
 
 		case 2: {
+			Window *w = GetMainWindow();
+			Viewport *vp = (w != nullptr) ? w->viewport : nullptr;
+			ZoomLevel max_zoom = (vp != nullptr) ? GetEffectiveMaxZoom(vp) : _settings_client.gui.zoom_max;
 			auto level = ParseInteger<std::underlying_type_t<ZoomLevel>>(argv[1]);
 			if (level.has_value()) {
 				auto zoom_lvl = static_cast<ZoomLevel>(*level);
 				if (!IsInsideMM(zoom_lvl, ZoomLevel::Begin, ZoomLevel::End)) {
 					IConsolePrint(CC_ERROR, "Invalid zoom level. Valid range is {} to {}.", ZoomLevel::Min, ZoomLevel::Max);
-				} else if (!IsInsideMM(zoom_lvl, _settings_client.gui.zoom_min, _settings_client.gui.zoom_max + 1)) {
-					IConsolePrint(CC_ERROR, "Current client settings limit zoom levels to range {} to {}.", _settings_client.gui.zoom_min, _settings_client.gui.zoom_max);
+				} else if (!IsInsideMM(zoom_lvl, _settings_client.gui.zoom_min, max_zoom + 1)) {
+					IConsolePrint(CC_ERROR, "Current client settings limit zoom levels to range {} to {}.", _settings_client.gui.zoom_min, max_zoom);
 				} else {
-					Window *w = GetMainWindow();
-					Viewport *vp = w->viewport;
-					while (vp->zoom > zoom_lvl) DoZoomInOutWindow(ZOOM_IN, w);
-					while (vp->zoom < zoom_lvl) DoZoomInOutWindow(ZOOM_OUT, w);
+					if (vp != nullptr) {
+						while (vp->zoom > zoom_lvl && DoZoomInOutWindow(ZOOM_IN, w)) {}
+						while (vp->zoom < zoom_lvl && DoZoomInOutWindow(ZOOM_OUT, w)) {}
+					}
 				}
 				return true;
 			}

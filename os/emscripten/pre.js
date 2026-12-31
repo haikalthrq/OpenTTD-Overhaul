@@ -3709,6 +3709,28 @@ Module.preRun.push(function() {
     (function installMobileBridge() {
         var touchMode = (typeof window !== 'undefined' && (('ontouchstart' in window) || (navigator && navigator.maxTouchPoints > 0) || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches))) ? 'pan' : 'build';
         var textInputActive = false, textFocusListeners = [], installedCanvases = typeof WeakMap === 'function' ? new WeakMap() : [];
+        var TOUCH_MAIN_VIEWPORT = 1, TOUCH_SCROLLABLE = 2, TOUCH_HAS_PLACE_TOOL = 4, TOUCH_CONFIRMABLE_PLACE = 8;
+        var pendingPlacement = null, placementPreviewListeners = [];
+        function getTouchContext(canvasX, canvasY) { return Number(callBridge('em_openttd_get_touch_context', 'number', ['number', 'number'], [Math.round(canvasX), Math.round(canvasY)])) || 0; }
+        function cancelPlaceTool() { return callBridge('em_openttd_cancel_place_tool', 'number', [], []); }
+        function notifyPlacementPreview() { var state = { active: Boolean(pendingPlacement), x: pendingPlacement ? pendingPlacement.x : 0, y: pendingPlacement ? pendingPlacement.y : 0 }; placementPreviewListeners.slice().forEach(function(fn) { try { fn(state); } catch (_e) {} }); }
+        function clearPendingPlacement() { if (pendingPlacement) { pendingPlacement = null; notifyPlacementPreview(); } }
+        function confirmPendingPlacement() {
+            if (!pendingPlacement || !pendingPlacement.canvas) return false;
+            var p = pendingPlacement;
+            var rect = typeof p.canvas.getBoundingClientRect === 'function' ? p.canvas.getBoundingClientRect() : { left: 0, top: 0 };
+            var c = { x: Math.round(p.x - (rect.left || 0)), y: Math.round(p.y - (rect.top || 0)) };
+            var flags = getTouchContext(c.x, c.y), requiredFlags = TOUCH_MAIN_VIEWPORT | TOUCH_HAS_PLACE_TOOL | TOUCH_CONFIRMABLE_PLACE;
+            var bridgeAvailable = typeof Module !== 'undefined' && Module && (typeof Module._em_openttd_get_touch_context === 'function' || typeof Module.cwrap === 'function');
+            if ((p.touchFlags !== 0 || bridgeAvailable) && (flags & requiredFlags) !== requiredFlags) { clearPendingPlacement(); return false; }
+            if (p.centerTile !== null && window.openttdBookmarks && typeof window.openttdBookmarks.getWorldView === 'function' && window.openttdBookmarks.getWorldView().center_tile !== p.centerTile) { clearPendingPlacement(); return false; }
+            clearPendingPlacement();
+            p.canvas.dispatchEvent(makeMouse('mousemove', p.x, p.y, 0, 0));
+            p.canvas.dispatchEvent(makeMouse('mousedown', p.x, p.y, 0, 1));
+            p.canvas.dispatchEvent(makeMouse('mouseup', p.x, p.y, 0, 0));
+            return true;
+        }
+        function cancelPendingPlacement() { clearPendingPlacement(); cancelPlaceTool(); return true; }
         function isTouchDevice() { return Boolean(typeof window !== 'undefined' && (('ontouchstart' in window) || (navigator && navigator.maxTouchPoints > 0) || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches))); }
         function canvasHas(canvas) { if (installedCanvases instanceof Array) return installedCanvases.some(function(entry) { return entry.canvas === canvas; }); return installedCanvases.has(canvas); }
         function canvasSet(canvas, value) { if (installedCanvases instanceof Array) installedCanvases.push({ canvas: canvas, uninstall: value }); else installedCanvases.set(canvas, value); }
@@ -3719,44 +3741,55 @@ Module.preRun.push(function() {
             return ev;
         }
         function installCanvasTouchBridge(canvas) {
-            if (!canvas || typeof canvas.addEventListener !== 'function' || canvasHas(canvas)) return function() {};
-            var longPressTimer = null, startX = 0, startY = 0, lastX = 0, lastY = 0, panning = false, longPressed = false, buildDragging = false, buildPending = false, lastDist = 0, pinchActive = false, activeTouch = false, heldButton = null;
+            if (!isTouchDevice() || !canvas || typeof canvas.addEventListener !== 'function' || canvasHas(canvas)) return function() {};
+            var longPressTimer = null, startX = 0, startY = 0, lastX = 0, lastY = 0, panning = false, longPressed = false, buildDragging = false, buildPending = false, lastDist = 0, pinchActive = false, activeTouch = false, heldButton = null, touchMoved = false;
+            var listScrolling = false, scrollAccumY = 0, touchCtxFlags = 0, lastMidX = 0, lastMidY = 0, twoFingerStartMidX = 0, twoFingerStartMidY = 0, twoFingerPanning = false;
             function getTouches(e) { return e.targetTouches || e.touches; }
+            function toCanvasCoords(clientX, clientY) { var rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : { left: 0, top: 0 }; return { x: Math.round(clientX - (rect.left || 0)), y: Math.round(clientY - (rect.top || 0)) }; }
             function emitMouse(type, x, y, button, buttons) { canvas.dispatchEvent(makeMouse(type, x, y, button, buttons)); }
             function moveAndPress(x, y, button, buttons) { emitMouse('mousemove', x, y, 0, 0); emitMouse('mousedown', x, y, button, buttons); }
             function releaseHeld() { if (heldButton !== null) { emitMouse('mouseup', lastX, lastY, heldButton, 0); heldButton = null; } }
-            function cancelPending() { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } releaseHeld(); panning = false; buildDragging = false; buildPending = false; longPressed = false; }
+            function cancelPending() { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } if (buildDragging && heldButton === 0) cancelPlaceTool(); releaseHeld(); panning = false; buildDragging = false; buildPending = false; longPressed = false; }
             function start(e) {
                 var touches = getTouches(e);
-                if (touches && touches.length >= 2) { cancelPending(); pinchActive = true; var a = touches[0], b = touches[1]; lastDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); e.preventDefault(); return; }
+                if (touches && touches.length >= 2) { cancelPending(); clearPendingPlacement(); pinchActive = true; twoFingerPanning = false; var a = touches[0], b = touches[1]; lastDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); twoFingerStartMidX = lastMidX = (a.clientX + b.clientX) / 2; twoFingerStartMidY = lastMidY = (a.clientY + b.clientY) / 2; e.preventDefault(); return; }
                 if (pinchActive) { e.preventDefault(); return; }
                 if (!touches || touches.length !== 1) return;
-                var t = touches[0]; startX = lastX = t.clientX; startY = lastY = t.clientY; panning = false; longPressed = false; buildDragging = false; activeTouch = true;
-                if (touchMode === 'build') { buildPending = true; }
-                else { longPressTimer = setTimeout(function() { longPressTimer = null; if (!panning && !pinchActive && Math.hypot(lastX - startX, lastY - startY) < 10) { moveAndPress(startX, startY, 2, 2); emitMouse('mouseup', startX, startY, 2, 0); longPressed = true; } }, 450); }
+                var t = touches[0]; startX = lastX = t.clientX; startY = lastY = t.clientY; panning = false; longPressed = false; buildDragging = false; buildPending = false; listScrolling = false; scrollAccumY = 0; activeTouch = true; touchMoved = false;
+                var c = toCanvasCoords(t.clientX, t.clientY); touchCtxFlags = getTouchContext(c.x, c.y);
+                var useBuildDrag = touchMode === 'build' && !((touchCtxFlags & TOUCH_SCROLLABLE) !== 0) && ((touchCtxFlags & TOUCH_MAIN_VIEWPORT) === 0 || (touchCtxFlags & TOUCH_HAS_PLACE_TOOL) !== 0);
+                if (useBuildDrag) buildPending = true;
+                else if ((touchCtxFlags & TOUCH_SCROLLABLE) === 0) { longPressTimer = setTimeout(function() { longPressTimer = null; if (!panning && !pinchActive && Math.hypot(lastX - startX, lastY - startY) < 10) { moveAndPress(startX, startY, 2, 2); emitMouse('mouseup', startX, startY, 2, 0); longPressed = true; } }, 450); }
             }
             function move(e) {
                 var touches = getTouches(e);
-                if (touches && touches.length === 2) { pinchActive = true; var a = touches[0], b = touches[1], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2; if (lastDist && Math.abs(d - lastDist) >= 18) { canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: midX, clientY: midY, deltaY: d > lastDist ? -120 : 120 })); lastDist = d; } e.preventDefault(); return; }
+                if (touches && touches.length === 2) { pinchActive = true; var a = touches[0], b = touches[1], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2;
+                    if (lastDist && Math.abs(d - lastDist) >= 20) { if (heldButton !== null) { releaseHeld(); twoFingerPanning = false; } canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: midX, clientY: midY, deltaY: d > lastDist ? -120 : 120 })); lastDist = d; twoFingerStartMidX = lastMidX = midX; twoFingerStartMidY = lastMidY = midY; }
+                    else if (lastMidX || lastMidY || twoFingerStartMidX || twoFingerStartMidY) { if (!twoFingerPanning && Math.hypot(midX - twoFingerStartMidX, midY - twoFingerStartMidY) > 6) { twoFingerPanning = true; clearPendingPlacement(); moveAndPress(twoFingerStartMidX, twoFingerStartMidY, 2, 2); heldButton = 2; emitMouse('mousemove', midX, midY, 2, 2); lastMidX = midX; lastMidY = midY; } else if (twoFingerPanning) { emitMouse('mousemove', midX, midY, 2, 2); lastMidX = midX; lastMidY = midY; } else { lastMidX = midX; lastMidY = midY; } } e.preventDefault(); return; }
                 if (pinchActive) { e.preventDefault(); return; }
                 if (!touches || touches.length !== 1) return;
-                var t = touches[0], dx = t.clientX - startX, dy = t.clientY - startY; lastX = t.clientX; lastY = t.clientY;
-                if (touchMode === 'build') { if (buildPending && Math.hypot(dx, dy) > 6) { buildPending = false; buildDragging = true; moveAndPress(startX, startY, 0, 1); heldButton = 0; } if (buildDragging) emitMouse('mousemove', lastX, lastY, 0, 1); e.preventDefault(); return; }
-                if (!panning && !longPressed && Math.hypot(dx, dy) > 10) { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } panning = true; moveAndPress(startX, startY, 2, 2); heldButton = 2; }
+                var t = touches[0], dx = t.clientX - startX, dy = t.clientY - startY, stepY = lastY - t.clientY; lastX = t.clientX; lastY = t.clientY;
+                if (Math.hypot(dx, dy) > 10) touchMoved = true;
+                if ((touchCtxFlags & TOUCH_SCROLLABLE) !== 0) { if (!listScrolling && Math.abs(dy) > 8) { listScrolling = true; if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } } if (listScrolling) { scrollAccumY += stepY; while (Math.abs(scrollAccumY) >= 18) { var dir = scrollAccumY > 0 ? 1 : -1; scrollAccumY -= dir * 18; canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: startX, clientY: startY, deltaY: dir * 120 })); } } e.preventDefault(); return; }
+                if (buildPending || buildDragging) { if (buildPending && Math.hypot(dx, dy) > 6) { clearPendingPlacement(); buildPending = false; buildDragging = true; moveAndPress(startX, startY, 0, 1); heldButton = 0; } if (buildDragging) emitMouse('mousemove', lastX, lastY, 0, 1); e.preventDefault(); return; }
+                if (!panning && !longPressed && Math.hypot(dx, dy) > 10) { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } clearPendingPlacement(); panning = true; moveAndPress(startX, startY, 2, 2); heldButton = 2; }
                 if (panning) emitMouse('mousemove', lastX, lastY, 2, 2); e.preventDefault();
             }
             function end(e) {
                 var touches = getTouches(e);
                 if (e.changedTouches && e.changedTouches.length) { lastX = e.changedTouches[0].clientX; lastY = e.changedTouches[0].clientY; }
                 if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; }
-                if (pinchActive) { if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; activeTouch = false; } e.preventDefault(); return; }
+                if (pinchActive) { if (heldButton !== null) { releaseHeld(); twoFingerPanning = false; } if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; lastMidX = 0; lastMidY = 0; activeTouch = false; } e.preventDefault(); return; }
+                if (listScrolling) { listScrolling = false; scrollAccumY = 0; activeTouch = false; e.preventDefault(); return; }
                 if (heldButton !== null) { releaseHeld(); panning = false; buildDragging = false; buildPending = false; activeTouch = false; e.preventDefault(); return; }
-                if (!longPressed && (buildPending || (!panning && activeTouch)) && (!touches || touches.length === 0)) { buildPending = false; activeTouch = false; moveAndPress(lastX, lastY, 0, 1); emitMouse('mouseup', lastX, lastY, 0, 0); e.preventDefault(); }
+                if (!touchMoved && !longPressed && (buildPending || (!panning && activeTouch)) && (!touches || touches.length === 0)) { buildPending = false; activeTouch = false; var tapC = toCanvasCoords(lastX, lastY); var tapFlags = getTouchContext(tapC.x, tapC.y); if ((tapFlags & TOUCH_MAIN_VIEWPORT) !== 0 && (tapFlags & TOUCH_HAS_PLACE_TOOL) !== 0 && (tapFlags & TOUCH_CONFIRMABLE_PLACE) !== 0) { emitMouse('mousemove', lastX, lastY, 0, 0); var centerTile = window.openttdBookmarks && typeof window.openttdBookmarks.getWorldView === 'function' ? window.openttdBookmarks.getWorldView().center_tile : null; pendingPlacement = { canvas: canvas, x: lastX, y: lastY, centerTile: centerTile, touchFlags: tapFlags }; notifyPlacementPreview(); } else { clearPendingPlacement(); moveAndPress(lastX, lastY, 0, 1); emitMouse('mouseup', lastX, lastY, 0, 0); } e.preventDefault(); }
                 longPressed = false;
             }
-            function cancel(e) { var touches = getTouches(e); cancelPending(); if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; } activeTouch = false; e.preventDefault(); }
+            function cancel(e) { var touches = getTouches(e); cancelPending(); listScrolling = false; scrollAccumY = 0; twoFingerPanning = false; lastMidX = 0; lastMidY = 0; if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; } activeTouch = false; e.preventDefault(); }
             canvas.addEventListener('touchstart', start, { passive: false }); canvas.addEventListener('touchmove', move, { passive: false }); canvas.addEventListener('touchend', end, { passive: false }); canvas.addEventListener('touchcancel', cancel, { passive: false });
-            var uninstall = function() { cancelPending(); canvas.removeEventListener('touchstart', start); canvas.removeEventListener('touchmove', move); canvas.removeEventListener('touchend', end); canvas.removeEventListener('touchcancel', cancel); if (installedCanvases instanceof Array) installedCanvases = installedCanvases.filter(function(entry) { return entry.canvas !== canvas; }); else installedCanvases.delete(canvas); };
+            function clearPlacementOnViewportChange() { clearPendingPlacement(); }
+            window.addEventListener('resize', clearPlacementOnViewportChange); window.addEventListener('orientationchange', clearPlacementOnViewportChange);
+            var uninstall = function() { cancelPending(); clearPendingPlacement(); window.removeEventListener('resize', clearPlacementOnViewportChange); window.removeEventListener('orientationchange', clearPlacementOnViewportChange); canvas.removeEventListener('touchstart', start); canvas.removeEventListener('touchmove', move); canvas.removeEventListener('touchend', end); canvas.removeEventListener('touchcancel', cancel); if (installedCanvases instanceof Array) installedCanvases = installedCanvases.filter(function(entry) { return entry.canvas !== canvas; }); else installedCanvases.delete(canvas); };
             canvasSet(canvas, uninstall); return uninstall;
         }
         window.openttdMobile = {
@@ -3768,6 +3801,12 @@ Module.preRun.push(function() {
             setGuiScale: function(scale) { return callBridge('em_openttd_set_gui_scale', 'number', ['number'], [scale]); },
             getTouchMode: function() { return touchMode; },
             setTouchMode: function(mode) { if (mode === 'pan' || mode === 'build') touchMode = mode; return touchMode; },
+            getTouchContext: getTouchContext,
+            cancelPlaceTool: cancelPlaceTool,
+            onPlacementPreviewChange: function(fn) { if (typeof fn !== 'function') return function() {}; placementPreviewListeners.push(fn); return function() { var i = placementPreviewListeners.indexOf(fn); if (i >= 0) placementPreviewListeners.splice(i, 1); }; },
+            confirmPendingPlacement: confirmPendingPlacement,
+            cancelPendingPlacement: cancelPendingPlacement,
+            getPendingPlacement: function() { return pendingPlacement ? { x: pendingPlacement.x, y: pendingPlacement.y } : null; },
             installCanvasTouchBridge: installCanvasTouchBridge,
             isTextInputActive: function() { return textInputActive; }
         };

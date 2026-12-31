@@ -87,6 +87,7 @@ class MockElement {
     }
     focus() {
         this.focused = true;
+        this.dispatch('focus');
     }
     blur() {
         this.focused = false;
@@ -125,6 +126,7 @@ function loadWebShell({
     const elements = new Map();
     const register = (tag, id) => {
         const el = new MockElement(tag, id);
+        if (id === 'mobile-place-bar') el.hidden = true;
         elements.set(id, el);
         return el;
     };
@@ -149,6 +151,10 @@ function loadWebShell({
         ['div', 'filesystem'],
         ['span', 'filesystem-message'],
         ['div', 'landscape-prompt'],
+        ['div', 'mobile-place-bar'],
+        ['span', 'mobile-place-label'],
+        ['button', 'btn-place-confirm'],
+        ['button', 'btn-place-cancel'],
         ['button', 'btn-landscape-enter'],
         ['button', 'btn-landscape-dismiss'],
         ['button', 'btn-sound'],
@@ -653,6 +659,38 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.match(SHELL_HTML_SOURCE, /#101010/);
     });
 
+    test('adds a hidden mobile placement bar with full-size touch targets', () => {
+        assert.match(SHELL_HTML_SOURCE, /<div id="mobile-place-bar"[^>]*hidden>/);
+        assert.match(SHELL_HTML_SOURCE, /id="mobile-place-label"/);
+        assert.match(SHELL_HTML_SOURCE, /id="btn-place-confirm"[^>]*>Confirm<\/button>/);
+        assert.match(SHELL_HTML_SOURCE, /id="btn-place-cancel"[^>]*>Cancel<\/button>/);
+        assert.match(SHELL_HTML_SOURCE, /#btn-place-confirm\s*\{[^}]*min-height:\s*44px/s);
+        assert.match(SHELL_HTML_SOURCE, /#btn-place-cancel\s*\{[^}]*min-height:\s*44px/s);
+        assert.match(SHELL_HTML_SOURCE, /#mobile-place-bar\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+    });
+
+    test('shows mobile placement controls only during placement preview', () => {
+        let preview;
+        let confirms = 0;
+        let cancels = 0;
+        const env = loadWebShell({ mobileApi: {
+            isTouchDevice: () => true,
+            onPlacementPreviewChange: callback => { preview = callback; },
+            confirmPendingPlacement: () => { confirms++; },
+            cancelPendingPlacement: () => { cancels++; },
+        } });
+        const bar = env.get('mobile-place-bar');
+        assert.equal(bar.hidden, true);
+        preview({ active: true });
+        assert.equal(bar.hidden, false);
+        env.get('btn-place-confirm').dispatch('click');
+        env.get('btn-place-cancel').dispatch('click');
+        assert.equal(confirms, 1);
+        assert.equal(cancels, 1);
+        preview({ active: false });
+        assert.equal(bar.hidden, true);
+    });
+
     test('sound button transitions Off → Loading → On → Off and reports unavailable OpenSFX', async () => {
         const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
         let resolveEnable;
@@ -723,18 +761,31 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.equal(fullscreen.textContent, 'Fullscreen');
     });
 
-    test('binds mobile touch controls, keyboard input, and narrow-screen GUI scale', () => {
+    test('binds mobile touch controls, keyboard input, and narrow-screen GUI scale', async () => {
         const text = [], keys = [], scales = [], bridge = [], modes = [];
         let focusListener;
-        const env = loadWebShell({ innerWidth: 390, innerHeight: 844, mobileApi: {
+        let previewListener;
+        let confirms = 0;
+        let cancels = 0;
+        const env = loadWebShell({ innerWidth: 390, innerHeight: 844,
+            setTimeoutImpl: (fn, ms) => (ms === 0 ? setTimeout(fn, 0) : (fn(), 1)), mobileApi: {
             isTouchDevice: () => true,
             installCanvasTouchBridge: canvas => bridge.push(canvas.id),
             onTextFocusChange: callback => { focusListener = callback; },
+            onPlacementPreviewChange: callback => { previewListener = callback; },
+            confirmPendingPlacement: () => { confirms++; }, cancelPendingPlacement: () => { cancels++; },
             sendTextInput: value => text.push(value), sendKey: value => keys.push(value),
             setGuiScale: value => { scales.push(value); return 1; }, setTouchMode: value => modes.push(value),
         } });
         assert.equal(env.get('btn-touch-mode').hidden, false);
         assert.equal(env.get('btn-mobile-kbd').hidden, false);
+        previewListener({ active: true });
+        assert.equal(env.get('mobile-place-bar').hidden, false);
+        env.get('btn-place-confirm').dispatch('click');
+        env.get('btn-place-cancel').dispatch('click');
+        assert.deepEqual([confirms, cancels], [1, 1]);
+        previewListener({ active: false });
+        assert.equal(env.get('mobile-place-bar').hidden, true);
         assert.deepEqual(bridge, ['canvas']);
         env.get('btn-touch-mode').dispatch('click');
         assert.equal(env.get('btn-touch-mode').textContent, 'Build');
@@ -752,10 +803,33 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         input.dispatch('keydown', { key: 'Enter', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
         input.dispatch('keydown', { key: 'Escape', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
         input.dispatch('keydown', { key: 'Enter', isComposing: true, stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        input.dispatch('keydown', { key: 'Delete', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        input.dispatch('keyup');
+        let beforePrevented = 0;
+        input.value = '\u200B';
+        input.dispatch('beforeinput', { inputType: 'deleteContentBackward', preventDefault() { beforePrevented++; } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        input.value = '\u200B';
+        input.dispatch('beforeinput', { inputType: 'deleteContentBackward', preventDefault() { beforePrevented++; } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        input.dispatch('keyup');
+        input.value = '\u200B';
+        input.dispatch('beforeinput', { inputType: 'deleteContentForward', preventDefault() { beforePrevented++; } });
+        input.dispatch('keyup');
+        input.value = '';
+        input.dispatch('input');
+        input.dispatch('keyup');
+        input.value = '\u200B';
+        input.dispatch('keydown', { key: 'Backspace', stopPropagation() {}, preventDefault() {} });
+        input.dispatch('beforeinput', { inputType: 'deleteContentBackward', preventDefault() { beforePrevented++; } });
+        input.value = '';
+        input.dispatch('input');
+        input.dispatch('keyup');
         assert.deepEqual(text, ['abc']);
-        assert.deepEqual(keys, [1, 2, 3]);
-        assert.equal(stopped, 3);
-        assert.equal(prevented, 3);
+        assert.deepEqual(keys, [1, 2, 3, 4, 1, 1, 4, 1, 1]);
+        assert.equal(stopped, 4);
+        assert.equal(prevented, 4);
+        assert.equal(beforePrevented, 3);
         env.Module.onRuntimeInitialized();
         assert.deepEqual(scales, [-150]);
     });
@@ -1456,7 +1530,7 @@ describe('PWA manifest, shell.html metadata, CMake staging, and honest offline U
             assert.equal(fs.existsSync(path.join(REPO_ROOT, `media/openttd.${sz}.png`)), true);
         }
 
-        assert.match(SHELL_HTML_SOURCE, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">/);
+        assert.match(SHELL_HTML_SOURCE, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=overlays-content">/);
         assert.match(SHELL_HTML_SOURCE, /<meta name="theme-color" content="#25303b">/);
         assert.match(SHELL_HTML_SOURCE, /<link rel="manifest" href="manifest\.webmanifest">/);
         assert.match(SHELL_HTML_SOURCE, /<link rel="icon" type="image\/png" href="icons\/openttd-128\.png">/);

@@ -35,6 +35,8 @@
 #include "../gfx_func.h"
 #include "../zoom_type.h"
 #include "../viewport_func.h"
+#include "../tilehighlight_func.h"
+#include "../widget_type.h"
 #include "../3rdparty/nlohmann/json.hpp"
 
 #include <algorithm>
@@ -386,14 +388,56 @@ EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_send_key(int action)
 {
 	if (!EditBoxInGlobalFocus()) return 0;
 
-	char32_t keycode;
+	uint keycode;
 	switch (action) {
 		case 1: keycode = WKC_BACKSPACE; break;
 		case 2: keycode = WKC_RETURN; break;
 		case 3: keycode = WKC_ESC; break;
+		case 4: keycode = WKC_DELETE; break;
 		default: return 0;
 	}
-	HandleKeypress(0, keycode);
+	HandleKeypress(keycode, 0);
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_get_touch_context(int x, int y)
+{
+	int context = 0;
+	Window *w = FindWindowFromPt(x, y);
+	if (w != nullptr && w->window_class == WindowClass::MainWindow && w->viewport != nullptr) {
+		context |= 1;
+	}
+	if (w != nullptr && w->window_class != WindowClass::MainWindow && w->window_class != WindowClass::VehicleDepot && w->nested_root != nullptr) {
+		NWidgetBase *nwid = w->nested_root->GetWidgetFromPos(x - w->left, y - w->top);
+		bool over_scrollable = false;
+		if (nwid != nullptr) {
+			auto scrollbar = dynamic_cast<NWidgetScrollbar *>(nwid);
+			if (scrollbar != nullptr && (nwid->type == NWID_VSCROLLBAR || nwid->type == NWID_HSCROLLBAR)) {
+				over_scrollable = scrollbar->GetCount() > scrollbar->GetCapacity();
+			} else {
+				bool content_widget = nwid->type == WWT_MATRIX || nwid->type == WWT_PANEL || nwid->type == WWT_EMPTY || nwid->type == WWT_TEXT || nwid->type == NWID_MATRIX;
+				bool interactive_widget = nwid->type == WWT_CAPTION || nwid->type == WWT_SHADEBOX || nwid->type == WWT_CLOSEBOX || nwid->type == WWT_STICKYBOX || nwid->type == WWT_DEFSIZEBOX || nwid->type == WWT_RESIZEBOX || nwid->type == WWT_PUSHBTN || nwid->type == WWT_PUSHTXTBTN || nwid->type == WWT_PUSHIMGBTN || nwid->type == WWT_IMGBTN || nwid->type == WWT_TEXTBTN || nwid->type == WWT_EDITBOX || nwid->type == WWT_DROPDOWN;
+				if (content_widget && !interactive_widget) {
+					for (const auto &entry : w->widget_lookup) {
+						auto content_scrollbar = dynamic_cast<NWidgetScrollbar *>(entry.second);
+						if (content_scrollbar != nullptr && content_scrollbar->GetCount() > content_scrollbar->GetCapacity()) {
+							over_scrollable = true;
+							break;
+						}
+					}
+				}
+			}
+		}
+		if (over_scrollable) context |= 2;
+	}
+	if (_thd.place_mode != HT_NONE) context |= 4;
+	if (_thd.place_mode != HT_NONE && (_thd.place_mode & HT_VEHICLE) == 0) context |= 8;
+	return context;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_cancel_place_tool()
+{
+	ResetObjectToPlace();
 	return 1;
 }
 

@@ -134,7 +134,7 @@ bool DoZoomInOutWindow(ZoomStateChange how, Window *w)
 			w->viewport->dest_scrollpos_y = w->viewport->scrollpos_y;
 			break;
 		case ZOOM_OUT:
-			if (vp->zoom >= _settings_client.gui.zoom_max) return false;
+			if (vp->zoom >= GetEffectiveMaxZoom(vp)) return false;
 			if (w->window_class != WindowClass::MainWindow && w->window_class != WindowClass::ExtraViewport && vp->zoom >= ZoomLevel::SpriteMax) return false;
 			vp->zoom = (ZoomLevel)((int)vp->zoom + 1);
 
@@ -145,6 +145,9 @@ bool DoZoomInOutWindow(ZoomStateChange how, Window *w)
 
 			vp->virtual_width <<= 1;
 			vp->virtual_height <<= 1;
+			ClampViewportToMap(vp, &w->viewport->scrollpos_x, &w->viewport->scrollpos_y);
+			w->viewport->dest_scrollpos_x = w->viewport->scrollpos_x;
+			w->viewport->dest_scrollpos_y = w->viewport->scrollpos_y;
 			break;
 	}
 	if (vp != nullptr) { // the vp can be null when how == ZOOM_NONE
@@ -166,7 +169,7 @@ void ZoomInOrOutToCursorWindow(bool in, Window *w)
 
 	if (_game_mode != GameMode::Menu) {
 		Viewport *vp = w->viewport;
-		if ((in && vp->zoom <= _settings_client.gui.zoom_min) || (!in && vp->zoom >= _settings_client.gui.zoom_max)) return;
+		if ((in && vp->zoom <= _settings_client.gui.zoom_min) || (!in && vp->zoom >= GetEffectiveMaxZoom(vp))) return;
 
 		Point pt = GetTileZoomCenterWindow(in, w);
 		if (pt.x != -1) {

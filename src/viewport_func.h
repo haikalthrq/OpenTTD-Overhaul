@@ -37,6 +37,8 @@ Point GetTileBelowCursor();
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms);
 void ApplyNextViewportPosition(Window *w);
 void UpdateViewportSizeZoom(Viewport *vp);
+ZoomLevel GetEffectiveMaxZoom(const Viewport *vp);
+void ClampViewportToMap(const Viewport *vp, int *scroll_x, int *scroll_y);
 
 void MarkViewportDirty(Viewport * const vp, int left, int top, int right, int bottom, ViewportMarkDirtyFlags flags);
 void MarkAllViewportsDirty(int left, int top, int right, int bottom, ViewportMarkDirtyFlags flags = VMDF_NONE);

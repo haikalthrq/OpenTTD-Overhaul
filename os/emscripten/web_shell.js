@@ -387,6 +387,20 @@
         var modeButton = getEl('btn-touch-mode');
         var keyboardButton = getEl('btn-mobile-kbd');
         var input = getEl('mobile-kbd-input');
+        var placeBar = getEl('mobile-place-bar');
+        var confirmBtn = getEl('btn-place-confirm');
+        var cancelBtn = getEl('btn-place-cancel');
+        if (typeof mobile.onPlacementPreviewChange === 'function' && placeBar) {
+            mobile.onPlacementPreviewChange(function(state) {
+                placeBar.hidden = !(state && state.active);
+            });
+        }
+        if (confirmBtn) confirmBtn.addEventListener('click', function() {
+            if (typeof mobile.confirmPendingPlacement === 'function') mobile.confirmPendingPlacement();
+        });
+        if (cancelBtn) cancelBtn.addEventListener('click', function() {
+            if (typeof mobile.cancelPendingPlacement === 'function') mobile.cancelPendingPlacement();
+        });
         if (modeButton) {
             modeButton.hidden = false;
             modeButton.setAttribute('aria-pressed', 'false');
@@ -398,23 +412,71 @@
             });
         }
         if (keyboardButton) keyboardButton.hidden = false;
-        if (keyboardButton && input) keyboardButton.addEventListener('click', function() { input.blur(); input.focus(); });
+        if (keyboardButton && input) keyboardButton.addEventListener('click', function() { input.blur(); input.focus(); resetSentinel(); });
         if (typeof mobile.onTextFocusChange === 'function' && input) mobile.onTextFocusChange(function(active) { if (active) input.focus(); else input.blur(); });
         if (input) {
+            var KBD_SENTINEL = '\u200B';
+            var handledDeleteInKeydown = false;
+            var handledDeleteInBeforeInput = false;
+            var scheduleDeleteFlagReset = function() {
+                setTimeout(function() {
+                    handledDeleteInKeydown = false;
+                    handledDeleteInBeforeInput = false;
+                }, 0);
+            };
+            var resetSentinel = function() {
+                input.value = KBD_SENTINEL;
+                if (typeof input.setSelectionRange === 'function') {
+                    try { input.setSelectionRange(1, 1); } catch (err) {}
+                }
+            };
+            input.addEventListener('focus', resetSentinel);
             var forwardText = function(event) {
                 if (event && event.isComposing) return;
-                if (input.value && typeof mobile.sendTextInput === 'function') mobile.sendTextInput(input.value);
-                input.value = '';
+                var raw = String(input.value || '');
+                if (raw === '') {
+                    if (!handledDeleteInKeydown && !handledDeleteInBeforeInput && typeof mobile.sendKey === 'function') mobile.sendKey(1);
+                } else {
+                    var cleaned = raw.split(KBD_SENTINEL).join('');
+                    if (cleaned && typeof mobile.sendTextInput === 'function') mobile.sendTextInput(cleaned);
+                }
+                handledDeleteInKeydown = false;
+                handledDeleteInBeforeInput = false;
+                resetSentinel();
             };
             input.addEventListener('input', forwardText);
             input.addEventListener('compositionend', forwardText);
+            input.addEventListener('beforeinput', function(event) {
+                if (event.inputType === 'deleteContentBackward') {
+                    if (!handledDeleteInKeydown && typeof mobile.sendKey === 'function') {
+                        handledDeleteInBeforeInput = true;
+                        scheduleDeleteFlagReset();
+                        if (typeof event.preventDefault === 'function') event.preventDefault();
+                        mobile.sendKey(1);
+                        resetSentinel();
+                    }
+                } else if (event.inputType === 'deleteContentForward') {
+                    if (!handledDeleteInKeydown && typeof mobile.sendKey === 'function') {
+                        handledDeleteInBeforeInput = true;
+                        scheduleDeleteFlagReset();
+                        if (typeof event.preventDefault === 'function') event.preventDefault();
+                        mobile.sendKey(4);
+                        resetSentinel();
+                    }
+                }
+            });
+            input.addEventListener('keyup', function() {
+                handledDeleteInKeydown = false;
+                handledDeleteInBeforeInput = false;
+            });
             input.addEventListener('keydown', function(event) {
                 if (event.isComposing) return;
                 if (typeof mobile.sendKey !== 'function') return;
-                if (event.key === 'Backspace' || event.key === 'Enter' || event.key === 'Escape') {
+                if (event.key === 'Backspace' || event.key === 'Delete' || event.key === 'Enter' || event.key === 'Escape') {
                     event.preventDefault();
                     event.stopPropagation();
-                    if (event.key === 'Backspace') mobile.sendKey(1);
+                    if (event.key === 'Backspace') { handledDeleteInKeydown = true; scheduleDeleteFlagReset(); mobile.sendKey(1); resetSentinel(); }
+                    else if (event.key === 'Delete') { handledDeleteInKeydown = true; scheduleDeleteFlagReset(); mobile.sendKey(4); resetSentinel(); }
                     else if (event.key === 'Enter') { mobile.sendKey(2); input.blur(); }
                     else { mobile.sendKey(3); input.blur(); }
                 }

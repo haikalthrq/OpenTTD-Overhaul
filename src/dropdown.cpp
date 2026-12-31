@@ -8,6 +8,9 @@
 /** @file dropdown.cpp Implementation of the dropdown widget. */
 
 #include "stdafx.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "core/backup_type.hpp"
 #include "dropdown_type.h"
 #include "dropdown_func.h"
@@ -207,7 +210,17 @@ struct DropdownWindow : Window {
 		this->FinishInitNested(0);
 
 		if (this->options.Test(DropDownOption::Filterable)) {
+#ifdef __EMSCRIPTEN__
+			bool suppress_auto_focus = EM_ASM_INT({
+				return (typeof window !== 'undefined' && typeof window.matchMedia === 'function' &&
+					window.matchMedia('(pointer: coarse)').matches) ? 1 : 0;
+			}) != 0;
+			if (!suppress_auto_focus) {
+				this->SetFocusedWidget(WID_DM_FILTER);
+			}
+#else
 			this->SetFocusedWidget(WID_DM_FILTER);
+#endif
 			if (this->persistent_filter_text != nullptr && !this->persistent_filter_text->empty()) {
 				this->editbox.text.Assign(*this->persistent_filter_text);
 				this->UpdateFilter();

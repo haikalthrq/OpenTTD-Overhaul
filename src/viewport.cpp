@@ -690,7 +690,7 @@ void InitializeWindowViewport(Window *w, int x, int y,
 	vp->width = width;
 	vp->height = height;
 
-	vp->zoom = Clamp(zoom, _settings_client.gui.zoom_min, _settings_client.gui.zoom_max);
+	vp->zoom = Clamp(zoom, _settings_client.gui.zoom_min, GetEffectiveMaxZoom(vp));
 
 	vp->virtual_left = 0;
 	vp->virtual_top = 0;
@@ -1088,7 +1088,7 @@ void HandleZoomMessage(Window *w, const Viewport *vp, WidgetID widget_zoom_in, W
 	w->SetWidgetDisabledState(widget_zoom_in, vp->zoom <= _settings_client.gui.zoom_min);
 	w->SetWidgetDirty(widget_zoom_in);
 
-	w->SetWidgetDisabledState(widget_zoom_out, vp->zoom >= _settings_client.gui.zoom_max);
+	w->SetWidgetDisabledState(widget_zoom_out, vp->zoom >= GetEffectiveMaxZoom(vp));
 	w->SetWidgetDirty(widget_zoom_out);
 }
 
@@ -4480,7 +4480,7 @@ void Window::DrawViewport(NWidgetDisplayFlags display_flags) const
  * @param[in,out] scroll_x Viewport X scroll.
  * @param[in,out] scroll_y Viewport Y scroll.
  */
-static inline void ClampViewportToMap(const Viewport *vp, int *scroll_x, int *scroll_y)
+void ClampViewportToMap(const Viewport *vp, int *scroll_x, int *scroll_y)
 {
 	/* Centre of the viewport is hot spot. */
 	Point pt = {
@@ -4498,6 +4498,34 @@ static inline void ClampViewportToMap(const Viewport *vp, int *scroll_x, int *sc
 		*scroll_x = pt.x - vp->virtual_width / 2;
 		*scroll_y = pt.y - vp->virtual_height / 2;
 	}
+}
+
+/** Get the farthest zoom-out level that still shows the map with a small margin. */
+ZoomLevel GetEffectiveMaxZoom(const Viewport *vp)
+{
+	ZoomLevel max_zoom = _settings_client.gui.zoom_max;
+	if (vp == nullptr || vp->width <= 0 || vp->height <= 0 || _game_mode == GameMode::Menu) {
+		return max_zoom;
+	}
+
+	/* Compute virtual isometric span of the current map. */
+	Point n = RemapCoords2(0, 0);
+	Point s = RemapCoords2(Map::MaxX() * TILE_SIZE, Map::MaxY() * TILE_SIZE);
+	Point w = RemapCoords2(Map::MaxX() * TILE_SIZE, 0);
+	Point e = RemapCoords2(0, Map::MaxY() * TILE_SIZE);
+	int64_t map_vw = std::max<int64_t>(1, std::abs(static_cast<int64_t>(e.x) - static_cast<int64_t>(w.x)));
+	int64_t map_vh = std::max<int64_t>(1, std::abs(static_cast<int64_t>(s.y) - static_cast<int64_t>(n.y)));
+	int64_t target_vw = (map_vw * 115) / 100;
+	int64_t target_vh = (map_vh * 115) / 100;
+
+	ZoomLevel floor_zoom = std::min(max_zoom, ZoomLevel::Out2x);
+	for (int z = to_underlying(floor_zoom); z <= to_underlying(max_zoom); ++z) {
+		ZoomLevel zl = static_cast<ZoomLevel>(z);
+		if (ScaleByZoom(vp->width, zl) >= target_vw && ScaleByZoom(vp->height, zl) >= target_vh) {
+			return zl;
+		}
+	}
+	return max_zoom;
 }
 
 
@@ -4880,10 +4908,10 @@ void ConstrainAllViewportsZoom()
 	for (Window *w : Window::Iterate()) {
 		if (w->viewport == nullptr) continue;
 
-		ZoomLevel zoom = Clamp(w->viewport->zoom, _settings_client.gui.zoom_min, _settings_client.gui.zoom_max);
+		ZoomLevel zoom = Clamp(w->viewport->zoom, _settings_client.gui.zoom_min, GetEffectiveMaxZoom(w->viewport));
 		if (zoom != w->viewport->zoom) {
-			while (w->viewport->zoom < zoom) DoZoomInOutWindow(ZOOM_OUT, w);
-			while (w->viewport->zoom > zoom) DoZoomInOutWindow(ZOOM_IN, w);
+			while (w->viewport->zoom < zoom && DoZoomInOutWindow(ZOOM_OUT, w)) {}
+			while (w->viewport->zoom > zoom && DoZoomInOutWindow(ZOOM_IN, w)) {}
 		}
 	}
 }
