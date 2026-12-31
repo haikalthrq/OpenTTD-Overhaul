@@ -23,6 +23,10 @@ Omit `--opensfx` when not staging optional sound assets. Do not use `--allow-dir
 
 The root `/` is outside the `/builds/<id>/` Service Worker scope. Online visitors therefore enter the original Title Screen at `/`; full offline PWA launch and caching operate under `/builds/<id>/openttd.html`.
 
+### Mobile Browser Support (Android & iOS Safari)
+
+The lobby supports touch pan and pinch zoom, a Build-mode toggle, a virtual keyboard bridge, and automatic GUI scaling. iOS audio unlocks synchronously from the user's first touch, and `#btn-fullscreen` hides automatically on iPhone Safari. Phones are best suited to `256²` or `512²` maps; `1024²` maps can exceed mobile browser memory and trigger a reload.
+
 To render an OpenMSX 0.4.2 MIDI track to MP3 with FluidSynth and FFmpeg, using the matching `FluidR3_GM.sf2` soundfont:
 
 ```sh

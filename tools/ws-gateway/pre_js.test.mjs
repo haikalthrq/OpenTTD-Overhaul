@@ -330,6 +330,8 @@ function loadPreJs({
     const syncfsCalls = [];
     const cwrapCalls = [];
     const windowListeners = new Map();
+    const windowListenerOptions = new Map();
+    let sandboxAudio = null;
     let warningFsCount = 0;
     let inFlight = 0;
     let maxInFlight = 0;
@@ -422,6 +424,7 @@ function loadPreJs({
         addEventListener(type, fn) {
             if (!windowListeners.has(type)) windowListeners.set(type, []);
             windowListeners.get(type).push(fn);
+            windowListenerOptions.set(type, arguments[2]);
         },
         removeEventListener(type, fn) {
             const arr = windowListeners.get(type);
@@ -444,12 +447,17 @@ function loadPreJs({
         },
         URL,
         URLSearchParams,
+        TextEncoder,
         TextDecoder,
         Audio: class {
-            constructor() { this.paused = true; this.ended = false; this.src = ''; this.volume = 1; this.currentTime = 0; }
-            play() { this.paused = false; return Promise.reject(new Error('autoplay blocked')); }
+            constructor() { this.paused = true; this.ended = false; this.src = ''; this.volume = 1; this.currentTime = 0; this.loop = false; this.listeners = new Map(); sandboxAudio = this; }
+            addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+            dispatchEvent(event) { for (const fn of this.listeners.get(event.type) || []) fn(event); }
+            play() { this.playCalls = (this.playCalls || 0) + 1; this.paused = false; return Promise.reject(new Error('autoplay blocked')); }
             pause() { this.paused = true; }
         },
+        MouseEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
+        WheelEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
         setTimeout: setTimeoutImpl || setTimeout,
         clearTimeout: clearTimeoutImpl || clearTimeout,
         open() {},
@@ -508,6 +516,8 @@ function loadPreJs({
         runPreRun,
         runPostRun,
         dispatchWindowEvent,
+        windowListenerOptions,
+        getAudioEl: () => sandboxAudio,
         memFs,
     };
 }
@@ -3363,6 +3373,97 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
+    test('exposes mobile text and touch bridges for pinch, pan, and build gestures', async () => {
+        const bridgeCalls = [];
+        const env = loadPreJs({ navigatorImpl: { maxTouchPoints: 1 }, bridgeExports: {
+            em_openttd_send_text_input: (value) => { bridgeCalls.push(['text', value]); return 1; },
+            em_openttd_send_key: (value) => { bridgeCalls.push(['key', value]); return 1; },
+            em_openttd_set_gui_scale: (value) => { bridgeCalls.push(['scale', value]); return 1; },
+        } });
+        const mobile = env.window.openttdMobile;
+        assert.equal(mobile.isTouchDevice(), true);
+        assert.equal(mobile.getTouchMode(), 'pan');
+        assert.equal(mobile.setTouchMode('build'), 'build');
+        assert.equal(mobile.setTouchMode('pan'), 'pan');
+        const focus = [];
+        const off = mobile.onTextFocusChange((active) => focus.push(active));
+        mobile.onTextInputFocus(true); mobile.onTextInputFocus(false); off(); mobile.onTextInputFocus(true);
+        assert.deepEqual(focus, [true, false]);
+        mobile.sendTextInput('héllo'); mobile.sendKey(1); mobile.setGuiScale(125);
+        assert.deepEqual(bridgeCalls, [['text', 'héllo'], ['key', 1], ['scale', 125]]);
+        const listeners = new Map(), emitted = [];
+        const canvas = { addEventListener(type, fn) { listeners.set(type, fn); }, removeEventListener(type) { listeners.delete(type); }, dispatchEvent(event) { emitted.push(event); return true; } };
+        const uninstall = mobile.installCanvasTouchBridge(canvas);
+        mobile.installCanvasTouchBridge(canvas);
+        const touch = (x, y) => ({ clientX: x, clientY: y });
+        const event = (touches, changedTouches = touches) => ({ touches, changedTouches, preventDefault() { this.prevented = true; } });
+        const mouseEvents = () => emitted.filter((e) => ['mousemove', 'mousedown', 'mouseup'].includes(e.type));
+        const assertPressPair = (x, y, button, buttons) => {
+            const events = mouseEvents();
+            const downIndex = events.findIndex((e) => e.type === 'mousedown' && e.clientX === x && e.clientY === y && e.button === button && e.buttons === buttons);
+            assert.ok(downIndex > 0, `expected mousedown ${button} at ${x},${y}`);
+            assert.equal(events[downIndex - 1].type, 'mousemove');
+            assert.equal(events[downIndex - 1].clientX, x); assert.equal(events[downIndex - 1].clientY, y);
+            assert.equal(events[downIndex - 1].button, 0); assert.equal(events[downIndex - 1].buttons, 0);
+        };
+        listeners.get('touchstart')(event([touch(10, 10), touch(30, 10)]));
+        listeners.get('touchmove')(event([touch(0, 10), touch(50, 10)]));
+        assert.equal(emitted.some((e) => e.type === 'wheel' && e.deltaY === -120), true);
+        listeners.get('touchend')(event([]));
+        mobile.setTouchMode('pan');
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(10, 10)])); listeners.get('touchmove')(event([touch(30, 14)])); listeners.get('touchend')(event([], [touch(30, 14)]));
+        assert.equal(emitted.some((e) => e.type === 'mousedown' && e.button === 2), true);
+        assert.equal(emitted.some((e) => e.type === 'mousemove' && e.buttons === 2), true);
+        assertPressPair(10, 10, 2, 2);
+        assert.equal(mouseEvents().filter((e) => e.type === 'mouseup').length, 1);
+        mobile.setTouchMode('build');
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(5, 5)])); listeners.get('touchmove')(event([touch(22, 5)])); listeners.get('touchend')(event([], [touch(22, 5)]));
+        assert.equal(emitted.some((e) => e.type === 'mousedown' && e.button === 0), true);
+        assert.equal(emitted.some((e) => e.type === 'mousemove' && e.buttons === 1), true);
+        assertPressPair(5, 5, 0, 1);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(8, 8)])); listeners.get('touchend')(event([], [touch(8, 8)]));
+        assertPressPair(8, 8, 0, 1);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(2, 3)])); listeners.get('touchmove')(event([touch(12, 3)]));
+        listeners.get('touchstart')(event([touch(12, 3), touch(22, 3)]));
+        assert.equal(mouseEvents().filter((e) => e.type === 'mouseup').length, 1);
+        const beforeAfterPinch = mouseEvents().length;
+        listeners.get('touchend')(event([touch(12, 3)], [touch(22, 3)]));
+        listeners.get('touchmove')(event([touch(15, 3)]));
+        listeners.get('touchend')(event([], [touch(15, 3)]));
+        assert.equal(mouseEvents().length, beforeAfterPinch);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(10, 10), touch(30, 10)]));
+        listeners.get('touchend')({ targetTouches: [], touches: [touch(5, 5)], changedTouches: [touch(30, 10)], preventDefault() {} });
+        listeners.get('touchstart')(event([touch(8, 8)])); listeners.get('touchend')(event([], [touch(8, 8)]));
+        assert.equal(mouseEvents().filter((e) => e.type === 'mousedown' && e.button === 0).length, 1);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(1, 1)])); listeners.get('touchmove')(event([touch(12, 1)]));
+        listeners.get('touchcancel')(event([]));
+        assert.equal(mouseEvents().filter((e) => e.type === 'mouseup').length, 1);
+        assert.equal(mouseEvents().filter((e) => e.type === 'mousedown').length, 1);
+        mobile.setTouchMode('pan');
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(1, 1)])); listeners.get('touchend')(event([], [touch(1, 1)]));
+        assertPressPair(1, 1, 0, 1);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(4, 6)]));
+        await new Promise((resolve) => setTimeout(resolve, 470));
+        assertPressPair(4, 6, 2, 2);
+        assert.equal(mouseEvents().filter((e) => e.type === 'mouseup').length, 1);
+        emitted.length = 0;
+        listeners.get('touchstart')(event([touch(100, 100)])); listeners.get('touchmove')(event([touch(103, 102)]));
+        await new Promise((resolve) => setTimeout(resolve, 470));
+        listeners.get('touchend')(event([], [touch(103, 102)]));
+        assert.equal(mouseEvents().filter((e) => e.type === 'mousedown' && e.button === 2).length, 1);
+        assert.equal(mouseEvents().filter((e) => e.type === 'mouseup' && e.button === 2).length, 1);
+        assert.equal(mouseEvents().some((e) => e.type === 'mousedown' && e.button === 0), false);
+        uninstall(); assert.equal(listeners.size, 0);
+    });
+
     test('rejects tampered OpenSFX bytes before writing or activating', async () => {
         let activated = false;
         const calls = [];
@@ -3439,17 +3540,45 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         assert.equal(enabled.trackCount, 1);
         assert.equal(calls[0], './baseset/openmsx-0.4.2.tar');
         assert.equal(env.memFs.files.has('/baseset/openmsx-0.4.2/music/openmsx-0.4.2/tttheme2.mid'), true);
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme'), true);
+        let rejectStalePlay;
+        env.getAudioEl().play = () => { env.getAudioEl().playCalls = (env.getAudioEl().playCalls || 0) + 1; return new Promise((_resolve, reject) => { rejectStalePlay = reject; }); };
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'Stale', false), true);
+        env.window.openttdMusic.stopSong();
+        rejectStalePlay(new Error('stale rejection'));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(env.window.openttdMusic.getStatus().autoplayPending, false);
+        env.getAudioEl().play = () => { env.getAudioEl().playCalls = (env.getAudioEl().playCalls || 0) + 1; return Promise.reject(new Error('autoplay blocked')); };
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', true), true);
+        assert.equal(env.window.openttdMusic.getStatus().loop, true);
+        assert.equal(env.window.openttdMusic.getStatus().loading, true);
+        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
         await new Promise((resolve) => setImmediate(resolve));
         assert.equal(env.window.openttdMusic.getStatus().autoplayPending, true);
         assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', false), true);
+        assert.equal(env.window.openttdMusic.getStatus().loop, false);
+        env.getAudioEl().dispatchEvent({ type: 'ended' });
+        assert.equal(env.window.openttdMusic.isSongPlaying(), false);
+        assert.equal(env.window.openttdMusic.getStatus().ended, true);
+        env.dispatchWindowEvent('pointerdown');
+        assert.ok(env.getAudioEl().playCalls >= 3);
+        assert.equal(env.windowListenerOptions.get('pointerdown').capture, true);
+        env.dispatchWindowEvent('touchend');
+        assert.equal(env.windowListenerOptions.get('touchend').capture, true);
         assert.equal(env.window.openttdMusic.setVolume(32), 32);
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', false), true);
         assert.equal(env.window.openttdMusic.setEnabled(false), false);
         assert.equal(env.window.openttdMusic.isSongPlaying(), true);
         env.window.openttdMusic.stopSong();
         assert.equal(env.window.openttdMusic.isSongPlaying(), false);
         assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/not-staged.mid', 'Missing Track'), true);
         assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+        env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'Error Track', false);
+        env.getAudioEl().dispatchEvent({ type: 'error' });
+        env.getAudioEl().dispatchEvent({ type: 'error' });
+        env.getAudioEl().dispatchEvent({ type: 'error' });
+        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+        assert.equal(env.window.openttdMusic.getStatus().ended, false);
 
         for (const badEntry of [
             { name: 'openmsx-0.4.2/../escape', bytes: 'bad' },

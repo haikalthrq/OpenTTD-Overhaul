@@ -32,6 +32,8 @@
 #include "../window_func.h"
 #include "../window_gui.h"
 #include "../window_type.h"
+#include "../gfx_func.h"
+#include "../zoom_type.h"
 #include "../viewport_func.h"
 #include "../3rdparty/nlohmann/json.hpp"
 
@@ -40,6 +42,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <emscripten.h>
 #include <string>
 #include <string_view>
@@ -346,16 +349,66 @@ EMSCRIPTEN_KEEPALIVE const char *CDECL em_openttd_get_music_status_json()
 
 EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_activate_openmsx()
 {
+	static bool shuffle_default_applied = false;
 	BaseMusic::FindSets();
 	for (int i = 0; i < BaseMusic::GetNumSets(); i++) {
 		const MusicSet *set = BaseMusic::GetSet(i);
 		if (set != nullptr && set->name == "OpenMSX") {
 			const MusicSet *used_set = BaseMusic::GetUsedSet();
-			if (used_set == nullptr || used_set->name == "NoMusic" || used_set->name == "OpenMSX") ChangeMusicSet(i);
+			if (used_set == nullptr || used_set->name == "NoMusic") {
+				if (!shuffle_default_applied) {
+					if (BaseMusic::ini_set != "OpenMSX") _settings_client.music.shuffle = true;
+					shuffle_default_applied = true;
+				}
+				ChangeMusicSet(i);
+			} else if (used_set->name == "OpenMSX") {
+				ChangeMusicSet(i);
+			}
 			return 1;
 		}
 	}
 	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_is_text_input_active()
+{
+	return EditBoxInGlobalFocus() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_send_text_input(const char *utf8)
+{
+	if (utf8 == nullptr || utf8[0] == '\0' || !EditBoxInGlobalFocus()) return 0;
+	HandleTextInput(std::string_view(utf8));
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_send_key(int action)
+{
+	if (!EditBoxInGlobalFocus()) return 0;
+
+	char32_t keycode;
+	switch (action) {
+		case 1: keycode = WKC_BACKSPACE; break;
+		case 2: keycode = WKC_RETURN; break;
+		case 3: keycode = WKC_ESC; break;
+		default: return 0;
+	}
+	HandleKeypress(0, keycode);
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_set_gui_scale(int scale)
+{
+	if (scale < 0) {
+		if (_gui_scale_cfg != -1) return _gui_scale;
+		scale = std::abs(scale);
+	}
+	if (GetMainWindow() == nullptr) return -1;
+
+	int clamped = scale == 0 ? -1 : std::clamp(((std::clamp(scale, MIN_INTERFACE_SCALE, MAX_INTERFACE_SCALE) + 12) / 25) * 25, MIN_INTERFACE_SCALE, MAX_INTERFACE_SCALE);
+	_gui_scale_cfg = clamped;
+	if (AdjustGUIZoom(AGZM_MANUAL)) ReInitAllWindows(true);
+	return _gui_scale;
 }
 
 EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_set_music_volume(int vol)

@@ -3,12 +3,13 @@
   <head>
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="theme-color" content="#25303b">
     <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" type="image/png" href="icons/openttd-128.png">
     <title>OpenTTD</title>
     <style>
+      :root { --hud-height: 30px; }
       body {
         font-family: Tahoma, Arial, Helvetica, sans-serif;
         font-size: 14px;
@@ -20,20 +21,22 @@
         background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEEAAAAhCAIAAAAJYVFIAAASn0lEQVRYw02Xx45lR4JYw0dcf+/zL01ZkkWiOTJQYzYCJAGj/98IkIZsNlnMrHTPXG/ChxbczPmDsznAgT//7w9P9uHH/d+k+DXWP7zIX31wyXSkhxPAzr4c86Ji+wdX307kj3bQO/q9Fg/d9SYunzN3L+m3bpJr/JmhCK+/dY8ipLXvCpT3MbxZmhDKF9/n+VHWzQqxSwY3ltTErojPcPnqZYrE6GW6uKZXXRrupB/jaordcbFDpxpCQAZvRik9q+lSLsYaOnJVlGsk8bCcE6Yz/P2/vtulh6Eeete7jsbrUUQhTFlK7ixpUdYxvxrtBduyntot+3zRD2l4J8G3HN5r/s2cCw10TArFH+C8tyNKt9rNPDBJYRays23TGfW6iVnSgDFxtOFhy4vxOoZFj91IMbckcKK3mCmKOGaamJUOo+qBUTjGW0ilXzwGBHhkvc/5Os6BnJy/rB2WLMP4/b/syf4Pw69SBaqzMOSDG9fpLT88zo+rBN2/6X/m4eNZfWXTyudPpF+77Fk54zoKozks0fbeE58b2MsaTOTC3RGktW2z1lwgX6TZRJnSpANdmUbrdGObgS5mNJpjokR6YXqDTI7L1171KnR+iHkqOc4D1THP4txSGIkcCpqKDB7WK2V0X6thMibo7Y4kCcfFMdakti83hkzRtg9TynTeoD8j9bGF3xJS4qRhvsJxm/K98HtfPA3N/eHGuokPZla070ctQNXLgRRdRd9b9srsAaQNmjPMHJEY86Uk9wvqbfSC5S6BOWQdnAOmKgI3FvUAAmUX30dKQpT1tkuwkH4h7TACF3u0eM1ULWbTDJ06X+dbNd6Ujn9wDFbzKcK3/2O2z0dyfF3jL9ep2X1S6WH55z/kZTn9zxH/Qc+h2Se3Z/lcRcfLDJ/N64avXnb0y9k806nkqrJkuamOUHTdqAWokkqXYqN838sMc5mJ1aAkATGN59gfic9w9aJqJvA63VgUuA0SBe6hcgrxyMI5i/CGgopVM7aEmIKjUg+gD29eEyTT9Y3nn4HBe9jfBRP5+Io32ztyfEn0j/111KS3LztDutzcfPwJPE6bt2mIYVrLXpL+VvwNLbsafMvhB599i+1NyE+wqLX1rGjpchfaLN5fwLQz/BXJLRbnSc48VDSede8DlhSmtXrF0RyRNS0bL7PF1aqluiWBTcESSGywxPO6C09hKZXXz9OjHDRymGUyy5IkWlk0XbshkHldxg4NYyfx9nOJs2E50yl+uX9PdR2n5N5XD8qolN5s02NHHsW8aeZR4Izuvo3zYltqUE980Uw9qNdr8W5+E3Ov0eaN6KPEL2DeQhtb3ObwjoKkXdogCZhyF53REvtgUEiUnYDjHsrJJDgfwMKQkBFdoUhxVPQdQIDGqY18nIttfrcImiJdofxCIceAEZ/asWjnTkmPf/jX95Zeqzudmu/DuLHl1/mCfZ8NbkrwCkE8uqumfekPdvHLRWhz4LuXUK/ifZ2C+5CdDH8dVcXWp0kpAapAxlqeKEhsExvxQpDAYp5Rm8YrxKWgxaQ0BhEkEgUxLJLElwztso1jsNRgID7t5WhQhzQFSKeHxakQgOkVnXxteivNzIjwwMLim4WSghxv/t6YpwNzNzP/hfrVZboq2otNH8WB+83Mf2PCrOAPcZQl799ad3XoqrXTZLoRP3lD5guJwQ3JnyCRevwwutcMHAt8y9fnLpxify9WrbxEqK9CchJha0gt3cBh+ZcDYdJ3qUM9tDkyea/6pbN4SQJ0SZJl+KitwkiMiyOBrCokeMTcgSbz5Ot5tjHYEeLxdz/+yxX9kdJ1sh7DUlbHabh8wG0S+ryGD0v/XpqxOPRQ5e0j2dzZInzM0fGtrSlIpm4e2HN2bPRb1UvtXZYWUxDnpQlIbRc3e3Eiy7F3bX7X+65ALvNsSOFx1DX1VaAt8eUSlqhSp7YZG+OhTpP8hngDR0AShqJBDShtPZJ9H2mvHTnBgJHccLcx1nuLYrDD67/XXHhmt6M9Ubd+qt8O0SasHlDRahMCbpJ5z90NBMSVf87fSh0/yRrsi1s1qDiLJejMWznRxiOdlS2sV5CaRGyNeAJDkoJ3fHP1fWScjlhlxNtG3GGXBd5QGHkkURBNN3fTkph14IpYka6kjZJTb+Vg41VvyQCnHRm2NGpSliDAYcAW9wFJYz0ECLIB7/8zds/HGv5ZgS9s99Bd3qWM1fOlDD/APo5W4wT7mFRS/NO8rdDm4i8btLmoDnoLXfF4eY5d3EFionlX7WBE1+0yMZAGMoK0ozAD81pPAYiRwrSfZ5BcoGPdOBt69l3qcOfZLOSa55IXM9SRDRoBESU2TRPTZK6N49UkxQm7dQTWDo8w4AA9BCjNkApw1hb/9L8SFg452b2oX5rTu2PGF/Hvi7Ip3vjqwb5tNV5SsnKk9VME4znle3NN4Pr0Ol+N8xUqA5PpN49wIrvkoXvcxLfprpGnWNh7gsTC/gjZGRJLXSntTPWO+HRxne+zZhnSzq3ZuwCEHfmsbSxyItzSW2q2QXSEI5LP0MexfTe7xmfPCS6NVwhQD6yzKHabtNC4/NGfrxUsfhGRX9P9wn9pz5+yqhdhZXCDso60B599i+yn9L6Wz1V0uHBSqUsMxJKo7erTBLtyLHRRbid6Snw5gzMx+xHU0e6KfWzAaC8lxN7yi7La9lRPFinRmGZb7BGp0LYBxdlpbIPlNErzMKMWBC61AZ5GYUezEWILsDEdlWaeQ9ctI/V5mgGpu2la8Oeffsblr4n6ch2bFK+v8zXgywr8sPDf7pq4rzdo/2bPW06T2Z9juofLZqa/D+CaZB7JVF6SkZ09Mvlugm2Fy4YsJccpXLiBo6ZnYe5A2iWVfXmxuN+wEAEA8vd9upZxNVuJmmGxbZqyzerGUcxnNbs+inJt8GBRRxAhLACPsdpGKxU0Wkac8xUT1lkEUSCUY3K/3t7MYK5Qcl3ORJMxmY++eEjM99f0lPA9d/sGPcakaOY2QqUUvwv9bjFTDj4O8Fykq5IdyJ+DYSqK9r2cgWIhffUa+T73fa4nH6HNw2sPkNkUO0nbmV6YOwhzp+zc+6agR15ITDDhdmqN9TKOcmJ2cRakrBDXdvCTHEz8BGQ+awfjDmk8ThZBRojvF4A//Pd2+mObvHs5PX0Qu8c1/uLLx8R8DwOJV2OQBdk8JPa9ZF8XrRO8buYu3XWZfy/ZozQSRDUDeZsMKLa6oTrMmvVoWJV3ciJ1UAwF8jQ/7LNjVjoGYmkXG3SYiOOnwCY8rDko4kqhIGY1Db4WYR/oWC9GGpkSBoDqXc3ANvXvaTYB44PFwCPKgoiY6zKIO7zZ3U/xi3nZxrsH93pwxZ+J+Z5uH5/eYgcv1yZLignInJodjlvqSxx3ZHy30AdzKjXQJfyk2TfY54ibIIVBcivek7KZTzEaKiWaPC932Y2eTK97M0Keyii1UMUROEJiQNJSHCu7AMfGRcVwK/2IXRrAwkEC6fzXRTAqAm+8pm7MeKYxws47QhkSi9UBJ19u83Uzhh7Xx7Kqks30/Jo6dNFTyeJWpFc6foSe4u2fl1oGcXWnbXy8MnnvslOJ3/HNmaqb+NAzcxsfhtv802l61nV8kQ2BZH8PKExxcXbJm7IG6xhM+ax1Eq/iTataxuRd767E5ZPp/YSRGKCmgA4KDXYkAGngcFGhOBLWGzmayQ0IJJh5p8Mwasta53N89zHG6bCGPzXoAaZvZPguY9SSCx4oTqbE/DCz34nPZ3tFzXYykq97+bQW+4t8LWv7wvWNpN/QfBivRsKmfXWnvv9Pao4OPn1v0XwznJ0Eta1L4zyteuQYkfkULsiUCxgxJiz6a99UHKUROIK4m2Sa54IDNM52wf2oJLSp1taKpozWiGoEKGYQ+oA9w96jYl10PQwAFAVI9U8wYLL7w73t8qIqywgiCP4DWQ7C6ZBmVWg+lh+m3K+Rp7H+bqrtwF70pQyaff99NPw3hvgncPkh6Ahvz77PUTrusoNb0vi23/x8mfTy68vv96cBjY/jmUDWh5lBOuj8/6kORbQrSREIQp6l4x01SRrxqqTeA6VAFNFVmUSCKsQNYiIR+N3Pe5xelhNF6cj85kX9kuaAgyPdPdr6biL/NK8bNTqQDGGOYTyHObb5t1q9Mnnfg9O37gnMCAYkqimLt3GUyVCfr4soplW8HuGDPEco72N0XFqwhN5cM+N05Iv7d7zHxfNocKCz1hPs1uI+Mve9axgscLwwKLDQoDxZaFA0sVDAbsuygUBhvAKBYGhkuEKT4vc/H8/jmeo0DLkrv+LmYGlP3Xq0J2org5tRbvjuOVw2aHNJ3KdQvMb2w1vdZ7xkWZ/IbZGvs/dXZm6hE3j9jag9ZpIsRz2z61QHRXGk1AAnVG9uPNYR9wdUtAoMHK038Y1mHVJsnjwEjJetDJ1qsfELBHxajG6jAt6HIR+vNqRXihPjlbcYqZVDo8B5DLb4/ucdTi9D6DfZraV1xm+vc5OglSU1davr1KTlJbXfpfc1W94v9KvQ70/yATMDRgqjubiV0wXSVJ3ryPKH5SXW/E34G03eaHVelM74DnKZ7ucc36LpYOOLHLVt0lkbihKK+OJ7idsEFEiypSFy3pJyRIqwWGcix0Kb+Gm2HCSLRT00GSauM2fvEJwyHVrIDf78b8v0x5aqwlVfE/NlZr9K5VK8+csBxY1727v0G57eQc+u89V0mKrMkqXKdlE4zLaJ6ObcdyXN87XhuGJuT6u3Zpy0tgX4YNlJX2Oy3Cr2ggLu52WGLa36KLMcFpq8IdGX+D7l2+Smm+lZgatxSkFZiRvuq7mBRG94OkLe2GU/acUAr/CHqJgX9gJNmWYI3378coVfD9+p+c8dZ5GhlxX88qZ+K8J3C/891p9a+LTe4X98ew0jsmReZftbOHZwEaTCkNRznWzbWZp+zD1sDTlhn4J5HYPtICcKEuF3A7xQwtLCQh9nlTVy6+sK9GnvLuNSSgmiqqVIjC8iyVwVHXJwP0zSGmhmN4Q3truCORpapB2LYkeSsxxVmFbGAUNP2CX4878t7mVrSJfx21n8cif+q1YBxhfmVwY31FXP9WVeTGlvVHwVcpPeXiXcPzUtmFFye571wuePsE9F9ZKAuwAV9qmijyiwxU4cJYY/YTHxUC5ugFZcujHBMatqUFxMsB4MQmeRuUUgcunr0mIderksBd0hhwkhnilZM2mVoVOUTlSJYEkUJ4HPTplYv4tKg+zbJxDQX+nsetCy/+Oh7Xsw0H83r5uJ/JYVPl2OdHfJVxYj0A/KuXB7i9e7fPi6ZvUtXb0u+SO399hH/zHEhwMbbFA2uPP2NLxCuWHFANEKuHQaAZ7epdPHgkcuuxoyS/qoOoyE9FIgIWU4a6klfep709vF0ImrMidluUp94EoCAAAqOpgNfljj9d9rmHcABua2o70m8jsI8OguuN6/6uebmuX590Z5PySjnav0EFi/XFCMbpR4iFkVyle83KTgeDUPYnPh+k7iF2YPmryBeZOiNKlmTooU71vzfL3mJclA8rC4gYMC5Y0dhDGA0xgS5RSCxMZRHobCi74Bp0nrFKWUBF4bJoVW6UtTUxytttBKh4c7jnNN3vDxv2D7dETpZOhZquA7pmZFdfpqn77b/jh5Hr17sfHVT7HBc0KruFoa0whUdnMvUC78jqxegBWQ9/Kl0PxtkLJXTRruxKoda7W4oR4iy15YMlW0cuK17wrGfYQjjyRIWrwUgPYcVdnG24mRaBEpd13mgxUhq7aBIb5gyNeZ5xIH5IAKlhkfQPkqOLbO4c8//s2vvhYl++03Veo7BBAAYPVjHacuXg+yEeepg9ddUayquxmpfLRXVG+Sm+soZeA1CzmO5qASarbJTaMumbJ6I9578QbmjY8bEQ40vsZhO06WgHiSiwaXHB0DbVeTc/XaZaOXEXGFhj3FMTF7Cc8DeqGxYT5SdTr5wdApqSS1HBJDIWGuQpZbqzW9YJ/h4hBl9O7//v6cZmiX3zXkT8W6WH3m9jDay+C7A/8BVM80FDgeu+cQxJjyPVw2xU6259t4cx4fY8VeDX9B023vryKTrieDkhxngUx1L9LCUBBDNuk+KCe5LpFoOVhPXKMoicJxAi3GeNEKeu74hfjUGszD2kLDYlKJG36yVk80KbWFWgbAew/lX39iRox3n8rfh3982f+Npg3z69FeAwihp674EyCL66PgcbKegMxHc+l9V4LPij9cOmFBW5FS+qb3bQY+RO6Wrt58m0CqgxI8Uxxn+hrT/FVfYlb0fb8GcV+JHclGDjbE5zxfUOA4rSNcONwtvmMgX7TGWVOwtUfT7JtAB4LIxK1NFj8TqY1mPZBRViBf1EoF7Pj/BxpbA439ytNwAAAAAElFTkSuQmCC");
         border: 0px none;
         display: flex;
-        height: calc(100% - 30px);
+        height: calc(100% - var(--hud-height) - env(safe-area-inset-top, 0px));
+        height: calc(100dvh - var(--hud-height) - env(safe-area-inset-top, 0px));
         position: absolute;
-        top: 30px;
+        top: calc(var(--hud-height) + env(safe-area-inset-top, 0px));
         width: 100%;
         z-index: 1;
       }
 
       div.overlay {
-        height: calc(100% - 30px);
+        height: calc(100% - var(--hud-height) - env(safe-area-inset-top, 0px));
+        height: calc(100dvh - var(--hud-height) - env(safe-area-inset-top, 0px));
         margin: 0 auto;
         opacity: 0;
         pointer-events: none;
         position: absolute;
-        top: 30px;
+        top: calc(var(--hud-height) + env(safe-area-inset-top, 0px));
         text-align: center;
         transition: opacity 0.3s;
         width: 100%;
@@ -136,12 +139,28 @@
 
       canvas.emscripten {
         border: 0 none;
-        height: calc(100% - 30px);
+        height: calc(100% - var(--hud-height) - env(safe-area-inset-top, 0px));
+        height: calc(100dvh - var(--hud-height) - env(safe-area-inset-top, 0px));
         left: 0;
         position: absolute;
         top: 30px;
+        top: calc(var(--hud-height) + env(safe-area-inset-top, 0px));
         width: 100%;
         z-index: 2;
+        touch-action: none;
+        overscroll-behavior: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+      }
+
+      div.background, div.overlay, canvas.emscripten {
+        bottom: env(safe-area-inset-bottom, 0px);
+        height: calc(100dvh - var(--hud-height) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+        left: env(safe-area-inset-left, 0px);
+        right: env(safe-area-inset-right, 0px);
+        top: calc(var(--hud-height) + env(safe-area-inset-top, 0px));
+        width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
       }
 
       /* embeddedt/OpenTTD-modded 883e4ea32: OpenTTD draws its cursor on the canvas. */
@@ -703,6 +722,8 @@
       .btn-small { font-size: 11px; padding: 4px 8px; }
       #save-hud button { font-size: 11px; padding: 2px 7px; }
       #web-hud { align-items: center; display: flex; gap: 4px; }
+      #browser-topbar { box-sizing: border-box; height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
+      #btn-touch-mode[hidden], #btn-mobile-kbd[hidden] { display: none; }
       .hud-btn {
         align-items: center; background: #c8ccd0; border: 1px solid #101010;
         box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
@@ -1128,8 +1149,25 @@
         width: min(1040px, 96vw); height: min(720px, 90dvh); max-width: 96vw; max-height: 90dvh;
         padding: 0; color: #e5e9ed; background: #26313b; border: 4px ridge #8e969d; box-shadow: 0 12px 48px #000b;
       }
+      #lobby-overlay-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
       #lobby-overlay-dialog::backdrop { background: #0009; }
-      #lobby-overlay-titlebar { display:flex; align-items:center; justify-content:space-between; padding:7px 10px; background:#384754; border-bottom:2px ridge #87919a; font-weight:bold; }
+      @media (max-width: 720px), (pointer: coarse) {
+        :root { --hud-height: 40px; }
+        #browser-topbar { height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); }
+        .browser-topbar-left { flex: 0 0 0; min-width: 0; gap: 0; margin: 0; padding: 0; overflow: visible; }
+        #save-hud { flex: 1 1 auto; min-width: 0; width: 100%; padding: 0; }
+        #filesystem { position: fixed; top: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); right: env(safe-area-inset-right, 0px); z-index: 60; max-width: none; width: auto; justify-content: space-between; padding: 4px 8px; font-size: 11px; }
+        #filesystem[hidden] { display: none; }
+        #web-hud { display: flex; flex-wrap: nowrap; gap: 4px; max-width: calc(100vw - 12px); min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+        #web-hud::-webkit-scrollbar { display: none; }
+        #web-hud { flex: 1 1 auto; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; display: flex; align-items: center; gap: 4px; padding-right: 16px; mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent); }
+        #web-hud .hud-btn, #web-hud #saves-open-btn, #web-hud #lobby-return-link.hud-link { min-height: 32px; height: 32px; padding: 0 8px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+        .browser-topbar-title, #save-hud-label, #room-conn-badge { display: none; }
+        #saves-dialog, #bookmarks-dialog, #newgrf-join-dialog { width: min(calc(100vw - 12px), 720px); max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); box-sizing: border-box; }
+        #lobby-overlay-dialog { width: calc(100vw - 8px); height: calc(100dvh - 8px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); max-width: none; max-height: none; box-sizing: border-box; }
+      }
+      @media (max-width: 519px) { .hud-brand { display: none; } }
+      #lobby-overlay-titlebar { display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; padding:7px 10px; background:#384754; border-bottom:2px ridge #87919a; font-weight:bold; }
       #btn-close-lobby-overlay {
         align-items: center; background: #c8ccd0; border: 1px solid #101010;
         box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
@@ -1137,7 +1175,9 @@
         font-size: 16px; font-weight: 700; height: 22px; justify-content: center;
         line-height: 1; min-width: 22px; padding: 0; white-space: nowrap;
       }
-      #lobby-overlay-frame { display:block; width:100%; height:calc(100% - 42px); border:0; background:#202a33; }
+      @media (pointer: coarse) { #btn-close-lobby-overlay { width: 36px; height: 36px; min-width: 36px; min-height: 36px; font-size: 18px; } }
+      #mobile-kbd-input { font-size: 16px; }
+      #lobby-overlay-frame { display:block; flex:1 1 auto; min-height:0; width:100%; height:auto; border:0; background:#202a33; }
       #lobby-return-link.hud-link:active {
         background: #b0b4b8;
         box-shadow: inset 1px 1px #686c70, inset -1px -1px #f0f2f4;
@@ -1196,8 +1236,10 @@
           <a id="lobby-return-link" class="hud-link" href="/" hidden>Servers</a>
           <button type="button" id="saves-open-btn">Saves</button>
           <button id="btn-bookmarks" type="button" class="hud-btn" title="Open per-world bookmarks and stations">Bookmarks</button>
-          <button id="btn-sound" type="button" class="hud-btn" aria-pressed="false" title="Toggle OpenSFX sound effects">Sound: Off</button>
+          <button id="btn-sound" type="button" class="hud-btn" aria-pressed="true" title="Toggle OpenSFX sound effects">Sound: On</button>
           <button id="btn-music" type="button" class="hud-btn" aria-pressed="false" title="Toggle OpenMSX music">Music: Off</button>
+          <button id="btn-touch-mode" type="button" class="hud-btn" hidden title="Switch 1-finger touch between Pan map and Build/Drag">Pan</button>
+          <button id="btn-mobile-kbd" type="button" class="hud-btn" hidden title="Open virtual keyboard for in-game text fields">Keys</button>
           <button id="btn-fullscreen" type="button" class="hud-btn" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
         </div>
       </div>
@@ -1230,6 +1272,7 @@
         </div>
       </div>
     </div>
+    <input id="mobile-kbd-input" type="text" class="sr-only" aria-label="Mobile keyboard input for OpenTTD text boxes" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done">
     <dialog id="saves-dialog" aria-labelledby="saves-dialog-title" closedby="any">
       <div id="dialog-sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       <div class="dialog-header">

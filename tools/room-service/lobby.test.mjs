@@ -10,6 +10,7 @@ import {
   getRoleLabel,
   getStatusPresentation,
   parseInviteHash,
+  shouldShowMobileMapWarning,
 } from '../web-lobby/lobby.js';
 
 const html = await readFile(new URL('../web-lobby/index.html', import.meta.url), 'utf8');
@@ -80,6 +81,15 @@ test('createIdempotencyKey returns unique cryptographic-shaped keys', () => {
   const second = createIdempotencyKey();
   assert.match(first, /^idem_[a-f0-9]{32}$/);
   assert.notEqual(first, second);
+});
+
+test('mobile map warning appears only for 1024 maps on mobile viewports', () => {
+  assert.equal(shouldShowMobileMapWarning('1024', true), true);
+  assert.equal(shouldShowMobileMapWarning('256', true), false);
+  assert.equal(shouldShowMobileMapWarning('512', true), false);
+  assert.equal(shouldShowMobileMapWarning('1024', false), false);
+  assert.match(js, /mapSizeSelect\.addEventListener\('change', updateMobileMapWarning\)/);
+  assert.match(js, /updateMobileMapWarning\(\);\s*if \(!createDialog\.open\) createDialog\.showModal\(\)/);
 });
 
 test('HTML includes the accessible OpenTTD server list and native modal', () => {

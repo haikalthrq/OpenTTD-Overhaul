@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="dark">
     <meta name="theme-color" content="#1d2b30">
     <title>Multiplayer — OpenTTD Overhaul (JGRPP 0.74.0)</title>
@@ -25,7 +25,7 @@
         <section class="mp-left" aria-label="Multiplayer server list">
           <div class="mp-filter-bar">
             <label for="server-filter-input">Filter:</label>
-            <input id="server-filter-input" type="search" placeholder="Filter servers by name or preset..." autocomplete="off">
+            <input id="server-filter-input" type="search" placeholder="Filter..." autocomplete="off">
             <div class="filter-group" role="group" aria-label="Server filter">
               <button type="button" class="filter-button is-selected" data-filter="all" aria-pressed="true">All</button>
               <button type="button" class="filter-button" data-filter="public" aria-pressed="false">Public</button>
@@ -190,6 +190,7 @@
               <select id="room-map-size-select" name="map_size" required data-error="room-map-size-error" aria-invalid="false">
                 <option value="256">256x256</option><option value="512">512x512</option><option value="1024">1024x1024</option>
               </select>
+              <p id="mobile-map-warning" class="field-hint mobile-map-warning" hidden>Large 1024×1024 maps may reload on iOS/mobile browsers due to memory limits; 256×256 or 512×512 is recommended on phones.</p>
               <p id="room-map-size-error" class="field-error" hidden>Select a map size.</p>
             </div>
             <div class="field-group">

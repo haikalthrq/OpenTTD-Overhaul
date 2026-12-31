@@ -3566,7 +3566,12 @@ Module.preRun.push(function() {
         enableOpenSFX: enableOpenSFX,
     };
 
-    var openmsx = { enabled: true, volume: 64, currentFilename: '', currentSongName: '', trackMap: Object.create(null), missingCurrentTrack: false, audioEl: typeof Audio === 'function' ? new Audio() : null, autoplayPending: false, openmsxActivated: false };
+    var openmsx = { enabled: true, volume: 64, loop: false, loading: false, ended: false, currentFilename: '', currentSongName: '', trackMap: Object.create(null), missingCurrentTrack: false, audioEl: typeof Audio === 'function' ? new Audio() : null, autoplayPending: false, openmsxActivated: false, playGeneration: 0, consecutiveErrors: 0 };
+    if (openmsx.audioEl && typeof openmsx.audioEl.addEventListener === 'function') {
+        openmsx.audioEl.addEventListener('playing', function() { if (!openmsx.currentFilename) return; openmsx.loading = false; openmsx.ended = false; openmsx.autoplayPending = false; openmsx.consecutiveErrors = 0; });
+        openmsx.audioEl.addEventListener('ended', function() { if (!openmsx.currentFilename) return; if (!openmsx.loop) { openmsx.ended = true; openmsx.loading = false; } });
+        openmsx.audioEl.addEventListener('error', function() { if (!openmsx.currentFilename) return; openmsx.loading = false; openmsx.consecutiveErrors += 1; if (openmsx.consecutiveErrors >= 3) { openmsx.loading = false; openmsx.ended = false; openmsx.missingCurrentTrack = true; } else if (!openmsx.loop) openmsx.ended = true; });
+    }
     try { openmsx.enabled = localStorage.getItem('openttd.music.enabled') !== '0'; var savedVolume = Number(localStorage.getItem('openttd.music.volume')); if (Number.isFinite(savedVolume)) openmsx.volume = Math.max(0, Math.min(127, savedVolume)); } catch (_e) {}
     function extractUstarToFs(fsObj, bytes, targetRoot) {
         var data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), off = 0, count = 0, total = 0;
@@ -3589,10 +3594,11 @@ Module.preRun.push(function() {
         }
         return count;
     }
-    function musicPlaying() { return Boolean(openmsx.currentFilename) && (!openmsx.enabled || openmsx.autoplayPending || openmsx.missingCurrentTrack || Boolean(openmsx.audioEl && !openmsx.audioEl.paused && !openmsx.audioEl.ended && openmsx.audioEl.src)); }
+    function musicPlaying() { if (!openmsx.currentFilename || openmsx.ended) return false; if (!openmsx.enabled || openmsx.autoplayPending || openmsx.missingCurrentTrack || openmsx.loading) return true; return Boolean(openmsx.audioEl && !openmsx.audioEl.paused && !openmsx.audioEl.ended && openmsx.audioEl.src); }
     function syncMusicVolume() { if (typeof Module !== 'undefined' && Module && typeof Module._em_openttd_set_music_volume === 'function') { try { Module._em_openttd_set_music_volume(openmsx.volume); } catch (_e) {} } }
-    function musicStatus() { var raw = callBridge('em_openttd_get_music_status_json', 'string', [], []), cpp = {}; try { if (typeof raw === 'string') cpp = JSON.parse(raw); } catch (_e) {} return Object.assign({}, cpp, { enabled: openmsx.enabled, playing: musicPlaying(), autoplayPending: openmsx.autoplayPending, currentFilename: openmsx.currentFilename, currentSongName: openmsx.currentSongName, volume: openmsx.volume, openmsxActivated: openmsx.openmsxActivated }); }
+    function musicStatus() { var raw = callBridge('em_openttd_get_music_status_json', 'string', [], []), cpp = {}; try { if (typeof raw === 'string') cpp = JSON.parse(raw); } catch (_e) {} return Object.assign({}, cpp, { enabled: openmsx.enabled, playing: musicPlaying(), autoplayPending: openmsx.autoplayPending, currentFilename: openmsx.currentFilename, currentSongName: openmsx.currentSongName, volume: openmsx.volume, openmsxActivated: openmsx.openmsxActivated, loop: openmsx.loop, loading: openmsx.loading, ended: openmsx.ended }); }
     async function enableOpenMSX(options) {
+        openmsx.consecutiveErrors = 0;
         try {
             var entry = options && options.manifest && options.manifest.optional_assets && options.manifest.optional_assets.openmsx;
             if (!entry || entry.id !== 'openmsx-0.4.2' || entry.path !== 'baseset/openmsx-0.4.2.tar' || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !/^[a-f0-9]{64}$/i.test(String(entry.sha256 || '')) || !entry.tracks || typeof entry.tracks !== 'object') throw new Error('OpenMSX manifest entry is invalid.');
@@ -3607,25 +3613,97 @@ Module.preRun.push(function() {
             return { ok: true, status: musicStatus(), trackCount: Object.keys(tracks).length };
         } catch (err) { return { ok: false, message: err && err.message || 'OpenMSX could not be enabled.' }; }
     }
-    function playSong(filename, songName) { var base = String(filename || '').toLowerCase().split(/[\\/]/).pop(), track = openmsx.trackMap[base]; if (!filename) return false; openmsx.currentFilename = filename; openmsx.currentSongName = songName || base; openmsx.missingCurrentTrack = !track; if (!track || !openmsx.enabled || !openmsx.audioEl) return true; openmsx.audioEl.src = new URL('./' + track.path, resolveAssetBaseUrl()).href; openmsx.audioEl.volume = openmsx.volume / 127; Promise.resolve().then(function() { return openmsx.audioEl.play(); }).then(function() { openmsx.autoplayPending = false; }, function() { openmsx.autoplayPending = true; }); return true; }
-    function setMusicEnabled(flag) { openmsx.enabled = Boolean(flag); try { localStorage.setItem('openttd.music.enabled', openmsx.enabled ? '1' : '0'); } catch (_e) {} if (!openmsx.enabled) { if (openmsx.audioEl) openmsx.audioEl.pause(); } else if (openmsx.currentFilename) playSong(openmsx.currentFilename, openmsx.currentSongName); return openmsx.enabled; }
+    function playSong(filename, songName, loop) { openmsx.playGeneration += 1; var gen = openmsx.playGeneration; var base = String(filename || '').toLowerCase().split(/[\\/]/).pop(), track = openmsx.trackMap[base]; if (!filename) return false; openmsx.currentFilename = filename; openmsx.currentSongName = songName || base; openmsx.loop = Boolean(loop); openmsx.ended = false; openmsx.missingCurrentTrack = !track; if (!track || !openmsx.enabled || !openmsx.audioEl) { openmsx.loading = false; return true; } openmsx.loading = true; openmsx.audioEl.loop = openmsx.loop; openmsx.audioEl.src = new URL('./' + track.path, resolveAssetBaseUrl()).href; openmsx.audioEl.volume = openmsx.volume / 127; try { var playPromise = openmsx.audioEl.play(); Promise.resolve(playPromise).then(function() { if (gen !== openmsx.playGeneration) return; openmsx.loading = false; openmsx.autoplayPending = false; openmsx.consecutiveErrors = 0; }, function() { if (gen !== openmsx.playGeneration) return; openmsx.loading = false; openmsx.autoplayPending = true; }); } catch (_e) { if (gen === openmsx.playGeneration) { openmsx.loading = false; openmsx.autoplayPending = true; } } return true; }
+    function setMusicEnabled(flag) { openmsx.enabled = Boolean(flag); if (openmsx.enabled) openmsx.consecutiveErrors = 0; try { localStorage.setItem('openttd.music.enabled', openmsx.enabled ? '1' : '0'); } catch (_e) {} if (!openmsx.enabled) { if (openmsx.audioEl) openmsx.audioEl.pause(); } else if (openmsx.currentFilename) playSong(openmsx.currentFilename, openmsx.currentSongName, openmsx.loop); return openmsx.enabled; }
     syncMusicVolume();
-    window.openttdMusic = { enableOpenMSX: enableOpenMSX, playSong: playSong, stopSong: function() { if (openmsx.audioEl) { openmsx.audioEl.pause(); openmsx.audioEl.currentTime = 0; } openmsx.currentFilename = ''; openmsx.currentSongName = ''; openmsx.missingCurrentTrack = false; openmsx.autoplayPending = false; }, isSongPlaying: musicPlaying, setVolume: function(vol) { openmsx.volume = Math.max(0, Math.min(127, Number(vol) || 0)); if (openmsx.audioEl) openmsx.audioEl.volume = openmsx.volume / 127; syncMusicVolume(); try { localStorage.setItem('openttd.music.volume', String(openmsx.volume)); } catch (_e) {} return openmsx.volume; }, setEnabled: setMusicEnabled, getStatus: musicStatus };
-    if (typeof window.addEventListener === 'function') ['pointerdown', 'keydown'].forEach(function(type) { window.addEventListener(type, function() { if (openmsx.autoplayPending && openmsx.enabled && openmsx.audioEl) Promise.resolve(openmsx.audioEl.play()).then(function() { openmsx.autoplayPending = false; }, function() {}); }); });
+    window.openttdMusic = { enableOpenMSX: enableOpenMSX, playSong: playSong, stopSong: function() { openmsx.playGeneration += 1; var gen = openmsx.playGeneration; if (openmsx.audioEl) { openmsx.audioEl.pause(); openmsx.audioEl.currentTime = 0; openmsx.audioEl.loop = false; } openmsx.loop = false; openmsx.loading = false; openmsx.ended = false; openmsx.currentFilename = ''; openmsx.currentSongName = ''; openmsx.missingCurrentTrack = false; openmsx.autoplayPending = false; }, isSongPlaying: musicPlaying, setVolume: function(vol) { openmsx.volume = Math.max(0, Math.min(127, Number(vol) || 0)); if (openmsx.audioEl) openmsx.audioEl.volume = openmsx.volume / 127; syncMusicVolume(); try { localStorage.setItem('openttd.music.volume', String(openmsx.volume)); } catch (_e) {} return openmsx.volume; }, setEnabled: setMusicEnabled, getStatus: musicStatus };
 
     function resumeForSavedPreference() {
         try {
-            if (window.localStorage.getItem('openttd.audio.enabled') !== '1') return;
+            if (window.localStorage.getItem('openttd.audio.enabled') === '0') return;
             var ctx = getContext();
-            if (ctx && ctx.state === 'suspended') resumeContext();
+            if (ctx && ctx.state === 'suspended') { try { var resumePromise = ctx.resume(); if (resumePromise && typeof resumePromise.catch === 'function') resumePromise.catch(function() {}); } catch (_resumeErr) {} }
         } catch (_err) {
             /* Storage may be blocked; a user gesture still resumes audio through the button. */
         }
     }
     if (typeof window.addEventListener === 'function') {
-        window.addEventListener('pointerdown', resumeForSavedPreference, { passive: true });
-        window.addEventListener('keydown', resumeForSavedPreference, { passive: true });
+        ['pointerdown', 'touchstart', 'touchend', 'mousedown', 'click', 'keydown'].forEach(function(type) {
+            window.addEventListener(type, function() {
+                resumeForSavedPreference();
+                if (openmsx.autoplayPending && openmsx.enabled && openmsx.audioEl) {
+                    try { var playPromise = openmsx.audioEl.play(); Promise.resolve(playPromise).then(function() { openmsx.autoplayPending = false; }, function() {}); } catch (_e) {}
+                }
+            }, { capture: true, passive: true });
+        });
     }
+
+    (function installMobileBridge() {
+        var touchMode = (typeof window !== 'undefined' && (('ontouchstart' in window) || (navigator && navigator.maxTouchPoints > 0) || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches))) ? 'pan' : 'build';
+        var textInputActive = false, textFocusListeners = [], installedCanvases = typeof WeakMap === 'function' ? new WeakMap() : [];
+        function isTouchDevice() { return Boolean(typeof window !== 'undefined' && (('ontouchstart' in window) || (navigator && navigator.maxTouchPoints > 0) || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches))); }
+        function canvasHas(canvas) { if (installedCanvases instanceof Array) return installedCanvases.some(function(entry) { return entry.canvas === canvas; }); return installedCanvases.has(canvas); }
+        function canvasSet(canvas, value) { if (installedCanvases instanceof Array) installedCanvases.push({ canvas: canvas, uninstall: value }); else installedCanvases.set(canvas, value); }
+        function makeMouse(type, x, y, button, buttons) {
+            var ev;
+            try { ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: button, buttons: buttons }); }
+            catch (_e) { ev = document.createEvent('MouseEvent'); ev.initMouseEvent(type, true, true, window, 1, 0, 0, x, y, false, false, false, false, button, null); }
+            return ev;
+        }
+        function installCanvasTouchBridge(canvas) {
+            if (!canvas || typeof canvas.addEventListener !== 'function' || canvasHas(canvas)) return function() {};
+            var longPressTimer = null, startX = 0, startY = 0, lastX = 0, lastY = 0, panning = false, longPressed = false, buildDragging = false, buildPending = false, lastDist = 0, pinchActive = false, activeTouch = false, heldButton = null;
+            function getTouches(e) { return e.targetTouches || e.touches; }
+            function emitMouse(type, x, y, button, buttons) { canvas.dispatchEvent(makeMouse(type, x, y, button, buttons)); }
+            function moveAndPress(x, y, button, buttons) { emitMouse('mousemove', x, y, 0, 0); emitMouse('mousedown', x, y, button, buttons); }
+            function releaseHeld() { if (heldButton !== null) { emitMouse('mouseup', lastX, lastY, heldButton, 0); heldButton = null; } }
+            function cancelPending() { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } releaseHeld(); panning = false; buildDragging = false; buildPending = false; longPressed = false; }
+            function start(e) {
+                var touches = getTouches(e);
+                if (touches && touches.length >= 2) { cancelPending(); pinchActive = true; var a = touches[0], b = touches[1]; lastDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); e.preventDefault(); return; }
+                if (pinchActive) { e.preventDefault(); return; }
+                if (!touches || touches.length !== 1) return;
+                var t = touches[0]; startX = lastX = t.clientX; startY = lastY = t.clientY; panning = false; longPressed = false; buildDragging = false; activeTouch = true;
+                if (touchMode === 'build') { buildPending = true; }
+                else { longPressTimer = setTimeout(function() { longPressTimer = null; if (!panning && !pinchActive && Math.hypot(lastX - startX, lastY - startY) < 10) { moveAndPress(startX, startY, 2, 2); emitMouse('mouseup', startX, startY, 2, 0); longPressed = true; } }, 450); }
+            }
+            function move(e) {
+                var touches = getTouches(e);
+                if (touches && touches.length === 2) { pinchActive = true; var a = touches[0], b = touches[1], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2; if (lastDist && Math.abs(d - lastDist) >= 18) { canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: midX, clientY: midY, deltaY: d > lastDist ? -120 : 120 })); lastDist = d; } e.preventDefault(); return; }
+                if (pinchActive) { e.preventDefault(); return; }
+                if (!touches || touches.length !== 1) return;
+                var t = touches[0], dx = t.clientX - startX, dy = t.clientY - startY; lastX = t.clientX; lastY = t.clientY;
+                if (touchMode === 'build') { if (buildPending && Math.hypot(dx, dy) > 6) { buildPending = false; buildDragging = true; moveAndPress(startX, startY, 0, 1); heldButton = 0; } if (buildDragging) emitMouse('mousemove', lastX, lastY, 0, 1); e.preventDefault(); return; }
+                if (!panning && !longPressed && Math.hypot(dx, dy) > 10) { if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; } panning = true; moveAndPress(startX, startY, 2, 2); heldButton = 2; }
+                if (panning) emitMouse('mousemove', lastX, lastY, 2, 2); e.preventDefault();
+            }
+            function end(e) {
+                var touches = getTouches(e);
+                if (e.changedTouches && e.changedTouches.length) { lastX = e.changedTouches[0].clientX; lastY = e.changedTouches[0].clientY; }
+                if (longPressTimer !== null) { clearTimeout(longPressTimer); longPressTimer = null; }
+                if (pinchActive) { if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; activeTouch = false; } e.preventDefault(); return; }
+                if (heldButton !== null) { releaseHeld(); panning = false; buildDragging = false; buildPending = false; activeTouch = false; e.preventDefault(); return; }
+                if (!longPressed && (buildPending || (!panning && activeTouch)) && (!touches || touches.length === 0)) { buildPending = false; activeTouch = false; moveAndPress(lastX, lastY, 0, 1); emitMouse('mouseup', lastX, lastY, 0, 0); e.preventDefault(); }
+                longPressed = false;
+            }
+            function cancel(e) { var touches = getTouches(e); cancelPending(); if (!touches || touches.length === 0) { pinchActive = false; lastDist = 0; } activeTouch = false; e.preventDefault(); }
+            canvas.addEventListener('touchstart', start, { passive: false }); canvas.addEventListener('touchmove', move, { passive: false }); canvas.addEventListener('touchend', end, { passive: false }); canvas.addEventListener('touchcancel', cancel, { passive: false });
+            var uninstall = function() { cancelPending(); canvas.removeEventListener('touchstart', start); canvas.removeEventListener('touchmove', move); canvas.removeEventListener('touchend', end); canvas.removeEventListener('touchcancel', cancel); if (installedCanvases instanceof Array) installedCanvases = installedCanvases.filter(function(entry) { return entry.canvas !== canvas; }); else installedCanvases.delete(canvas); };
+            canvasSet(canvas, uninstall); return uninstall;
+        }
+        window.openttdMobile = {
+            isTouchDevice: isTouchDevice,
+            onTextInputFocus: function(active) { textInputActive = Boolean(active); textFocusListeners.slice().forEach(function(fn) { try { fn(textInputActive); } catch (_e) {} }); },
+            onTextFocusChange: function(fn) { if (typeof fn !== 'function') return function() {}; textFocusListeners.push(fn); return function() { var i = textFocusListeners.indexOf(fn); if (i >= 0) textFocusListeners.splice(i, 1); }; },
+            sendTextInput: function(text) { var value = String(text); if (typeof TextEncoder === 'function') new TextEncoder().encode(value); return callBridge('em_openttd_send_text_input', 'number', ['string'], [value]); },
+            sendKey: function(action) { return callBridge('em_openttd_send_key', 'number', ['number'], [action]); },
+            setGuiScale: function(scale) { return callBridge('em_openttd_set_gui_scale', 'number', ['number'], [scale]); },
+            getTouchMode: function() { return touchMode; },
+            setTouchMode: function(mode) { if (mode === 'pan' || mode === 'build') touchMode = mode; return touchMode; },
+            installCanvasTouchBridge: installCanvasTouchBridge,
+            isTextInputActive: function() { return textInputActive; }
+        };
+    })();
 })();
 
 (function() {

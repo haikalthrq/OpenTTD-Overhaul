@@ -33,9 +33,9 @@ void MusicDriver_Emscripten::PlaySong(const MusicSongInfo &song)
 	this->playing = true;
 	EM_ASM({
 		if (typeof window !== 'undefined' && window.openttdMusic && typeof window.openttdMusic.playSong === 'function') {
-			window.openttdMusic.playSong(UTF8ToString($0), UTF8ToString($1));
+			window.openttdMusic.playSong(UTF8ToString($0), UTF8ToString($1), $2 !== 0);
 		}
-	}, song.filename.c_str(), song.songname.c_str());
+	}, song.filename.c_str(), song.songname.c_str(), song.loop ? 1 : 0);
 }
 
 void MusicDriver_Emscripten::StopSong()

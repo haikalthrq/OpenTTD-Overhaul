@@ -155,14 +155,14 @@
         var pref = null;
         try { pref = localStorage.getItem('openttd.audio.enabled'); } catch (_err) {}
         if (!button) return;
-        if (pref !== '1') {
+        if (pref === '0') {
             setSoundButton(button, 'off');
             if (!api || typeof api.getStatus !== 'function' || typeof api.setMuted !== 'function') return;
             var startedAt = Date.now();
             var attempts = 0;
             var muteWhenReady = function() {
                 var enabled = false;
-                try { enabled = localStorage.getItem('openttd.audio.enabled') === '1'; } catch (_err) {}
+                try { enabled = localStorage.getItem('openttd.audio.enabled') !== '0'; } catch (_err) {}
                 if (enabled || button.getAttribute('aria-pressed') === 'true' || button.getAttribute('aria-busy') === 'true') return;
                 var current = null;
                 try { current = api.getStatus(); } catch (_err) {}
@@ -190,13 +190,21 @@
             return;
         }
         setSoundButton(button, 'loading');
+        button.setAttribute('aria-busy', 'true');
         getBuildManifest().then(function(manifest) {
             return api.enableOpenSFX({ manifest: manifest });
         }).then(function(result) {
-            if (result && result.ok) setSoundButton(button, 'on');
+            var stillEnabled = false;
+            try { stillEnabled = localStorage.getItem('openttd.audio.enabled') !== '0'; } catch (_err) { stillEnabled = true; }
+            if (!stillEnabled) {
+                if (api && typeof api.setMuted === 'function') Promise.resolve(api.setMuted(true)).catch(function() {});
+                setSoundButton(button, 'off');
+            } else if (result && result.ok) setSoundButton(button, 'on');
             else setSoundButton(button, 'unavailable', result && result.message ? result.message : 'OpenSFX is unavailable.');
         }).catch(function(err) {
-            setSoundButton(button, 'unavailable', err && err.message ? err.message : 'OpenSFX is unavailable.');
+            if (button.getAttribute('aria-pressed') !== 'true') setSoundButton(button, 'unavailable', err && err.message ? err.message : 'OpenSFX is unavailable.');
+        }).finally(function() {
+            button.removeAttribute('aria-busy');
         });
     }
 
@@ -247,6 +255,13 @@
         var soundButton = getEl('btn-sound');
         if (soundButton && typeof soundButton.addEventListener === 'function') {
             soundButton.addEventListener('click', function() {
+                if (soundButton.getAttribute('aria-busy') === 'true' && soundButton.textContent === 'Sound: Loading…') {
+                    saveAudioPreference(false);
+                    var loadingApi = typeof window !== 'undefined' && window ? window.openttdAudio : null;
+                    if (loadingApi && typeof loadingApi.setMuted === 'function') Promise.resolve(loadingApi.setMuted(true)).catch(function() {});
+                    setSoundButton(soundButton, 'off');
+                    return;
+                }
                 var pressed = soundButton.getAttribute('aria-pressed') === 'true';
                 var api = typeof window !== 'undefined' && window ? window.openttdAudio : null;
                 if (pressed) {
@@ -284,25 +299,77 @@
 
         var fullscreenButton = getEl('btn-fullscreen');
         if (fullscreenButton && typeof fullscreenButton.addEventListener === 'function') {
-            if (typeof document.fullscreenEnabled === 'boolean' && !document.fullscreenEnabled) {
+            var docFsEnabled = document.fullscreenEnabled === true || document.webkitFullscreenEnabled === true;
+            var targetEl = document.documentElement || document.body;
+            var hasRequestFs = Boolean(targetEl && (typeof targetEl.requestFullscreen === 'function' || typeof targetEl.webkitRequestFullscreen === 'function'));
+            var fsSupported = Boolean(docFsEnabled && hasRequestFs);
+            if (!fsSupported) {
                 fullscreenButton.hidden = true;
                 fullscreenButton.disabled = true;
             } else {
                 var syncFullscreenButton = function() {
-                    var active = Boolean(document.fullscreenElement);
+                    var active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
                     fullscreenButton.textContent = active ? 'Exit full' : 'Fullscreen';
                     fullscreenButton.setAttribute('aria-pressed', active ? 'true' : 'false');
                 };
                 fullscreenButton.addEventListener('click', function() {
-                    var work = document.fullscreenElement
-                        ? (typeof document.exitFullscreen === 'function' ? document.exitFullscreen() : null)
+                    var active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+                    var work = active
+                        ? (typeof document.exitFullscreen === 'function' ? document.exitFullscreen() : (typeof document.webkitExitFullscreen === 'function' ? document.webkitExitFullscreen() : null))
                         : (document.documentElement && typeof document.documentElement.requestFullscreen === 'function'
-                            ? document.documentElement.requestFullscreen() : null);
+                            ? document.documentElement.requestFullscreen() : (document.documentElement && typeof document.documentElement.webkitRequestFullscreen === 'function' ? document.documentElement.webkitRequestFullscreen() : null));
                     Promise.resolve(work).catch(function() {});
                 });
                 if (typeof document.addEventListener === 'function') document.addEventListener('fullscreenchange', syncFullscreenButton);
+                if (typeof document.addEventListener === 'function') document.addEventListener('webkitfullscreenchange', syncFullscreenButton);
                 syncFullscreenButton();
             }
+        }
+    }
+
+    var mobileControlsBound = false;
+    function bindMobileControls() {
+        if (mobileControlsBound) return;
+        var mobile = typeof window !== 'undefined' && window ? window.openttdMobile : null;
+        if (!mobile || typeof mobile.isTouchDevice !== 'function' || !mobile.isTouchDevice()) return;
+        mobileControlsBound = true;
+        var canvas = getEl('canvas');
+        if (typeof mobile.installCanvasTouchBridge === 'function') mobile.installCanvasTouchBridge(canvas);
+        var modeButton = getEl('btn-touch-mode');
+        var keyboardButton = getEl('btn-mobile-kbd');
+        var input = getEl('mobile-kbd-input');
+        if (modeButton) {
+            modeButton.hidden = false;
+            modeButton.setAttribute('aria-pressed', 'false');
+            modeButton.addEventListener('click', function() {
+                var build = modeButton.textContent !== 'Build';
+                modeButton.textContent = build ? 'Build' : 'Pan';
+                modeButton.setAttribute('aria-pressed', build ? 'true' : 'false');
+                if (typeof mobile.setTouchMode === 'function') mobile.setTouchMode(build ? 'build' : 'pan');
+            });
+        }
+        if (keyboardButton) keyboardButton.hidden = false;
+        if (keyboardButton && input) keyboardButton.addEventListener('click', function() { input.blur(); input.focus(); });
+        if (typeof mobile.onTextFocusChange === 'function' && input) mobile.onTextFocusChange(function(active) { if (active) input.focus(); else input.blur(); });
+        if (input) {
+            var forwardText = function(event) {
+                if (event && event.isComposing) return;
+                if (input.value && typeof mobile.sendTextInput === 'function') mobile.sendTextInput(input.value);
+                input.value = '';
+            };
+            input.addEventListener('input', forwardText);
+            input.addEventListener('compositionend', forwardText);
+            input.addEventListener('keydown', function(event) {
+                if (event.isComposing) return;
+                if (typeof mobile.sendKey !== 'function') return;
+                if (event.key === 'Backspace' || event.key === 'Enter' || event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (event.key === 'Backspace') mobile.sendKey(1);
+                    else if (event.key === 'Enter') { mobile.sendKey(2); input.blur(); }
+                    else { mobile.sendKey(3); input.blur(); }
+                }
+            });
         }
     }
 
@@ -2508,6 +2575,7 @@
     }
 
     var openmsxActivationStarted = false;
+    var mobileGuiScaleApplied = false;
     function activateOpenMSX() {
         if (openmsxActivationStarted) return;
         var button = getEl('btn-music');
@@ -2572,6 +2640,18 @@
             if (prevRuntimeHook) prevRuntimeHook.apply(this, arguments);
             reflectAudioPreference();
             activateOpenMSX();
+            bindMobileControls();
+            var mobile = typeof window !== 'undefined' && window ? window.openttdMobile : null;
+            if (mobile && typeof mobile.isTouchDevice === 'function' && mobile.isTouchDevice() && !mobileGuiScaleApplied && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 640 && typeof mobile.setGuiScale === 'function') {
+                var scaleAttempts = 0;
+                var applyMobileScale = function() {
+                    if (mobileGuiScaleApplied || scaleAttempts >= 20) return;
+                    scaleAttempts += 1;
+                    if (mobile.setGuiScale(-150) > 0) mobileGuiScaleApplied = true;
+                    else if (scaleAttempts < 20) setTimeout(applyMobileScale, 250);
+                };
+                setTimeout(applyMobileScale, 250);
+            }
             syncCanvasCursorState(false);
         };
     }
@@ -3131,6 +3211,7 @@
         bindCorrespondingSource();
         bindLobbyOverlay();
         bindMusicButton();
+        bindMobileControls();
         installModuleHooks();
         bindEvents();
         registerServiceWorker();

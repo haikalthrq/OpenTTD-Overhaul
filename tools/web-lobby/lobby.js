@@ -1,6 +1,10 @@
 const SESSION_STORAGE_KEY = 'openttd.lobby.session';
 const INVITE_STORAGE_KEY = 'openttd.lobby.invite';
 const HANDOFF_STORAGE_KEY = 'openttd.lobby.handoff';
+const isMobileViewport = () => Boolean((typeof window !== 'undefined' && ((window.matchMedia?.('(pointer: coarse)')?.matches) || (window.innerWidth > 0 && window.innerWidth <= 720))));
+export function shouldShowMobileMapWarning(mapSize, mobileViewport) {
+  return Boolean(mobileViewport) && Number(mapSize) >= 1024;
+}
 const isEmbedded = typeof window !== 'undefined' && typeof location !== 'undefined' && new URLSearchParams(location.search).get('embed') === '1' && window.parent && window.parent !== window;
 if (isEmbedded && typeof document !== 'undefined') {
   document.documentElement.classList.add('embed-mode');
@@ -112,6 +116,8 @@ function initLobby() {
   const manualInviteToggle = byId('btn-toggle-manual-invite');
   const createdInviteCallout = byId('created-invite-callout');
   const presetSelect = byId('room-preset-select');
+  const mapSizeSelect = byId('room-map-size-select');
+  const mobileMapWarning = byId('mobile-map-warning');
   const presetPreview = byId('preset-preview-box');
   if (isEmbedded) {
     document.body.classList.add('embed-mode');
@@ -147,6 +153,10 @@ function initLobby() {
   let queuedSelectRoomId = null;
   let invitePointerStartedOutside = false;
   let dirtyControls = new WeakSet();
+
+  const updateMobileMapWarning = () => { mobileMapWarning.hidden = !shouldShowMobileMapWarning(mapSizeSelect.value, isMobileViewport()); };
+  mapSizeSelect.addEventListener('change', updateMobileMapWarning);
+  updateMobileMapWarning();
 
   const announce = (message) => { announcer.textContent = message || ''; };
   const showFeedback = (message, tone = 'info') => {
@@ -794,6 +804,7 @@ function initLobby() {
     pendingIdempotencyKey = null;
     formError.hidden = true;
     resetControlValidation();
+    updateMobileMapWarning();
     if (!createDialog.open) createDialog.showModal();
   }
   byId('btn-open-create-room').addEventListener('click', openCreateRoomDialog);

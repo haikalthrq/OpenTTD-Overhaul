@@ -87,6 +87,9 @@ class MockElement {
     focus() {
         this.focused = true;
     }
+    blur() {
+        this.focused = false;
+    }
     click() {
         this.clicked = true;
     }
@@ -109,6 +112,12 @@ function loadWebShell({
     pathname = '/builds/test/openttd.html',
     fetchImpl = undefined,
     setTimeoutImpl = undefined,
+    fullscreenEnabled = true,
+    hasRequestFullscreen = true,
+    webkitFullscreen = false,
+    mobileApi = null,
+    innerWidth = 1024,
+    innerHeight = 768,
 } = {}) {
     const elements = new Map();
     const register = (tag, id) => {
@@ -132,6 +141,9 @@ function loadWebShell({
         ['button', 'btn-sound'],
         ['button', 'btn-fullscreen'],
         ['button', 'btn-music'],
+        ['button', 'btn-touch-mode'],
+        ['button', 'btn-mobile-kbd'],
+        ['input', 'mobile-kbd-input'],
         ['dialog', 'lobby-overlay-dialog'],
         ['iframe', 'lobby-overlay-frame'],
         ['button', 'btn-close-lobby-overlay'],
@@ -217,8 +229,8 @@ function loadWebShell({
         ['a', 'source-code-link'],
     ];
     for (const [tag, id] of ids) register(tag, id);
-    elements.get('btn-sound').textContent = 'Sound: Off';
-    elements.get('btn-sound').setAttribute('aria-pressed', 'false');
+    elements.get('btn-sound').textContent = 'Sound: On';
+    elements.get('btn-sound').setAttribute('aria-pressed', 'true');
     elements.get('btn-fullscreen').textContent = 'Fullscreen';
     elements.get('btn-fullscreen').setAttribute('aria-pressed', 'false');
     elements.get('lobby-overlay-frame').contentWindow = {};
@@ -234,8 +246,10 @@ function loadWebShell({
     const document = {
         body,
         activeElement: null,
-        fullscreenEnabled: true,
+        fullscreenEnabled,
         fullscreenElement: null,
+        webkitFullscreenEnabled: webkitFullscreen,
+        webkitFullscreenElement: null,
         getElementById: (id) => elements.get(id) || null,
         querySelectorAll: (selector) => selector === 'dialog[open]'
             ? [...elements.values()].filter((el) => el.tagName === 'DIALOG' && el.open) : [],
@@ -253,18 +267,33 @@ function loadWebShell({
             return el;
         },
     };
-    document.documentElement = {
-        requestFullscreen: () => {
+    document.documentElement = {};
+    if (hasRequestFullscreen) document.documentElement.requestFullscreen = () => {
             document.fullscreenElement = document.documentElement;
             document.dispatch('fullscreenchange');
             return Promise.resolve();
-        },
-    };
+        };
+    document.body.requestFullscreen = document.documentElement.requestFullscreen;
     document.exitFullscreen = () => {
         document.fullscreenElement = null;
         document.dispatch('fullscreenchange');
         return Promise.resolve();
     };
+    if (webkitFullscreen) {
+        document.fullscreenEnabled = false;
+        document.exitFullscreen = undefined;
+        document.documentElement.requestFullscreen = undefined;
+        document.documentElement.webkitRequestFullscreen = () => {
+            document.webkitFullscreenElement = document.documentElement;
+            document.dispatch('webkitfullscreenchange');
+            return Promise.resolve();
+        };
+        document.webkitExitFullscreen = () => {
+            document.webkitFullscreenElement = null;
+            document.dispatch('webkitfullscreenchange');
+            return Promise.resolve();
+        };
+    }
     if (hasAriaNotify) {
         document.ariaNotify = (msg) => notifications.push(msg);
     }
@@ -301,6 +330,8 @@ function loadWebShell({
     }
 
     const sandbox = {
+        innerWidth,
+        innerHeight,
         Module,
         document,
         navigator,
@@ -351,6 +382,7 @@ function loadWebShell({
         },
         console: { log() {}, warn() {}, error() {} },
     };
+    if (mobileApi) sandbox.openttdMobile = mobileApi;
     if (storageApi) sandbox.openttdStorage = storageApi;
     if (fetchImpl) {
         sandbox.fetch = fetchImpl;
@@ -436,7 +468,7 @@ function attachCompanyReserveApi(env, initialStatus) {
 
 describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () => {
     test('adds classic HUD sound/fullscreen controls and conditional canvas cursor rule', () => {
-        assert.match(SHELL_HTML_SOURCE, /<div id="web-hud">[\s\S]*id="btn-sound"[^>]*>Sound: Off<\/button>[\s\S]*id="btn-fullscreen"[^>]*>Fullscreen<\/button>/);
+        assert.match(SHELL_HTML_SOURCE, /<div id="web-hud">[\s\S]*id="btn-sound"[^>]*>Sound: On<\/button>[\s\S]*id="btn-fullscreen"[^>]*>Fullscreen<\/button>/);
         assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\.ottd-cursor-active\s*\{\s*cursor:\s*none !important;/);
         assert.match(SHELL_HTML_SOURCE, /#fcf880/);
         assert.match(SHELL_HTML_SOURCE, /#101010/);
@@ -446,12 +478,14 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
         let resolveEnable;
         const env = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({ optional_assets: { opensfx: {} } }) }) });
+        env.localStorage.setItem('openttd.audio.enabled', '0');
         const muted = [];
         env.window.openttdAudio = {
             enableOpenSFX: () => new Promise((resolve) => { resolveEnable = resolve; }),
             setMuted: async (value) => { muted.push(value); },
         };
         const button = env.get('btn-sound');
+        button.setAttribute('aria-pressed', 'false');
         button.dispatch('click');
         assert.equal(button.textContent, 'Sound: Loading…');
         await tick();
@@ -466,7 +500,9 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.equal(button.getAttribute('aria-pressed'), 'false');
 
         const unavailable = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({}) }) });
+        unavailable.localStorage.setItem('openttd.audio.enabled', '0');
         unavailable.window.openttdAudio = { enableOpenSFX: async () => ({ ok: false, message: 'Audio unavailable (OpenSFX not staged).' }) };
+        unavailable.get('btn-sound').setAttribute('aria-pressed', 'false');
         unavailable.get('btn-sound').dispatch('click');
         await tick();
         await tick();
@@ -474,10 +510,82 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.match(unavailable.get('btn-sound').title, /OpenSFX not staged/);
     });
 
+    test('defaults OpenSFX on when preference is unset and keeps saved Off muted', async () => {
+        const env = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({ optional_assets: { opensfx: {} } }) }) });
+        const enabled = [];
+        env.window.openttdAudio = { enableOpenSFX: async () => { enabled.push(true); return { ok: true }; } };
+        env.Module.onRuntimeInitialized();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(enabled, [true]);
+        assert.equal(env.get('btn-sound').textContent, 'Sound: On');
+        assert.equal(env.get('btn-sound').getAttribute('aria-pressed'), 'true');
+
+        const muted = [];
+        const off = loadWebShell();
+        off.localStorage.setItem('openttd.audio.enabled', '0');
+        off.window.openttdAudio = { getStatus: () => ({ driver: 'sdl', paused: false }), setMuted: async value => muted.push(value) };
+        off.Module.onRuntimeInitialized();
+        assert.equal(off.get('btn-sound').textContent, 'Sound: Off');
+        assert.deepEqual(muted, [true]);
+    });
+
+    test('hides fullscreen when iOS Safari has no fullscreen API', () => {
+        const env = loadWebShell({ fullscreenEnabled: false, hasRequestFullscreen: false });
+        assert.equal(env.get('btn-fullscreen').hidden, true);
+    });
+
+    test('supports webkit-only Safari fullscreen controls', () => {
+        const env = loadWebShell({ webkitFullscreen: true, hasRequestFullscreen: false });
+        const fullscreen = env.get('btn-fullscreen');
+        assert.equal(fullscreen.hidden, false);
+        fullscreen.dispatch('click');
+        assert.equal(fullscreen.textContent, 'Exit full');
+        fullscreen.dispatch('click');
+        assert.equal(fullscreen.textContent, 'Fullscreen');
+    });
+
+    test('binds mobile touch controls, keyboard input, and narrow-screen GUI scale', () => {
+        const text = [], keys = [], scales = [], bridge = [], modes = [];
+        let focusListener;
+        const env = loadWebShell({ innerWidth: 390, innerHeight: 844, mobileApi: {
+            isTouchDevice: () => true,
+            installCanvasTouchBridge: canvas => bridge.push(canvas.id),
+            onTextFocusChange: callback => { focusListener = callback; },
+            sendTextInput: value => text.push(value), sendKey: value => keys.push(value),
+            setGuiScale: value => { scales.push(value); return 1; }, setTouchMode: value => modes.push(value),
+        } });
+        assert.equal(env.get('btn-touch-mode').hidden, false);
+        assert.equal(env.get('btn-mobile-kbd').hidden, false);
+        assert.deepEqual(bridge, ['canvas']);
+        env.get('btn-touch-mode').dispatch('click');
+        assert.equal(env.get('btn-touch-mode').textContent, 'Build');
+        env.get('btn-touch-mode').dispatch('click');
+        assert.deepEqual(modes, ['build', 'pan']);
+        env.get('btn-mobile-kbd').dispatch('click');
+        assert.equal(env.get('mobile-kbd-input').focused, true);
+        focusListener(false);
+        assert.equal(env.get('mobile-kbd-input').focused, false);
+        const input = env.get('mobile-kbd-input');
+        input.value = 'abc'; input.dispatch('input');
+        let stopped = 0;
+        let prevented = 0;
+        input.dispatch('keydown', { key: 'Backspace', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        input.dispatch('keydown', { key: 'Enter', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        input.dispatch('keydown', { key: 'Escape', stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        input.dispatch('keydown', { key: 'Enter', isComposing: true, stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+        assert.deepEqual(text, ['abc']);
+        assert.deepEqual(keys, [1, 2, 3]);
+        assert.equal(stopped, 3);
+        assert.equal(prevented, 3);
+        env.Module.onRuntimeInitialized();
+        assert.deepEqual(scales, [-150]);
+    });
+
     test('keeps a saved Sound: Off preference muted after SDL audio starts', async () => {
         const env = loadWebShell();
         const muted = [];
         env.localStorage.setItem('openttd.audio.enabled', '0');
+        env.get('btn-sound').setAttribute('aria-pressed', 'false');
         env.window.openttdAudio = {
             getStatus: () => ({ driver: 'sdl', paused: false }),
             setMuted: async (value) => { muted.push(value); },
@@ -487,6 +595,26 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.deepEqual(muted, [true]);
         assert.equal(env.get('btn-sound').textContent, 'Sound: Off');
         assert.equal(env.get('btn-sound').getAttribute('aria-pressed'), 'false');
+    });
+
+    test('turning Sound Off cancels automatic OpenSFX loading and keeps audio muted', async () => {
+        let resolveEnable;
+        const env = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({}) }) });
+        const muted = [];
+        env.window.openttdAudio = {
+            enableOpenSFX: () => new Promise(resolve => { resolveEnable = resolve; }),
+            setMuted: async value => muted.push(value),
+        };
+        env.Module.onRuntimeInitialized();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(env.get('btn-sound').textContent, 'Sound: Loading…');
+        env.get('btn-sound').dispatch('click');
+        assert.equal(env.get('btn-sound').textContent, 'Sound: Off');
+        assert.equal(env.localStorage.getItem('openttd.audio.enabled'), '0');
+        resolveEnable({ ok: true });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(env.get('btn-sound').textContent, 'Sound: Off');
+        assert.deepEqual(muted, [true, true]);
     });
 
     test('aborts pending Sound: Off mute retries after Sound: On is selected', () => {
@@ -528,6 +656,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         } });
         env.window.openttdAudio = { enableOpenSFX: async () => ({ ok: true }) };
         const button = env.get('btn-sound');
+        button.setAttribute('aria-pressed', 'false');
         button.dispatch('click');
         await new Promise((resolve) => setTimeout(resolve, 0));
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -766,7 +895,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.match(SHELL_HTML_SOURCE, /<header id="browser-topbar">[\s\S]*id="filesystem"[\s\S]*id="save-hud"/);
         assert.match(SHELL_HTML_SOURCE, /#browser-topbar\s*\{[^}]*height:\s*30px;[^}]*position:\s*fixed;[^}]*top:\s*0;[^}]*z-index:\s*5/);
         assert.match(SHELL_HTML_SOURCE, /#save-hud\s*\{\s*align-items:\s*center;\s*background:\s*transparent;[^}]*position:\s*static/);
-        assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\s*\{[^}]*height:\s*calc\(100% - 30px\)[^}]*left:\s*0[^}]*top:\s*30px/);
+        assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\s*\{[^}]*height:\s*calc\(100% - var\(--hud-height\) - env\(safe-area-inset-top, 0px\)\)[^}]*left:\s*0[^}]*top:\s*calc\(var\(--hud-height\) \+ env\(safe-area-inset-top, 0px\)\)/);
         assert.match(SHELL_HTML_SOURCE, /onWarningFs:\s*function\(\)[\s\S]*filesystem-dismiss-btn[\s\S]*filesystemWarningTimer/);
         assert.doesNotMatch(SHELL_HTML_SOURCE, /\.innerHTML/);
         assert.doesNotMatch(WEB_SHELL_SOURCE, /\.innerHTML/);
@@ -1148,7 +1277,7 @@ describe('PWA manifest, shell.html metadata, CMake staging, and honest offline U
             assert.equal(fs.existsSync(path.join(REPO_ROOT, `media/openttd.${sz}.png`)), true);
         }
 
-        assert.match(SHELL_HTML_SOURCE, /<meta name="viewport" content="width=device-width, initial-scale=1">/);
+        assert.match(SHELL_HTML_SOURCE, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">/);
         assert.match(SHELL_HTML_SOURCE, /<meta name="theme-color" content="#25303b">/);
         assert.match(SHELL_HTML_SOURCE, /<link rel="manifest" href="manifest\.webmanifest">/);
         assert.match(SHELL_HTML_SOURCE, /<link rel="icon" type="image\/png" href="icons\/openttd-128\.png">/);

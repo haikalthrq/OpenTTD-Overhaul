@@ -514,6 +514,13 @@ void VideoDriver_SDL_Base::EditBoxGainedFocus()
 		this->edit_box_focused = true;
 	}
 	SetTextInputRect();
+#ifdef __EMSCRIPTEN__
+	EM_ASM({
+		if (typeof window !== 'undefined' && window.openttdMobile && typeof window.openttdMobile.onTextInputFocus === 'function') {
+			window.openttdMobile.onTextInputFocus(true);
+		}
+	});
+#endif
 }
 
 /**
@@ -533,6 +540,13 @@ void VideoDriver_SDL_Base::EditBoxLostFocus()
 	}
 	/* Clear any marked string from the current edit box. */
 	HandleTextInput({}, true);
+#ifdef __EMSCRIPTEN__
+	EM_ASM({
+		if (typeof window !== 'undefined' && window.openttdMobile && typeof window.openttdMobile.onTextInputFocus === 'function') {
+			window.openttdMobile.onTextInputFocus(false);
+		}
+	});
+#endif
 }
 
 std::vector<int> VideoDriver_SDL_Base::GetListOfMonitorRefreshRates()
@@ -919,6 +933,11 @@ static std::optional<std::string_view> InitializeSDL()
 
 #ifdef SDL_HINT_APP_NAME
 	SDL_SetHint(SDL_HINT_APP_NAME, "OpenTTD");
+#endif
+
+#ifdef __EMSCRIPTEN__
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+	SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
 #endif
 
 	if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) return SDL_GetError();

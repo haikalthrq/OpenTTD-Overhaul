@@ -361,6 +361,7 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 | **Total Beta Managed Desktop** | **Inti v1 (tanpa cloud solo & self-host)** | **31–72** |
 | **H. Cloud Save Terbatas** | 3 slot/akun, deteksi konflik revisi, kuota & pembersihan objek yatim | +4–10 |
 | **J. Title Screen Asli & Musik OpenMSX** | Root `/` langsung memuat Main Menu OpenTTD asli (`opntitle.dat`) dengan tombol *Multiplayer* membuka overlay Server List, plus driver musik Emscripten + OpenMSX 0.4.2 (GPLv2) on-demand streaming | +2–4 |
+| **K. Audio Original & Kompatibilitas Mobile (Android/iOS)** | Musik loop/auto-next/shuffle default, OpenSFX efek klik & suara `On` by default, unlock audio sinkron Safari/iOS, kontrol sentuh (pan, pinch-zoom, mode Build/Pan, long-press), keyboard virtual mobile, auto GUI-scale, & HUD/modal responsif | +3–6 |
 | **I. Jalur v2 (Opsional)** | Paket Self-Host (Docker + konektor keluar) / Dual-client eksternal | +8–20 |
 
 > **Gerbang Keputusan Utama:** Fase **A–B (7–17 hari kerja)** menentukan kelayakan seluruh investasi proyek. Jangan melompat ke Fase E atau H sebelum Fase B terverifikasi hijau.
@@ -370,6 +371,16 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 - **Title Screen Original di `/` + Overlay Multiplayer:** Root `/` menyajikan klien WASM OpenTTD dengan `<base href="/builds/<defaultBuildId>/">` sehingga pengunjung langsung melihat Main Menu OpenTTD asli (`opntitle.dat` hidup dengan kereta/kendaraan berjalan). Klik **Multiplayer** di menu C++ OpenTTD (`WID_SGI_PLAY_NETWORK`) membuka overlay jendela **Multiplayer Server List** (`/lobby?embed=1` via same-origin `<dialog>` + `X-Frame-Options: SAMEORIGIN`); tautan `/lobby` standalone dan `#invite=` tetap didukung penuh, sementara scope Service Worker tetap terisolasi di `/builds/<buildId>/`.
 - **Musik OpenMSX 0.4.2 (GPLv2) & Emscripten Music Driver:** Karena musik TTD 1995 berhak cipta dan OpenTTD/JGRPP tidak memiliki driver MIDI bawaan untuk Emscripten (`null_m` / `NoMusic`, dan `BaseMusic::search_in_tars = false`), ditambahkan `MusicDriver_Emscripten` (`src/music/emscripten_m.{cpp,h}`) yang terhubung ke Jukebox/Soundtrack OpenTTD (`PlaySong`, `StopSong`, `IsSongPlaying`, `SetVolume`). Paket `openmsx-0.4.2.tar` (GPLv2, ~137 KB) diekstrak ke MEMFS `/baseset/openmsx-0.4.2/` agar 31 judul lagu & playlist muncul di Jukebox, sementara audio hasil pra-render dari MIDI OpenMSX 0.4.2 menggunakan FluidSynth + SoundFont bebas lisensi (`fluid-soundfont-gm`, MIT) di-stream per lagu on-demand (`music/openmsx-0.4.2/*.mp3`) untuk kompatibilitas lintas browser (Chrome, Firefox, Safari/iOS) tanpa membebani unduhan awal.
 - **Kepatuhan Lisensi & Uji:** Atribusi OpenMSX 0.4.2 (GPL-2.0-only) dan FluidR3 GM SoundFont (MIT) dicatat di `docs/THIRD_PARTY_ASSETS.md`, `os/emscripten/THIRD_PARTY_NOTICES.txt`, dan `build-manifest.json`; diverifikasi lewat unit test, TRIAD Visual + Binary Audit, build bersih berpasangan (tanpa `-m`), dan E2E live lintas browser sebelum deploy ke produksi.
+
+### 9.2.2 Spesifikasi Fase K: Audio Original & Kompatibilitas Mobile (Android & iOS)
+
+- **Perbaikan Musik OpenMSX (Loop, Auto-Next & Shuffle Default):** `MusicDriver_Emscripten::PlaySong` meneruskan flag `song.loop` sehingga lagu tema Main Menu (`ThemeOnly`) berulang mulus. State machine `<audio>` membedakan fase `loading` vs `ended` agar lagu in-game otomatis berlanjut ke track berikutnya (`CheckStatus() -> Next()`) tanpa berhenti setelah 1 lagu; `music.shuffle` aktif secara default saat OpenMSX diinisialisasi di browser.
+- **Sound Effect (OpenSFX) `On` by Default & Unlock Sinkron Safari/iOS:** Efek suara OpenSFX 1.0.3 (klik tombol, kereta, lonceng, kas) aktif secara default (tetap bisa dimatikan via tombol HUD `Sound` dan disimpan di `localStorage`). Listener unlock audio dipasang pada fase `capture: true` (`pointerdown`, `touchstart`, `touchend`, `mousedown`, `click`, `keydown`) dengan panggilan `play()`/`resume()` sinkron agar lolos kebijakan autoplay Chrome, Firefox, Android, maupun Safari iOS pada sentuhan/klik pertama di atas `<canvas>`.
+- **Kompatibilitas Mobile Android & iOS:**
+  - Viewport `viewport-fit=cover` + `touch-action: none` pada `<canvas>` + safe-area inset (`env(safe-area-inset-*)`) dan unit `100dvh`.
+  - Jembatan gestur sentuh (`window.openttdMobile`): 1-jari tap (klik kiri), 1-jari geser peta (mode *Pan*) atau drag bangun rel/jalan (mode *Build* yang bisa diganti dari HUD mobile), 2-jari *pinch-to-zoom* (sintesis event wheel), dan *long-press* (klik kanan/tooltip).
+  - Jembatan keyboard virtual mobile: hook C++ `EditBoxGainedFocus`/`EditBoxLostFocus` + `em_openttd_send_text_input`/`em_openttd_send_key` terhubung ke `<input id="mobile-kbd-input">` & tombol HUD keyboard mobile.
+  - Auto GUI-scale (`em_openttd_set_gui_scale`) pada layar sempit, sembunyikan otomatis tombol `#btn-fullscreen` bila Fullscreen API tidak didukung (iPhone Safari), HUD & semua modal (`#lobby-overlay-dialog`, `#saves-dialog`, `#bookmarks-dialog`, `#newgrf-join-dialog`, `/lobby`) responsif pada orientasi portrait (`390×844`) & landscape (`844×390`), serta peringatan ramah memori untuk peta `1024×1024` di perangkat mobile.
 
 ### 9.3 Mengukur Kapasitas VPS & Biaya Secara Empiris
 
@@ -421,6 +432,8 @@ Riset baca kode sudah cukup; sisa pertanyaan berikut **hanya bisa ditutup lewat 
 | Kuota cloud solo (3 slot × 15–25 MiB × 2 revisi), target performa & kapasitas VPS | **Asumsi Awal** | Setelah data ukuran save nyata dan benchmark VPS tersedia |
 | Root `/` menyajikan Main Menu OpenTTD asli + tombol *Multiplayer* membuka overlay `/lobby?embed=1` (`X-Frame-Options: SAMEORIGIN`) | **Ditetapkan (Fase J)** | Jika perlu landing page pemasaran terpisah di atas game |
 | Musik browser memakai OpenMSX 0.4.2 (GPLv2) via `MusicDriver_Emscripten` + streaming MP3 on-demand hasil render FluidR3 GM (MIT) | **Ditetapkan (Fase J)** | Jika synth MIDI WebAudio native lebih ringan & setara lintas Safari/iOS |
+| Musik OpenMSX (loop/auto-next/shuffle) dan OpenSFX (efek klik & suara) aktif `On` by default dengan unlock sinkron fase capture | **Ditetapkan (Fase K)** | Jika bandwidth awal 13 MiB OpenSFX perlu di-lazy-load di jaringan lambat |
+| Dukungan mobile Android & iOS aktif (touch pan/pinch/mode Build, keyboard virtual C++↔JS, auto GUI-scale, HUD/modal responsif) | **Ditetapkan (Fase K)** | Saat riset ulang batas memori WebAssembly iOS Safari untuk peta besar |
 
 ---
 
