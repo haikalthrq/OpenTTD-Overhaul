@@ -648,8 +648,19 @@ export function createRoomStore(options = {}) {
         return db.prepare('DELETE FROM world_locks WHERE world_id = ? AND holder_id = ?').run(worldId, holderId).changes === 1;
     }
 
+    function getMetricsSnapshot() {
+        const roomsByStatus = Object.fromEntries(['ready', 'starting', 'sleeping', 'saving', 'error', 'stopped'].map((status) => [status, 0]));
+        for (const row of db.prepare('SELECT status, COUNT(*) AS count FROM rooms WHERE deleted_at IS NULL GROUP BY status').all()) {
+            if (Object.hasOwn(roomsByStatus, row.status)) roomsByStatus[row.status] = Number(row.count) || 0;
+        }
+        const activeClients = db.prepare("SELECT COALESCE(SUM(clients_on), 0) AS total FROM rooms WHERE deleted_at IS NULL AND status IN ('ready', 'saving')").get().total;
+        const verifiedSnapshots = db.prepare('SELECT COUNT(*) AS total FROM snapshots WHERE verified = 1').get().total;
+        return { rooms_by_status: roomsByStatus, active_clients: Number(activeClients) || 0, verified_snapshots: Number(verifiedSnapshots) || 0 };
+    }
+
     return {
         db,
+        getMetricsSnapshot,
         close: () => db.close(),
         createUserSession,
         registerAccount,

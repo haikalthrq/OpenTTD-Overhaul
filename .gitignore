@@ -10,3 +10,4 @@ docs/source/*
 *.tmp
 /.runtime/
 /.triad-runs/
+/deploy/Caddyfile

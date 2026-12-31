@@ -107,6 +107,8 @@ export function createRoomApiServer(options = {}) {
         loginUsernameRateLimitPerMin = 10,
         trustProxy = false,
         cloudSaves = null,
+        healthDetailsProvider = null,
+        onResponse = null,
     } = options;
     if (!store) throw new TypeError('createRoomApiServer requires a room store.');
     if (isPresetAvailable !== null && typeof isPresetAvailable !== 'function') throw new TypeError('isPresetAvailable must be a function or null.');
@@ -257,7 +259,7 @@ export function createRoomApiServer(options = {}) {
                     cloud_saves: activeCloudSaves ? activeCloudSaves.getQuotaConfig() : { enabled: false },
                 }, extraHeaders);
             } else if (method === 'GET' && pathname === '/api/health') {
-                json(res, 200, { ok: true, service: 'openttd-room-api' }, extraHeaders);
+                json(res, 200, { ok: true, service: 'openttd-room-api', ...(healthDetailsProvider ? healthDetailsProvider(req) : {}) }, extraHeaders);
             } else if (method === 'GET' && pathname === '/api/presets') {
                 json(res, 200, { presets: listPresets().map((preset) => ({
                     ...preset,
@@ -593,7 +595,11 @@ export function createRoomApiServer(options = {}) {
         }
     }
 
-    const server = createServer((req, res) => { void handleApiRequest(req, res); });
+    const server = createServer((req, res) => {
+        void Promise.resolve(handleApiRequest(req, res)).finally(() => {
+            try { onResponse?.(String(req.method || 'GET').toUpperCase(), res.statusCode); } catch {}
+        });
+    });
     server.handleApiRequest = handleApiRequest;
     server.configureCloudSaves = (service) => { activeCloudSaves = service ?? null; };
     latestHandler = handleApiRequest;

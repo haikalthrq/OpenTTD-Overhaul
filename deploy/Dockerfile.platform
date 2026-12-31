@@ -1,0 +1,30 @@
+FROM node:22-trixie-slim
+
+ENV NODE_ENV=production
+WORKDIR /opt/openttd-overhaul
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpng16-16t64 \
+      zlib1g \
+      liblzma5 \
+      liblzo2-2 \
+      libzstd1 \
+      libcurl4t64 \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 openttd \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin openttd \
+    && mkdir -p /opt/openttd-overhaul/server /srv/openttd/builds /srv/openttd/newgrf-cache /var/lib/openttd /var/backups/openttd \
+    && chown -R 10001:10001 /var/lib/openttd /var/backups/openttd
+
+COPY --chown=10001:10001 tools/room-service/ /opt/openttd-overhaul/tools/room-service/
+COPY --chown=10001:10001 tools/room-manifest/ /opt/openttd-overhaul/tools/room-manifest/
+COPY --chown=10001:10001 tools/ws-gateway/ /opt/openttd-overhaul/tools/ws-gateway/
+COPY --chown=10001:10001 tools/web-lobby/ /opt/openttd-overhaul/tools/web-lobby/
+COPY --chown=10001:10001 tools/ops/ /opt/openttd-overhaul/tools/ops/
+
+USER 10001:10001
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+ENTRYPOINT ["node", "/opt/openttd-overhaul/tools/room-service/server.mjs"]

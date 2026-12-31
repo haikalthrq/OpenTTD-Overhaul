@@ -3340,6 +3340,21 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         assert.deepEqual(calls.filter((call) => Array.isArray(call) && call[0] === 'pause').map((call) => call[1]), [0, 1, 0]);
     });
 
+    test('bounds hanging AudioContext resume and suspend, and consumes late rejections', async () => {
+        const env = loadPreJs();
+        env.Module.SDL2 = { audioContext: { state: 'suspended', resume: () => new Promise(() => {}) } };
+        const result = await env.window.openttdAudio.resumeContext(25);
+        assert.deepEqual({ ...result }, { ok: false, state: 'suspended', timedOut: true });
+        let rejectResume; let rejectSuspend;
+        const context = { state: 'suspended', resume: () => new Promise((_resolve, reject) => { rejectResume = reject; }), suspend: () => new Promise((_resolve, reject) => { rejectSuspend = reject; }) };
+        env.Module.SDL2.audioContext = context;
+        assert.equal((await env.window.openttdAudio.resumeContext(10)).timedOut, true);
+        context.state = 'running';
+        assert.equal((await env.window.openttdAudio.suspendContext(10)).timedOut, true);
+        rejectResume(new Error('late resume rejection')); rejectSuspend(new Error('late suspend rejection'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
     test('rejects tampered OpenSFX bytes before writing or activating', async () => {
         let activated = false;
         const calls = [];

@@ -3390,23 +3390,48 @@ Module.preRun.push(function() {
         return status;
     }
 
-    async function resumeContext() {
+    function settleWithTimeout(promise, timeoutMs) {
+        var limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
+        return new Promise(function(resolve) {
+            var done = false;
+            var timer = setTimeout(function() {
+                if (done) return;
+                done = true;
+                resolve({ timedOut: true });
+            }, limit);
+            Promise.resolve(promise).then(function() {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false });
+            }, function() {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false, rejected: true });
+            });
+        });
+    }
+
+    async function resumeContext(timeoutMs) {
         var ctx = getContext();
         if (!ctx) return { ok: false, state: 'none' };
         try {
-            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') await ctx.resume();
-            return { ok: ctx.state === 'running', state: ctx.state };
+            var outcome = { timedOut: false };
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') outcome = await settleWithTimeout(ctx.resume(), timeoutMs);
+            return { ok: ctx.state === 'running', state: ctx.state, timedOut: Boolean(outcome.timedOut) };
         } catch (_err) {
             return { ok: false, state: ctx.state || 'unknown' };
         }
     }
 
-    async function suspendContext() {
+    async function suspendContext(timeoutMs) {
         var ctx = getContext();
         if (!ctx) return { ok: false, state: 'none' };
         try {
-            if (ctx.state === 'running' && typeof ctx.suspend === 'function') await ctx.suspend();
-            return { ok: ctx.state === 'suspended', state: ctx.state };
+            var outcome = { timedOut: false };
+            if (ctx.state === 'running' && typeof ctx.suspend === 'function') outcome = await settleWithTimeout(ctx.suspend(), timeoutMs);
+            return { ok: ctx.state === 'suspended', state: ctx.state, timedOut: Boolean(outcome.timedOut) };
         } catch (_err) {
             return { ok: false, state: ctx.state || 'unknown' };
         }
@@ -3456,8 +3481,8 @@ Module.preRun.push(function() {
                 }
                 if (cachedValid && callBridge('em_openttd_activate_opensfx', 'number', [], []) === 1) {
                     callBridge('em_openttd_set_audio_paused', 'number', ['number'], [0]);
-                    await resumeContext();
-                    return { ok: true, status: getStatus() };
+                    var resumeResult = await resumeContext();
+                    return { ok: true, status: getStatus(), audioResumePending: Boolean(resumeResult && !resumeResult.ok) };
                 }
                 if (entry) {
                     try { if (typeof fsObj.unlink === 'function') fsObj.unlink(existingPath); } catch (_err) {}
@@ -3512,8 +3537,8 @@ Module.preRun.push(function() {
                 throw new Error('OpenSFX could not be activated.');
             }
             callBridge('em_openttd_set_audio_paused', 'number', ['number'], [0]);
-            await resumeContext();
-            return { ok: true, status: getStatus() };
+            var resumeResult = await resumeContext();
+            return { ok: true, status: getStatus(), audioResumePending: Boolean(resumeResult && !resumeResult.ok) };
         } catch (err) {
             return { ok: false, reason: 'error', message: err && err.message ? err.message : 'OpenSFX could not be enabled.' };
         }

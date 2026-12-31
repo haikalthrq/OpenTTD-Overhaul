@@ -8,10 +8,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { timingSafeEqual } from 'node:crypto';
 import { createRoomApiServer } from './api.mjs';
 import { createRoomOrchestrator } from './orchestrator.mjs';
 import { createRoomStore, sanitizePublicError } from './store.mjs';
 import { createCloudSaveService } from './cloud_saves.mjs';
+import { createMetricsRegistry } from './metrics.mjs';
 import { candidateNewgrfNames } from './presets.mjs';
 import { createGatewayServer } from '../ws-gateway/server.mjs';
 
@@ -270,6 +272,7 @@ export function createUnifiedPlatformServer(options = {}) {
         cloudSaveGcIntervalMs = 15 * 60 * 1000,
         cloudSaveOrphanGraceMs = 15 * 60 * 1000,
         trustProxy = false,
+        metricsToken = null,
     } = options;
 
     if ((tlsCert === null) !== (tlsKey === null)) throw new TypeError('Both tlsCert and tlsKey must be provided together.');
@@ -285,6 +288,7 @@ export function createUnifiedPlatformServer(options = {}) {
         }
     }
     const store = suppliedStore ?? createRoomStore({ dbPath, defaultBuildId, maxTotalRooms });
+    const metrics = createMetricsRegistry();
     const ownsStore = !suppliedStore;
     const cloudSaves = createCloudSaveService({
         db: store.db,
@@ -366,6 +370,13 @@ export function createUnifiedPlatformServer(options = {}) {
         autoListen: false,
         wsPathPrefix,
         trustProxy,
+        onResponse: (method, code) => metrics.recordHttpRequest(method, code),
+        healthDetailsProvider: (req) => {
+            const details = { uptime_sec: Math.floor(process.uptime()), expected_revision: verifiedExpectedRevision, default_build_id: defaultBuildId };
+            if (!isMetricsAuthorized(req)) return details;
+            if (!healthMetricsCache || Date.now() - healthMetricsCachedAt >= 5000) { const cloud = cloudSaves.getMetricsSnapshot(); healthMetricsCache = { rooms: store.getMetricsSnapshot().rooms_by_status, cloud_saves: { enabled: true, used_bytes: cloud.used_bytes, global_cap_bytes: cloud.global_cap_bytes } }; healthMetricsCachedAt = Date.now(); }
+            return { ...details, ...healthMetricsCache };
+        },
         log: log ?? (() => {}),
     });
     const ticketTargetResolver = createTicketTargetResolver({ store, orchestrator, wsPathPrefix });
@@ -399,6 +410,16 @@ export function createUnifiedPlatformServer(options = {}) {
     });
 
     const compressionCache = new Map();
+    const isMetricsAuthorized = (req) => {
+        if (typeof metricsToken === 'string' && metricsToken.length > 0) {
+            const match = typeof req.headers.authorization === 'string' ? /^Bearer ([^\s]+)$/.exec(req.headers.authorization) : null;
+            if (!match) return false;
+            const presented = Buffer.from(match[1]); const expected = Buffer.from(metricsToken);
+            return presented.length === expected.length && timingSafeEqual(presented, expected);
+        }
+        return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
+    };
+    let healthMetricsCache = null; let healthMetricsCachedAt = 0;
 
     const requestListener = async (req, res) => {
         const rawPath = rawRequestPath(req);
@@ -415,7 +436,19 @@ export function createUnifiedPlatformServer(options = {}) {
         }
 
         if (pathname.startsWith('/api/')) {
-            void apiServer.handleApiRequest(req, res);
+            void Promise.resolve(apiServer.handleApiRequest(req, res)).finally(() => {
+                try { metrics.recordHttpRequest(req.method, res.statusCode); } catch {}
+            });
+            return;
+        }
+
+        if (pathname === '/metrics') {
+            const method = String(req.method || 'GET').toUpperCase();
+            if (!['GET', 'HEAD'].includes(method)) { sendText(res, 405, 'Method Not Allowed', undefined, { Allow: 'GET, HEAD' }); return; }
+            if (!isMetricsAuthorized(req)) { const hasToken = typeof metricsToken === 'string' && metricsToken.length > 0; const missing = hasToken && !req.headers.authorization; sendText(res, missing ? 401 : 403, missing ? 'Unauthorized' : 'Forbidden'); return; }
+            const body = metrics.renderPrometheus({ storeMetrics: store.getMetricsSnapshot(), gatewayStats: gateway.getStats(), cloudMetrics: cloudSaves.getMetricsSnapshot() });
+            res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+            res.end(method === 'HEAD' ? undefined : body);
             return;
         }
 
@@ -564,7 +597,7 @@ export function createUnifiedPlatformServer(options = {}) {
         return closingPromise;
     }
 
-    return { server, store, orchestrator, gateway, cloudSaves, expectedRevision: verifiedExpectedRevision, listen, close, getAddress };
+    return { server, store, orchestrator, gateway, cloudSaves, metrics, expectedRevision: verifiedExpectedRevision, listen, close, getAddress };
 }
 
 function formatHelp() {
@@ -596,8 +629,14 @@ function formatHelp() {
         '  --allow-admin-bootstrap',
         '  --trust-proxy',
         '  --admin-bootstrap-secret <secret>',
+        '  --metrics-token <secret>',
+        '  OPENTTD_METRICS_TOKEN can provide the metrics bearer token.',
         '  --help',
     ].join('\n');
+}
+
+export function resolveMetricsToken(cliToken, envToken = process.env.OPENTTD_METRICS_TOKEN) {
+    return cliToken ?? (typeof envToken === 'string' ? envToken.trim() || null : null);
 }
 
 function parseCliArgs(argv) {
@@ -610,7 +649,7 @@ function parseCliArgs(argv) {
         ['--backend', 'backend'], ['--docker-image', 'dockerImage'],
         ['--max-running-rooms', 'maxRunningRooms'], ['--max-total-rooms', 'maxTotalRooms'],
         ['--build-id', 'buildId'], ['--build-dir', 'buildDir'], ['--allowed-origins', 'allowedOrigins'],
-        ['--tls-cert', 'tlsCertPath'], ['--tls-key', 'tlsKeyPath'], ['--admin-bootstrap-secret', 'adminBootstrapSecret'],
+        ['--tls-cert', 'tlsCertPath'], ['--tls-key', 'tlsKeyPath'], ['--admin-bootstrap-secret', 'adminBootstrapSecret'], ['--metrics-token', 'metricsToken'],
     ]);
     for (let index = 0; index < argv.length; index++) {
         const arg = argv[index];
@@ -647,6 +686,7 @@ async function runCli(argv) {
     if ((tlsCert === null) !== (tlsKey === null)) throw new Error('Both --tls-cert and --tls-key must be provided together.');
     const platform = createUnifiedPlatformServer({
         ...args,
+        metricsToken: resolveMetricsToken(args.metricsToken),
         listenPort: args.listenPort === undefined ? 0 : Number(args.listenPort),
         maxRunningRooms: args.maxRunningRooms === undefined ? 8 : Number(args.maxRunningRooms),
         maxTotalRooms: args.maxTotalRooms === undefined ? 16 : Number(args.maxTotalRooms),

@@ -164,6 +164,9 @@ export function createCloudSaveService(options = {}) {
     if (!Number.isInteger(maxRevisionsPerSlot) || maxRevisionsPerSlot < 1) throw new TypeError('maxRevisionsPerSlot must be a positive integer.');
     if (!Number.isInteger(maxConflictsPerSlot) || maxConflictsPerSlot < 0) throw new TypeError('maxConflictsPerSlot must be a non-negative integer.');
     if (!Number.isSafeInteger(maxTotalGlobalBytes) || maxTotalGlobalBytes < 0) throw new TypeError('maxTotalGlobalBytes must be a non-negative safe integer.');
+    let gcRuns = 0;
+    let gcDeletedFiles = 0;
+    let gcFreedBytes = 0;
     if (!Number.isInteger(maxConcurrentUploadsPerOwner) || maxConcurrentUploadsPerOwner < 1) throw new TypeError('maxConcurrentUploadsPerOwner must be a positive integer.');
     if (!Number.isInteger(orphanGraceMs) || orphanGraceMs < 0) throw new TypeError('orphanGraceMs must be a non-negative integer.');
 
@@ -641,6 +644,7 @@ export function createCloudSaveService(options = {}) {
     }
 
     function pruneOrphanObjects({ graceMs = orphanGraceMs } = {}) {
+        gcRuns++;
         if (!Number.isInteger(graceMs) || graceMs < 0) throw codedError('grace_ms must be a non-negative integer.', 'INVALID_GRACE', 400);
         const cutoff = now() - graceMs;
         const active = new Set();
@@ -705,7 +709,18 @@ export function createCloudSaveService(options = {}) {
         try {
             if (fs.readdirSync(tmpPath).length === 0) fs.rmdirSync(tmpPath);
         } catch {}
+        gcDeletedFiles += summary.deleted_blobs + summary.deleted_manifests + summary.deleted_tmp;
+        gcFreedBytes += summary.freed_bytes;
         return summary;
+    }
+
+    function getMetricsSnapshot() {
+        const used = db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM cloud_save_revisions WHERE status != 'deleted'").get().total;
+        const counts = { current: 0, backup: 0, conflict: 0 };
+        for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM cloud_save_revisions WHERE status != 'deleted' GROUP BY status").all()) {
+            if (Object.hasOwn(counts, row.status)) counts[row.status] = Number(row.count) || 0;
+        }
+        return { used_bytes: Number(used) || 0, global_cap_bytes: maxTotalGlobalBytes, revision_counts: counts, gc_runs: gcRuns, gc_deleted_files: gcDeletedFiles, gc_freed_bytes: gcFreedBytes };
     }
 
     return {
@@ -727,5 +742,6 @@ export function createCloudSaveService(options = {}) {
         deleteSlot,
         deleteRevision,
         pruneOrphanObjects,
+        getMetricsSnapshot,
     };
 }
