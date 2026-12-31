@@ -483,6 +483,15 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
             default_build_id: 'phase-d-clean',
             build_launch_path: '/builds/phase-d-clean/openttd.html',
             ws_path_prefix: '/ws/rooms/',
+            cloud_saves: {
+                enabled: true,
+                max_slots: 3,
+                max_bytes_per_slot: 26214400,
+                max_total_bytes: 78643200,
+                max_revisions_per_slot: 2,
+                max_conflicts_per_slot: 2,
+                max_retained_bytes_per_account: 314572800,
+            },
         });
 
         const sessionResponse = await fetch(`${baseUrl}/api/auth/session`, {

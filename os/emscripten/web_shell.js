@@ -68,6 +68,21 @@
         lockReason: null,
         buildId: 'dev',
     };
+    var cloudState = {
+        available: true,
+        loading: false,
+        busy: false,
+        syncState: 'idle',
+        quota: null,
+        slots: [],
+        slotParentRevisions: {},
+        refreshGeneration: 0,
+        lastUploadedSave: null,
+        pendingConfirmation: null,
+        lastError: null,
+    };
+    var CLOUD_DEFAULT_QUOTA_TEXT = '3 slots · max 25 MiB/slot · 2 revisions';
+    var CLOUD_MAX_BYTES_PER_SLOT = 25 * 1024 * 1024;
     var lastAnnouncedState = null;
     var lastAnnouncedRelease = false;
     var swRegistration = null;
@@ -851,6 +866,9 @@
         var prevReleased = lastAnnouncedRelease;
         var status = mergeStatus(next);
         renderStatus(status);
+        if (status.state === 'saved' && cloudState.syncState === 'synced') {
+            setCloudSyncState('dirty');
+        }
 
         if (status.state !== prevState) {
             lastAnnouncedState = status.state;
@@ -954,6 +972,7 @@
 
         var api = getStorageApi();
         if (!api || typeof api.listSaves !== 'function') {
+            updateCloudLocalSaveSelect([]);
             if (countEl) countEl.textContent = 'Storage initializing\u2026';
             if (scrollHintEl) {
                 scrollHintEl.textContent = '';
@@ -964,6 +983,7 @@
         }
 
         var saves = api.listSaves();
+        updateCloudLocalSaveSelect(saves);
         if (countEl) {
             countEl.textContent = saves.length === 1 ? '1 save found' : saves.length + ' saves found';
         }
@@ -1020,6 +1040,725 @@
                 li.appendChild(actions);
                 listEl.appendChild(li);
             })(saves[i]);
+        }
+    }
+
+    function readLobbySession() {
+        try {
+            if (!window || !window.sessionStorage) return null;
+            var raw = window.sessionStorage.getItem('openttd.lobby.session');
+            if (!raw) return null;
+            var session = JSON.parse(raw);
+            return session && typeof session.token === 'string' && session.token
+                ? { token: session.token, user: session.user || null }
+                : null;
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    function isRegisteredCloudSession(session) {
+        return Boolean(session && typeof session.token === 'string' && session.token && session.user &&
+            (session.user.account_type === 'registered' || (typeof session.user.username === 'string' && session.user.username.length > 0)));
+    }
+
+    function readCloudSession() {
+        var session = readLobbySession();
+        return isRegisteredCloudSession(session) ? session : null;
+    }
+
+    function clearRegisteredCloudSession() {
+        if (readCloudSession()) clearLobbySession();
+    }
+
+    function cloudParentStorageKey(userId) { return 'openttd.cloud.parents.' + userId; }
+
+    function readPersistedCloudParents(userId) {
+        var key = cloudParentStorageKey(userId);
+        try {
+            var raw = window.localStorage && window.localStorage.getItem(key);
+            if (raw) { var parsed = JSON.parse(raw); if (parsed && typeof parsed === 'object') return parsed; }
+        } catch (_err) { /* Fall through to memory for restricted storage environments. */ }
+        return cloudState.slotParentRevisions || {};
+    }
+
+    function writePersistedCloudParent(userId, slot, revisionId) {
+        var parents = readPersistedCloudParents(userId);
+        parents[slot] = revisionId || '';
+        cloudState.slotParentRevisions = parents;
+        try { if (window.localStorage) window.localStorage.setItem(cloudParentStorageKey(userId), JSON.stringify(parents)); } catch (_err) { /* Memory copy remains available. */ }
+    }
+
+    function clearPersistedCloudParent(userId, slot) { writePersistedCloudParent(userId, slot, ''); }
+
+    function writeLobbySession(session) {
+        try {
+            if (!window || !window.sessionStorage || !session || typeof session.token !== 'string') return false;
+            window.sessionStorage.setItem('openttd.lobby.session', JSON.stringify({ token: session.token, user: session.user || null }));
+            return true;
+        } catch (_err) {
+            return false;
+        }
+    }
+
+    function clearLobbySession() {
+        try {
+            if (window && window.sessionStorage) window.sessionStorage.removeItem('openttd.lobby.session');
+        } catch (_err) {
+            /* Session storage may be disabled by the browser. */
+        }
+    }
+
+    function setCloudSyncState(state, customText) {
+        var labels = {
+            idle: 'Not synced',
+            uploading: 'Uploading…',
+            restoring: 'Restoring…',
+            synced: 'Synced to cloud',
+            dirty: 'Local changes not uploaded',
+            conflict: 'Conflict detected',
+            error: 'Cloud sync failed',
+            offline: 'Offline — unavailable',
+            restored: 'Restored from cloud',
+        };
+        cloudState.syncState = Object.prototype.hasOwnProperty.call(labels, state) ? state : 'error';
+        var status = getEl('storage-cloud-state-text');
+        if (status) status.textContent = customText || labels[cloudState.syncState];
+    }
+
+    function base64UrlEncodeUtf8(value) {
+        var bytes = new TextEncoder().encode(String(value));
+        var binary = '';
+        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    }
+
+    function sha256HexPureJs(input) {
+        var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+        var h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19], data=Array.from(input), bitLen=data.length*8;
+        data.push(128); while (data.length % 64 !== 56) data.push(0);
+        var hi=Math.floor(bitLen/0x100000000), lo=bitLen>>>0; [hi,lo].forEach(function(v){data.push(v>>>24,v>>>16&255,v>>>8&255,v&255);});
+        function rr(x,n){return (x>>>n)|(x<<(32-n));}
+        for(var off=0;off<data.length;off+=64){var w=new Array(64); for(var i=0;i<16;i++) w[i]=((data[off+i*4]<<24)|(data[off+i*4+1]<<16)|(data[off+i*4+2]<<8)|data[off+i*4+3])>>>0;
+            for(i=16;i<64;i++){var a=w[i-15],b=w[i-2],s0=rr(a,7)^rr(a,18)^(a>>>3),s1=rr(b,17)^rr(b,19)^(b>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;}
+            var A=h[0],B=h[1],C=h[2],D=h[3],E=h[4],F=h[5],G=h[6],H=h[7];
+            for(i=0;i<64;i++){var S1=rr(E,6)^rr(E,11)^rr(E,25),ch=(E&F)^(~E&G),t1=(H+S1+ch+K[i]+w[i])>>>0,S0=rr(A,2)^rr(A,13)^rr(A,22),maj=(A&B)^(A&C)^(B&C),t2=(S0+maj)>>>0;H=G;G=F;F=E;E=(D+t1)>>>0;D=C;C=B;B=A;A=(t1+t2)>>>0;}
+            [A,B,C,D,E,F,G,H].forEach(function(v,i){h[i]=(h[i]+v)>>>0;});}
+        return h.map(function(v){return v.toString(16).padStart(8,'0');}).join('');
+    }
+
+    function computeSha256Hex(uint8Array) {
+        if (typeof crypto === 'undefined' || !crypto || !crypto.subtle || typeof crypto.subtle.digest !== 'function') {
+            return Promise.resolve(sha256HexPureJs(uint8Array));
+        }
+        return crypto.subtle.digest('SHA-256', uint8Array).then(function(digest) {
+            return Array.prototype.map.call(new Uint8Array(digest), function(byte) {
+                return byte.toString(16).padStart(2, '0');
+            }).join('');
+        }).catch(function() {
+            return null;
+        });
+    }
+
+    function updateCloudLocalSaveSelect(saves) {
+        var select = getEl('cloud-local-save-select');
+        if (!select) return;
+        clearChildren(select);
+        var entries = Array.isArray(saves) ? saves : [];
+        if (entries.length === 0) {
+            var empty = makeEl('option', '', 'No local savegames');
+            empty.value = '';
+            empty.disabled = true;
+            select.appendChild(empty);
+        } else {
+            for (var i = 0; i < entries.length; i++) {
+                var entry = entries[i];
+                var option = makeEl('option', '', entry.name || entry.path || 'Savegame');
+                option.value = entry.path || entry.name || '';
+                select.appendChild(option);
+            }
+        }
+        var uploadButton = getEl('btn-cloud-upload');
+        if (uploadButton) uploadButton.disabled = entries.length === 0 || cloudState.busy;
+    }
+
+    function cloudRevisionDescription(revision) {
+        if (!revision) return 'No saved revision';
+        return (revision.save_name || 'Unnamed save') + ' · ' + formatBytes(revision.size_bytes || 0) +
+            ' · ' + formatTimestamp(revision.created_at) + ' · ' + (revision.build_id || 'dev');
+    }
+
+    function makeCloudAction(label, handler, className) {
+        var button = makeEl('button', className || 'btn-secondary btn-small', label);
+        button.type = 'button';
+        button.addEventListener('click', handler);
+        return button;
+    }
+
+    function renderCloudRevision(slotNumber, revision, label) {
+        var row = makeEl('div', 'cloud-revision-row');
+        var details = makeEl('span', 'cloud-revision-details');
+        details.appendChild(makeEl('strong', 'cloud-rev-name', label + ': ' + (revision.save_name || 'Unnamed save')));
+        details.appendChild(makeEl('span', 'cloud-rev-meta', ' · ' + formatBytes(revision.size_bytes || 0) + ' · ' + formatTimestamp(revision.created_at) + ' · ' + (revision.build_id || 'dev')));
+        row.appendChild(details);
+        var actions = makeEl('div', 'cloud-revision-actions');
+        actions.appendChild(makeCloudAction('Restore', function() {
+            handleCloudRestore(slotNumber, revision.revision_id, revision.save_name, revision.sha256, revision.metadata || {});
+        }));
+        actions.appendChild(makeCloudAction('Delete revision', function() {
+            requestCloudConfirmation('Delete revision ' + (revision.save_name || 'Unnamed save') + ' from Cloud Slot ' + slotNumber + '?', function() { handleCloudDeleteRevision(slotNumber, revision.revision_id); });
+        }));
+        row.appendChild(actions);
+        return row;
+    }
+
+    function requestCloudConfirmation(message, actionFn) {
+        var bar=getEl('cloud-confirm-bar'), text=getEl('cloud-confirm-text'), cancel=getEl('btn-cloud-confirm-cancel'), yes=getEl('btn-cloud-confirm-yes');
+        if (!bar || !yes || !cancel) return actionFn();
+        cloudState.pendingConfirmation=actionFn; text.textContent=message; bar.hidden=false; cancel.focus();
+    }
+
+    function cancelCloudConfirmation() {
+        cloudState.pendingConfirmation = null;
+        var bar = getEl('cloud-confirm-bar');
+        var text = getEl('cloud-confirm-text');
+        if (bar) bar.hidden = true;
+        if (text) text.textContent = '';
+    }
+
+    function renderCloudSlots() {
+        var list = getEl('cloud-slots-list');
+        if (!list) return;
+        clearChildren(list);
+        var slots = Array.isArray(cloudState.slots) ? cloudState.slots : [];
+        for (var i = 0; i < slots.length; i++) {
+            (function(slot) {
+                var li = makeEl('li', 'cloud-slot-row');
+                var heading = makeEl('div', 'cloud-slot-heading');
+                var state = slot.state || 'empty';
+                var titleState = state.charAt(0).toUpperCase() + state.slice(1);
+                var title = makeEl('strong', '', 'Slot ' + slot.slot + ' ');
+                var badge = makeEl('span', 'cloud-slot-badge', titleState);
+                badge.setAttribute('data-state', state);
+                title.appendChild(badge);
+                heading.appendChild(title);
+                if (state !== 'empty') heading.appendChild(makeCloudAction('Delete slot', function() { requestCloudConfirmation('Delete Cloud Slot ' + slot.slot + ' (' + (slot.current && slot.current.save_name || 'empty') + ') and all its revisions? This cannot be undone.', function() { handleCloudDeleteSlot(slot.slot); }); }));
+                li.appendChild(heading);
+
+                var revisions = makeEl('div', 'cloud-slot-revisions');
+                if (slot.current) revisions.appendChild(renderCloudRevision(slot.slot, slot.current, 'Current'));
+                else revisions.appendChild(makeEl('div', 'save-row-meta', 'No cloud save in this slot.'));
+                (Array.isArray(slot.backups) ? slot.backups : []).forEach(function(revision) {
+                    revisions.appendChild(renderCloudRevision(slot.slot, revision, 'Previous revision'));
+                });
+                (Array.isArray(slot.conflicts) ? slot.conflicts : []).forEach(function(conflict) {
+                    var box = makeEl('div', 'cloud-conflict-box');
+                    box.appendChild(makeEl('strong', '', 'Conflict detected'));
+                    box.appendChild(makeEl('div', 'cloud-revision-details', 'Current: ' + cloudRevisionDescription(slot.current)));
+                    box.appendChild(makeEl('div', 'cloud-revision-details', 'Conflict copy: ' + cloudRevisionDescription(conflict)));
+                    var conflictActions = makeEl('div', 'cloud-conflict-actions');
+                    conflictActions.appendChild(makeCloudAction('Keep current', function() {
+                        requestCloudConfirmation('Keep current save and permanently delete conflict copy ' + conflict.save_name + ' in Cloud Slot ' + slot.slot + '?', function() { handleCloudResolveConflict(slot.slot, conflict.revision_id, 'keep_current'); });
+                    }));
+                    conflictActions.appendChild(makeCloudAction('Use conflict copy', function() {
+                        handleCloudResolveConflict(slot.slot, conflict.revision_id, 'use_conflict');
+                    }));
+                    conflictActions.appendChild(makeCloudAction('Restore conflict', function() {
+                        handleCloudRestore(slot.slot, conflict.revision_id, conflict.save_name, conflict.sha256, conflict.metadata || {});
+                    }));
+                    box.appendChild(conflictActions);
+                    revisions.appendChild(box);
+                });
+                li.appendChild(revisions);
+                list.appendChild(li);
+            })(slots[i]);
+        }
+        list.hidden = false;
+    }
+
+    function setCloudPanels(mode, session) {
+        var offline = getEl('cloud-offline-banner');
+        var accountBar = getEl('cloud-account-bar');
+        var authForm = getEl('cloud-auth-form');
+        var uploadForm = getEl('cloud-upload-form');
+        var slotsList = getEl('cloud-slots-list');
+        if (offline) offline.hidden = mode !== 'offline';
+        if (accountBar) accountBar.hidden = mode !== 'signed-in';
+        if (authForm) authForm.hidden = mode !== 'signed-out';
+        if (uploadForm) uploadForm.hidden = mode !== 'signed-in';
+        if (slotsList && mode !== 'signed-in') slotsList.hidden = true;
+        if (mode === 'signed-in') {
+            var account = session && session.user || {};
+            var label = account.display_name || account.username || 'account';
+            var accountText = getEl('cloud-account-text');
+            if (accountText) accountText.textContent = 'Signed in as ' + label;
+        }
+    }
+
+    function cloudReadJson(response) {
+        if (!response || typeof response.json !== 'function') return Promise.resolve({});
+        return response.json().catch(function() { return {}; });
+    }
+
+    function cloudErrorText(data, response, fallback) {
+        if (data && typeof data.error === 'string' && data.error) return data.error;
+        if (data && typeof data.message === 'string' && data.message) return data.message;
+        return fallback || ('Cloud save request failed' + (response && response.status ? ' (' + response.status + ')' : '.') );
+    }
+
+    function cloudQuotaSummary(quota) {
+        if (!quota || typeof quota !== 'object') return CLOUD_DEFAULT_QUOTA_TEXT;
+        var slots = Number.isFinite(quota.max_slots) ? quota.max_slots : 3;
+        var bytes = Number.isFinite(quota.max_bytes_per_slot) ? quota.max_bytes_per_slot : CLOUD_MAX_BYTES_PER_SLOT;
+        var revisions = Number.isFinite(quota.max_revisions_per_slot) ? quota.max_revisions_per_slot : 2;
+        var used = Number.isFinite(quota.used_slots) ? quota.used_slots : 0;
+        var usedBytes = Number.isFinite(quota.total_bytes_used) ? quota.total_bytes_used : 0;
+        var maxTotalBytes = Number.isFinite(quota.max_total_bytes) ? quota.max_total_bytes : slots * bytes;
+        return used + '/' + slots + ' slots · ' + formatBytes(usedBytes) + ' / ' + formatBytes(maxTotalBytes) + ' · ' + revisions + ' revisions/slot';
+    }
+
+    async function refreshCloudSaves(options) {
+        options = options || {};
+        var silent = options.silent === true;
+        var myGen = ++cloudState.refreshGeneration;
+        var localApi = getStorageApi();
+        if (localApi && typeof localApi.listSaves === 'function') {
+            try { updateCloudLocalSaveSelect(localApi.listSaves()); }
+            catch (_listErr) { updateCloudLocalSaveSelect([]); }
+        } else {
+            updateCloudLocalSaveSelect([]);
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            cloudState.available = false;
+            cloudState.loading = false;
+            setCloudPanels('offline');
+            setCloudSyncState('offline');
+            if (!silent) setFeedback('cloud-saves-feedback', '', '');
+            return null;
+        }
+
+        var session = readCloudSession();
+        if (!session) {
+            cloudState.available = true;
+            cloudState.loading = false;
+            cloudState.quota = null;
+            cloudState.slots = [];
+            cloudState.slotParentRevisions = {};
+            setCloudPanels('signed-out');
+            var quotaText = getEl('cloud-quota-text');
+            if (quotaText) quotaText.textContent = CLOUD_DEFAULT_QUOTA_TEXT;
+            setCloudSyncState('idle');
+            if (!silent) setFeedback('cloud-saves-feedback', '', '');
+            return null;
+        }
+
+        if (typeof fetch !== 'function') {
+            cloudState.available = false;
+            cloudState.lastError = 'Cloud saves are unavailable in this browser.';
+            setCloudPanels('signed-in', session);
+            setCloudSyncState('error');
+            if (!silent) setFeedback('cloud-saves-feedback', cloudState.lastError, 'error');
+            return null;
+        }
+
+        cloudState.available = true;
+        cloudState.loading = true;
+        setCloudPanels('signed-in', session);
+        if (!silent) setFeedback('cloud-saves-feedback', 'Loading cloud saves…', 'pending');
+        try {
+            var response = await fetch('/api/cloud-saves', {
+                method: 'GET',
+                headers: { Authorization: 'Bearer ' + session.token },
+                cache: 'no-store',
+            });
+            if (myGen !== cloudState.refreshGeneration) return null;
+            var data = await cloudReadJson(response);
+            if (myGen !== cloudState.refreshGeneration) return null;
+            if (response.status === 401 || (response.status === 403 && data && data.code === 'REGISTERED_ACCOUNT_REQUIRED')) {
+                handleCloudAuthExpired(); return null;
+            }
+            if (!response || response.status !== 200) {
+                throw new Error(cloudErrorText(data, response, 'Failed to load cloud saves.'));
+            }
+            cloudState.quota = data && data.quota || null;
+            cloudState.slots = data && Array.isArray(data.slots) ? data.slots : [];
+            cloudState.slotParentRevisions = readPersistedCloudParents(session.user.user_id);
+            cloudState.lastError = null;
+            var quotaEl = getEl('cloud-quota-text');
+            if (quotaEl) quotaEl.textContent = cloudQuotaSummary(cloudState.quota);
+            setCloudPanels('signed-in', session);
+            renderCloudSlots();
+            var hasConflicts = cloudState.slots.some(function(slot) {
+                return Array.isArray(slot.conflicts) && slot.conflicts.length > 0;
+            });
+            if (hasConflicts) setCloudSyncState('conflict');
+            else if (cloudState.syncState === 'conflict' || cloudState.syncState === 'offline') setCloudSyncState('idle');
+            if (!silent) setFeedback('cloud-saves-feedback', '', '');
+            return data;
+        } catch (err) {
+            if (myGen !== cloudState.refreshGeneration) return null;
+            cloudState.lastError = err && err.message ? err.message : String(err);
+            setCloudPanels('signed-in', session);
+            setCloudSyncState('error');
+            if (!silent) setFeedback('cloud-saves-feedback', cloudState.lastError, 'error');
+            return null;
+        } finally {
+            if (myGen === cloudState.refreshGeneration) cloudState.loading = false;
+        }
+    }
+
+    async function handleCloudAuthSubmit(mode, event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (mode !== 'register') mode = 'login';
+        var usernameInput = getEl('cloud-username-input');
+        var passwordInput = getEl('cloud-password-input');
+        var username = usernameInput ? String(usernameInput.value || '').trim() : '';
+        var password = passwordInput ? String(passwordInput.value || '') : '';
+        if (!username || !password) {
+            setFeedback('cloud-saves-feedback', 'Enter a username and password.', 'error');
+            return null;
+        }
+        var signInButton = getEl('btn-cloud-signin');
+        var registerButton = getEl('btn-cloud-register');
+        if (signInButton) signInButton.disabled = true;
+        if (registerButton) registerButton.disabled = true;
+        setFeedback('cloud-saves-feedback', mode === 'register' ? 'Registering account…' : 'Signing in…', 'pending');
+        try {
+            var response = await fetch(mode === 'register' ? '/api/auth/register' : '/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(mode === 'register'
+                    ? { username: username, password: password, display_name: username }
+                    : { username: username, password: password }),
+            });
+            var data = await cloudReadJson(response);
+            if (!response || !response.ok || !data || typeof data.token !== 'string' || !data.token) {
+                throw new Error(cloudErrorText(data, response, 'Sign in failed.'));
+            }
+            var session = { token: data.token, user: data.user || null };
+            if (!writeLobbySession(session)) throw new Error('Browser session storage is unavailable.');
+            if (passwordInput) passwordInput.value = '';
+            await refreshCloudSaves({ silent: true });
+            setFeedback('cloud-saves-feedback', 'Signed in to cloud saves.', 'ok');
+            announce('Signed in to cloud saves.');
+            return data;
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            if (signInButton) signInButton.disabled = false;
+            if (registerButton) registerButton.disabled = false;
+        }
+    }
+
+    function handleCloudAuthExpired(message) {
+        cloudState.refreshGeneration++;
+        clearRegisteredCloudSession();
+        resetCloudState();
+        setCloudPanels('signed-out');
+        setCloudSyncState('idle');
+        setFeedback('cloud-saves-feedback', message || 'Session expired. Sign in to access cloud saves.', 'error');
+    }
+
+    function resetCloudState() {
+        cloudState.loading=false; cloudState.busy=false; cloudState.quota=null; cloudState.slots=[]; cloudState.slotParentRevisions={}; cloudState.lastError=null;
+        cancelCloudConfirmation();
+        var list=getEl('cloud-slots-list'); if(list) clearChildren(list);
+    }
+
+    async function handleCloudSignOut() {
+        cloudState.refreshGeneration++;
+        var session = readCloudSession();
+        if (session && typeof fetch === 'function') {
+            try {
+                await fetch('/api/auth/logout', {
+                    method: 'POST',
+                    headers: { Authorization: 'Bearer ' + session.token },
+                });
+            } catch (_err) {
+                /* Clear the local browser session even when logout cannot reach the server. */
+            }
+        }
+        clearRegisteredCloudSession();
+        resetCloudState();
+        setCloudPanels('signed-out');
+        var quotaText = getEl('cloud-quota-text');
+        if (quotaText) quotaText.textContent = CLOUD_DEFAULT_QUOTA_TEXT;
+        var list = getEl('cloud-slots-list');
+        if (list) clearChildren(list);
+        var passwordInput = getEl('cloud-password-input');
+        if (passwordInput) passwordInput.value = '';
+        setCloudSyncState('idle');
+        setFeedback('cloud-saves-feedback', 'Signed out of cloud saves.', 'ok');
+    }
+
+    async function handleCloudUploadSubmit(event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (cloudState.busy) return null;
+        var api = getStorageApi();
+        var select = getEl('cloud-local-save-select');
+        var slotSelect = getEl('cloud-slot-select');
+        var savePath = select && select.value;
+        var slot = slotSelect ? Number(slotSelect.value || 1) : 1;
+        var session = readCloudSession();
+        if (!savePath || !api || typeof api.exportSave !== 'function' || !session) return null;
+        cloudState.busy = true;
+        setCloudSyncState('uploading');
+        setFeedback('cloud-saves-feedback', 'Uploading savegame…', 'pending');
+        var progress = getEl('cloud-transfer-progress');
+        if (progress) { progress.hidden = false; progress.removeAttribute('value'); }
+        var uploadButton = getEl('btn-cloud-upload');
+        if (uploadButton) uploadButton.disabled = true;
+        try {
+            var exported = await api.exportSave(savePath);
+            if (!exported || !exported.bytes) throw new Error('The local savegame could not be exported.');
+            var bytes = exported.bytes instanceof Uint8Array ? exported.bytes : new Uint8Array(exported.bytes);
+            var quotaLimit = cloudState.quota && Number.isFinite(cloudState.quota.max_bytes_per_slot)
+                ? cloudState.quota.max_bytes_per_slot : CLOUD_MAX_BYTES_PER_SLOT;
+            if (bytes.byteLength > quotaLimit) {
+                throw new Error('This savegame exceeds the ' + formatBytes(quotaLimit) + ' cloud slot limit.');
+            }
+            var metadata = exported.metadata || {};
+            var filename = exported.filename || savePath;
+            var metaObj = { build_id: metadata.build_id, newgrfs: Array.isArray(metadata.newgrfs) ? metadata.newgrfs.slice() : [], exported_at: metadata.exported_at || null };
+            var totalNewgrfCount = metaObj.newgrfs.length;
+            var encodedMeta = base64UrlEncodeUtf8(JSON.stringify(metaObj));
+            while (encodedMeta.length > 4096 && metaObj.newgrfs.length) { metaObj.newgrfs.pop(); metaObj.newgrfs_truncated = true; metaObj.newgrf_count = totalNewgrfCount; encodedMeta = base64UrlEncodeUtf8(JSON.stringify(metaObj)); }
+            var headers = {
+                Authorization: 'Bearer ' + session.token,
+                'Content-Type': 'application/octet-stream',
+                'X-Save-Name': encodeURIComponent(filename),
+                'X-Save-Build-Id': metadata.build_id || 'dev',
+                'X-Parent-Revision': cloudState.slotParentRevisions[slot] || '',
+                'X-Save-Sha256': metadata.sha256 || '',
+                'X-Save-Meta': encodedMeta,
+            };
+            var response = await fetch('/api/cloud-saves/slots/' + slot, {
+                method: 'PUT', headers: headers, body: bytes,
+            });
+            var data = await cloudReadJson(response);
+            if (response && (response.status === 200 || response.status === 201)) {
+                if (data && data.revision && data.revision.revision_id) writePersistedCloudParent(session.user.user_id, slot, data.revision.revision_id);
+                cloudState.lastUploadedSave = { path: savePath, sha256: metadata.sha256 || '', filename: filename };
+                cloudState.busy = false;
+                if (progress) progress.hidden = true;
+                await refreshCloudSaves({ silent: true });
+                var hasConflicts = cloudState.slots.some(function(item) { return Array.isArray(item.conflicts) && item.conflicts.length > 0; });
+                setCloudSyncState(hasConflicts ? 'conflict' : 'synced');
+                var success = 'Uploaded ' + filename + ' to Cloud Slot ' + slot + '.';
+                setFeedback('cloud-saves-feedback', success, 'ok');
+                announce(success);
+                return data;
+            }
+            if (response && response.status === 409 && data && data.code === 'CLOUD_SAVE_CONFLICT') {
+                setCloudSyncState('conflict');
+                cloudState.busy = false;
+                if (progress) progress.hidden = true;
+                await refreshCloudSaves({ silent: true });
+                setCloudSyncState('conflict');
+                var conflictText = 'Conflict detected in Slot ' + slot + ': both saves were preserved. Choose which revision to keep.';
+                setFeedback('cloud-saves-feedback', conflictText, 'error');
+                announce(conflictText);
+                return data;
+            }
+            if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
+            if (response && response.status === 403 && data && data.code === 'REGISTERED_ACCOUNT_REQUIRED') { handleCloudAuthExpired(); return null; }
+            throw new Error(cloudErrorText(data, response, 'Cloud upload failed.'));
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            cloudState.busy = false;
+            if (progress) progress.hidden = true;
+            if (uploadButton) uploadButton.disabled = false;
+            updateCloudLocalSaveSelect(api && typeof api.listSaves === 'function' ? api.listSaves() : []);
+        }
+    }
+
+    async function handleCloudRestore(slot, revisionId, fallbackName, expectedSha256, meta) {
+        if (cloudState.busy) return null;
+        var session = readCloudSession();
+        var api = getStorageApi();
+        if (!session || !api || typeof api.importSave !== 'function') {
+            setFeedback('cloud-saves-feedback', 'Cloud restore is unavailable until cloud sign in and local storage are ready.', 'error');
+            return null;
+        }
+        cloudState.busy = true;
+        setCloudSyncState('restoring');
+        setFeedback('cloud-saves-feedback', 'Restoring cloud save…', 'pending');
+        var progress = getEl('cloud-transfer-progress');
+        if (progress) { progress.hidden = false; progress.removeAttribute('value'); }
+        try {
+            var response = await fetch('/api/cloud-saves/slots/' + slot + '/revisions/' + encodeURIComponent(revisionId) + '/download', {
+                method: 'GET',
+                headers: { Authorization: 'Bearer ' + session.token },
+                cache: 'no-store',
+            });
+            if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
+            if (response && response.status === 403) {
+                var authErrorData = await cloudReadJson(response);
+                if (authErrorData && authErrorData.code === 'REGISTERED_ACCOUNT_REQUIRED') { handleCloudAuthExpired(); return null; }
+                throw new Error(cloudErrorText(authErrorData, response, 'Cloud save download failed.'));
+            }
+            if (!response || !response.ok) {
+                var errorData = await cloudReadJson(response);
+                throw new Error(cloudErrorText(errorData, response, 'Cloud save download failed.'));
+            }
+            var bytes = new Uint8Array(await response.arrayBuffer());
+            var headerSha = response.headers && response.headers.get('X-Save-Sha256');
+            if (!/^[a-f0-9]{64}$/i.test(String(headerSha || ''))) {
+                throw new Error('Cloud save verification failed: missing SHA-256 checksum header.');
+            }
+            if (expectedSha256 && String(expectedSha256).toLowerCase() !== String(headerSha).toLowerCase()) {
+                throw new Error('Cloud save verification failed: checksum mismatch with slot metadata.');
+            }
+            var expected = String(headerSha);
+            var actual = await computeSha256Hex(bytes);
+            if (!actual || actual.toLowerCase() !== expected.toLowerCase()) {
+                throw new Error('Cloud save verification failed. The downloaded save was not imported.');
+            }
+            var headerName = response.headers && response.headers.get('X-Save-Name');
+            var saveName = fallbackName || 'cloud-save.sav';
+            if (headerName) {
+                try { saveName = decodeURIComponent(headerName); }
+                catch (_decodeErr) { saveName = fallbackName || 'cloud-save.sav'; }
+            }
+            var result = await api.importSave(saveName, bytes, Object.assign({}, meta || {}, {
+                build_id: response.headers && response.headers.get('X-Save-Build-Id') || (meta && meta.build_id) || 'dev',
+                sha256: expected || actual || '',
+                cloud_slot: slot,
+                cloud_revision_id: revisionId,
+            }));
+            if (result && result.ok === false) throw new Error(result.error || 'The cloud save could not be restored.');
+            renderSavesList();
+            var restoredName = result && result.filename || saveName;
+            setFeedback('cloud-saves-feedback', 'Restored ' + restoredName + ' to local storage.', 'ok');
+            var hasConflicts = cloudState.slots.some(function(item) {
+                return Array.isArray(item.conflicts) && item.conflicts.length > 0;
+            });
+            var slotObj = cloudState.slots.find(function(item) { return Number(item.slot) === Number(slot); });
+            var isCurrent = Boolean(slotObj && slotObj.current && revisionId === slotObj.current.revision_id);
+            if (isCurrent) writePersistedCloudParent(session.user.user_id, slot, revisionId);
+            setCloudSyncState(isCurrent ? (hasConflicts ? 'conflict' : 'synced') : 'restored', isCurrent ? null : 'Restored backup/conflict locally');
+            announce('Restored ' + restoredName + ' to local storage.');
+            return result;
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            cloudState.busy = false;
+            if (progress) progress.hidden = true;
+            updateCloudLocalSaveSelect(api && typeof api.listSaves === 'function' ? api.listSaves() : []);
+        }
+    }
+
+    async function handleCloudResolveConflict(slot, revisionId, action) {
+        if (cloudState.busy) return null;
+        var session = readCloudSession();
+        if (!session) return null;
+        cloudState.busy = true;
+        setFeedback('cloud-saves-feedback', 'Resolving cloud conflict…', 'pending');
+        try {
+            var response = await fetch('/api/cloud-saves/slots/' + slot + '/conflicts/' + encodeURIComponent(revisionId) + '/resolve', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + session.token, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: action }),
+            });
+            var data = await cloudReadJson(response);
+            if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
+            if (response && response.status === 403 && data && data.code === 'REGISTERED_ACCOUNT_REQUIRED') { handleCloudAuthExpired(); return null; }
+            if (!response || !response.ok) throw new Error(cloudErrorText(data, response, 'Could not resolve the cloud conflict.'));
+            cloudState.busy = false;
+            await refreshCloudSaves({ silent: true });
+            var resultingSlot = cloudState.slots.find(function(item) { return Number(item.slot) === Number(slot); });
+            if (action === 'use_conflict') {
+                if (resultingSlot && resultingSlot.current) writePersistedCloudParent(session.user.user_id, slot, resultingSlot.current.revision_id); else clearPersistedCloudParent(session.user.user_id, slot);
+            }
+            var hasConflicts = cloudState.slots.some(function(item) {
+                return Array.isArray(item.conflicts) && item.conflicts.length > 0;
+            });
+            setCloudSyncState(hasConflicts ? 'conflict' : 'idle');
+            var message = action === 'keep_current' ? 'Kept the current cloud save in Slot ' + slot + '.' : 'Used the conflict copy in Slot ' + slot + '.';
+            setFeedback('cloud-saves-feedback', message, 'ok');
+            announce(message);
+            return data;
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            cloudState.busy = false;
+        }
+    }
+
+    async function handleCloudDeleteSlot(slot) {
+        if (cloudState.busy) return null;
+        var session = readCloudSession();
+        if (!session) return null;
+        cloudState.busy = true;
+        try {
+            var response = await fetch('/api/cloud-saves/slots/' + slot, {
+                method: 'DELETE', headers: { Authorization: 'Bearer ' + session.token },
+            });
+            var data = await cloudReadJson(response);
+            if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
+            if (response && response.status === 403 && data && data.code === 'REGISTERED_ACCOUNT_REQUIRED') { handleCloudAuthExpired(); return null; }
+            if (!response || !response.ok) throw new Error(cloudErrorText(data, response, 'Could not delete the cloud slot.'));
+            clearPersistedCloudParent(session.user.user_id, slot);
+            cloudState.busy = false;
+            await refreshCloudSaves({ silent: true });
+            setCloudSyncState(cloudState.slots.some(function(item) { return item.conflicts && item.conflicts.length; }) ? 'conflict' : 'idle');
+            setFeedback('cloud-saves-feedback', 'Deleted Cloud Slot ' + slot + '.', 'ok');
+            return data;
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            cloudState.busy = false;
+        }
+    }
+
+    async function handleCloudDeleteRevision(slot, revisionId) {
+        if (cloudState.busy) return null;
+        var session = readCloudSession();
+        if (!session) return null;
+        var priorSlot = cloudState.slots.find(function(item) { return Number(item.slot) === Number(slot); });
+        var deletedWasCurrent = Boolean(priorSlot && priorSlot.current && priorSlot.current.revision_id === revisionId);
+        cloudState.busy = true;
+        try {
+            var response = await fetch('/api/cloud-saves/slots/' + slot + '/revisions/' + encodeURIComponent(revisionId), {
+                method: 'DELETE', headers: { Authorization: 'Bearer ' + session.token },
+            });
+            var data = await cloudReadJson(response);
+            if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
+            if (response && response.status === 403 && data && data.code === 'REGISTERED_ACCOUNT_REQUIRED') { handleCloudAuthExpired(); return null; }
+            if (!response || !response.ok) throw new Error(cloudErrorText(data, response, 'Could not delete the cloud revision.'));
+            cloudState.busy = false;
+            await refreshCloudSaves({ silent: true });
+            var updatedSlot = cloudState.slots.find(function(item) { return Number(item.slot) === Number(slot); });
+            if (deletedWasCurrent) {
+                if (updatedSlot && updatedSlot.current) writePersistedCloudParent(session.user.user_id, slot, updatedSlot.current.revision_id); else clearPersistedCloudParent(session.user.user_id, slot);
+            }
+            setCloudSyncState(cloudState.slots.some(function(item) { return item.conflicts && item.conflicts.length; }) ? 'conflict' : 'idle');
+            setFeedback('cloud-saves-feedback', 'Deleted cloud save revision from Slot ' + slot + '.', 'ok');
+            return data;
+        } catch (err) {
+            var message = err && err.message ? err.message : String(err);
+            setCloudSyncState('error');
+            setFeedback('cloud-saves-feedback', message, 'error');
+            return null;
+        } finally {
+            cloudState.busy = false;
         }
     }
 
@@ -1754,9 +2493,11 @@
             dialog.showModal();
             syncCanvasCursorState(false);
         }
+        if (dialog.open) refreshCloudSaves();
     }
 
     function closeDialog() {
+        cancelCloudConfirmation();
         var dialog = getEl('saves-dialog');
         if (dialog && dialog.open && typeof dialog.close === 'function') {
             dialog.close();
@@ -2201,6 +2942,42 @@
                 refresh();
             });
         }
+        var cloudRefreshBtn = getEl('btn-refresh-cloud');
+        if (cloudRefreshBtn && typeof cloudRefreshBtn.addEventListener === 'function') {
+            cloudRefreshBtn.addEventListener('click', function() { refreshCloudSaves(); });
+        }
+        var cloudAuthForm = getEl('cloud-auth-form');
+        if (cloudAuthForm && typeof cloudAuthForm.addEventListener === 'function') {
+            cloudAuthForm.addEventListener('submit', function(event) { handleCloudAuthSubmit('login', event); });
+        }
+        var cloudRegisterBtn = getEl('btn-cloud-register');
+        if (cloudRegisterBtn && typeof cloudRegisterBtn.addEventListener === 'function') {
+            cloudRegisterBtn.addEventListener('click', function(event) { handleCloudAuthSubmit('register', event); });
+        }
+        var cloudConfirmYes = getEl('btn-cloud-confirm-yes');
+        var cloudConfirmCancel = getEl('btn-cloud-confirm-cancel');
+        if (cloudConfirmYes) cloudConfirmYes.addEventListener('click', function() { var action=cloudState.pendingConfirmation; cloudState.pendingConfirmation=null; var bar=getEl('cloud-confirm-bar'); if(bar) bar.hidden=true; if(action) action(); });
+        if (cloudConfirmCancel) cloudConfirmCancel.addEventListener('click', function() { cloudState.pendingConfirmation=null; var bar=getEl('cloud-confirm-bar'); if(bar) bar.hidden=true; });
+        var cloudSignOutBtn = getEl('btn-cloud-signout');
+        if (cloudSignOutBtn && typeof cloudSignOutBtn.addEventListener === 'function') {
+            cloudSignOutBtn.addEventListener('click', handleCloudSignOut);
+        }
+        var cloudTogglePasswordBtn = getEl('btn-cloud-toggle-password');
+        if (cloudTogglePasswordBtn && typeof cloudTogglePasswordBtn.addEventListener === 'function') {
+            cloudTogglePasswordBtn.addEventListener('click', function() {
+                var passwordInput = getEl('cloud-password-input');
+                if (!passwordInput) return;
+                var showPassword = passwordInput.type === 'password';
+                passwordInput.type = showPassword ? 'text' : 'password';
+                cloudTogglePasswordBtn.setAttribute('aria-pressed', showPassword ? 'true' : 'false');
+                cloudTogglePasswordBtn.setAttribute('aria-label', showPassword ? 'Hide password' : 'Show password');
+                cloudTogglePasswordBtn.textContent = showPassword ? 'Hide' : 'Show';
+            });
+        }
+        var cloudUploadForm = getEl('cloud-upload-form');
+        if (cloudUploadForm && typeof cloudUploadForm.addEventListener === 'function') {
+            cloudUploadForm.addEventListener('submit', handleCloudUploadSubmit);
+        }
         var persistBtn = getEl('btn-request-persist');
         if (persistBtn && typeof persistBtn.addEventListener === 'function') {
             persistBtn.addEventListener('click', handleRequestPersist);
@@ -2315,6 +3092,18 @@
             openDialog: openDialog,
             closeDialog: closeDialog,
             handleStatus: handleStatus,
+            refreshCloudSaves: refreshCloudSaves,
+            handleCloudAuthSubmit: handleCloudAuthSubmit,
+            handleCloudSignOut: handleCloudSignOut,
+            handleCloudUploadSubmit: handleCloudUploadSubmit,
+            handleCloudRestore: handleCloudRestore,
+            handleCloudResolveConflict: handleCloudResolveConflict,
+            handleCloudDeleteSlot: handleCloudDeleteSlot,
+            handleCloudDeleteRevision: handleCloudDeleteRevision,
+            readLobbySession: readLobbySession,
+            writeLobbySession: writeLobbySession,
+            clearLobbySession: clearLobbySession,
+            setCloudSyncState: setCloudSyncState,
             handleImportClick: handleImportClick,
             handleRequestPersist: handleRequestPersist,
             refreshOfflineStatus: refreshOfflineStatus,

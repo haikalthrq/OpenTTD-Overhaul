@@ -935,6 +935,76 @@
         margin-right: 8px;
         cursor: pointer;
       }
+      #saves-dialog #cloud-saves-section {
+        background: #2e302e; border: 1px solid #101010;
+        box-shadow: inset 1px 1px #181a18, inset -1px -1px #555755;
+        color: #f0f4f0;
+      }
+      #saves-dialog #cloud-saves-section h2,
+      #saves-dialog #cloud-saves-section .feedback { color: #f0f4f0; }
+      #saves-dialog #cloud-saves-section .save-row-meta,
+      #saves-dialog #cloud-saves-section label { color: #c8d2c8; }
+      #saves-dialog #cloud-saves-section .section-header-row,
+      #saves-dialog .cloud-account-bar,
+      #saves-dialog .cloud-auth-fields,
+      #saves-dialog .cloud-upload-fields,
+      #saves-dialog .cloud-password-wrap {
+        align-items: end; display: flex; flex-wrap: wrap; gap: 8px;
+      }
+      #saves-dialog .cloud-account-bar { align-items: center; justify-content: space-between; }
+      #saves-dialog #cloud-offline-banner[hidden], #saves-dialog #cloud-account-bar[hidden],
+      #saves-dialog #cloud-auth-form[hidden], #saves-dialog #cloud-upload-form[hidden],
+      #saves-dialog #cloud-transfer-progress[hidden], #saves-dialog #cloud-slots-list[hidden] { display: none; }
+      #saves-dialog .cloud-auth-form > p { margin: 0 0 8px; }
+      #saves-dialog .cloud-auth-fields, #saves-dialog .cloud-upload-fields { margin-bottom: 8px; }
+      #saves-dialog .cloud-auth-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: end; }
+      #saves-dialog .cloud-field { display: flex; flex: 1 1 170px; flex-direction: column; gap: 3px; min-width: 0; }
+      #saves-dialog .cloud-password-wrap { align-items: stretch; flex-wrap: nowrap; }
+      #saves-dialog .cloud-password-wrap input { flex: 1 1 auto; min-width: 0; }
+      #saves-dialog #cloud-saves-section input, #saves-dialog #cloud-saves-section select {
+        background: #1c1e1c; border: 1px solid #101010; border-radius: 0;
+        box-shadow: inset 1px 1px #101210, inset -1px -1px #4a4c4a;
+        box-sizing: border-box; color: #f0f4f0; font: inherit; min-height: 28px; padding: 4px 6px;
+      }
+      #saves-dialog #cloud-saves-section input:disabled, #saves-dialog #cloud-saves-section select:disabled {
+        background: #383a38; color: #8c928c; cursor: not-allowed;
+      }
+      #saves-dialog .cloud-auth-form .button-row { margin-top: 8px; }
+      #saves-dialog progress#cloud-transfer-progress {
+        background: #1c1e1c; border: 1px solid #101010; border-radius: 0;
+        box-shadow: inset 1px 1px #101210; height: 14px; width: 100%;
+      }
+      #saves-dialog progress#cloud-transfer-progress::-webkit-progress-bar { background: #1c1e1c; }
+      #saves-dialog progress#cloud-transfer-progress::-webkit-progress-value { background: #4c781c; }
+      #saves-dialog progress#cloud-transfer-progress::-moz-progress-bar { background: #4c781c; }
+      #saves-dialog .cloud-slots-list { display: flex; flex-direction: column; gap: 6px; list-style: none; margin: 8px 0 0; padding: 0; }
+      #saves-dialog .cloud-slot-row {
+        background: #222522; border: 1px solid #101010; box-shadow: inset 1px 1px #141614, inset -1px -1px #484a48;
+        color: #f0f4f0; padding: 7px 8px;
+      }
+      #saves-dialog .cloud-slot-badge { border: 1px solid #101010; font-size: 11px; padding: 1px 5px; }
+      #saves-dialog .cloud-slot-badge[data-state="synced"] { background: #2e5418; color: #e8fce0; }
+      #saves-dialog .cloud-slot-badge[data-state="conflict"] { background: #7c3810; color: #fce8c0; }
+      #saves-dialog .cloud-slot-badge[data-state="empty"] { background: #404440; color: #c8d2c8; }
+      #saves-dialog .cloud-slot-heading { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+      #saves-dialog .cloud-slot-revisions { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+      #saves-dialog .cloud-revision-row { align-items: center; display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; }
+      #saves-dialog .cloud-revision-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+      #saves-dialog .cloud-conflict-box {
+        background: #42290e; border: 1px solid #d49030; color: #fcf0d4;
+        display: flex; flex-direction: column; gap: 6px; margin-top: 7px; padding: 4px 7px 7px;
+      }
+      #saves-dialog .cloud-conflict-box .cloud-revision-details,
+      #saves-dialog .cloud-conflict-box .save-row-meta { color: #f8e4b8; }
+      #saves-dialog .cloud-conflict-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+      #saves-dialog .cloud-rev-name { color: #f4f8f4; }
+      #saves-dialog .cloud-rev-meta { color: #a8b4a8; font-size: 11px; }
+      #saves-dialog .cloud-confirm-bar { margin: 8px 0; }
+      #saves-dialog .cloud-confirm-text { margin: 0 0 8px; }
+      #saves-dialog #cloud-saves-feedback { color: #f0f4f0; }
+      #saves-dialog #cloud-saves-feedback[data-kind="ok"] { color: #a8e88c; }
+      #saves-dialog #cloud-saves-feedback[data-kind="error"] { color: #ffb4a8; }
+      #saves-dialog #cloud-offline-banner { background: #3d3018; border: 1px solid #b08830; color: #fce8b2; }
       dialog#bookmarks-dialog {
         background: #9cb8c8; border: 1px solid #101010;
         box-shadow: 0 18px 48px rgba(0, 0, 0, .55), inset 1px 1px #d2e2ec, inset -1px -1px #506878;
@@ -1149,6 +1219,8 @@
           <dl class="kv-grid">
             <dt>Save status</dt>
             <dd id="storage-state-text">Loading&hellip;</dd>
+            <dt>Cloud sync</dt>
+            <dd id="storage-cloud-state-text">Not synced</dd>
             <dt>Last synced (this session)</dt>
             <dd id="storage-last-saved">Never</dd>
             <dt>Build ID</dt>
@@ -1183,6 +1255,68 @@
           <ul id="saves-list" class="saves-list"></ul>
           <p id="saves-scroll-hint" class="save-row-meta saves-scroll-hint" hidden></p>
           <p id="saves-list-feedback" class="feedback" hidden></p>
+        </section>
+
+        <section class="dialog-section" id="cloud-saves-section" aria-labelledby="section-cloud-saves-heading">
+          <div class="section-header-row">
+            <h2 id="section-cloud-saves-heading">Cloud saves (3 slots)</h2>
+            <div>
+              <span id="cloud-quota-text" class="save-row-meta">3 slots · max 25 MiB/slot · 2 revisions</span>
+              <button type="button" id="btn-refresh-cloud" class="btn-secondary btn-small">Refresh</button>
+            </div>
+          </div>
+          <div id="cloud-offline-banner" class="notice-box" hidden>Offline &mdash; cloud saves unavailable. Local saves continue to work.</div>
+          <div id="cloud-account-bar" class="cloud-account-bar" hidden>
+            <span id="cloud-account-text" class="save-row-meta"></span>
+            <button type="button" id="btn-cloud-signout" class="btn-secondary btn-small">Sign out</button>
+          </div>
+          <form id="cloud-auth-form" class="cloud-auth-form" hidden>
+            <p class="save-row-meta">Sign in or register an account to sync up to 3 manual cloud save slots across devices.</p>
+            <div class="cloud-auth-fields">
+              <div class="cloud-field">
+                <label for="cloud-username-input">Username</label>
+                <input type="text" id="cloud-username-input" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="3" maxlength="24" required>
+              </div>
+              <div class="cloud-field">
+                <label for="cloud-password-input">Password</label>
+                <div class="cloud-password-wrap">
+                  <input type="password" id="cloud-password-input" name="password" autocomplete="current-password" minlength="8" maxlength="128" required>
+                  <button type="button" id="btn-cloud-toggle-password" class="btn-secondary btn-small" aria-pressed="false" aria-label="Show password">Show</button>
+                </div>
+              </div>
+            </div>
+            <div class="button-row">
+              <button type="submit" id="btn-cloud-signin" class="btn-primary btn-small">Sign in</button>
+              <button type="button" id="btn-cloud-register" class="btn-secondary btn-small">Register account</button>
+            </div>
+          </form>
+          <form id="cloud-upload-form" class="cloud-upload-form" hidden>
+            <div class="cloud-upload-fields">
+              <div class="cloud-field">
+                <label for="cloud-local-save-select">Local savegame</label>
+                <select id="cloud-local-save-select" name="local_save"></select>
+              </div>
+              <div class="cloud-field">
+                <label for="cloud-slot-select">Cloud slot</label>
+                <select id="cloud-slot-select" name="slot">
+                  <option value="1">Slot 1</option>
+                  <option value="2">Slot 2</option>
+                  <option value="3">Slot 3</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" id="btn-cloud-upload" class="btn-primary btn-small">Upload to cloud</button>
+          </form>
+          <progress id="cloud-transfer-progress" max="100" hidden aria-label="Cloud save transfer progress"></progress>
+          <p id="cloud-saves-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+          <div id="cloud-confirm-bar" class="notice-box notice-danger cloud-confirm-bar" role="region" aria-live="assertive" hidden>
+            <p id="cloud-confirm-text" class="cloud-confirm-text"></p>
+            <div class="button-row">
+              <button type="button" id="btn-cloud-confirm-yes" class="btn-primary btn-small">Confirm</button>
+              <button type="button" id="btn-cloud-confirm-cancel" class="btn-secondary btn-small">Cancel</button>
+            </div>
+          </div>
+          <ul id="cloud-slots-list" class="cloud-slots-list" hidden></ul>
         </section>
 
         <section class="dialog-section" aria-labelledby="section-import-heading">

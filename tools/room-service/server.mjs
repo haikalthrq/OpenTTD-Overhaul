@@ -10,7 +10,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { createRoomApiServer } from './api.mjs';
 import { createRoomOrchestrator } from './orchestrator.mjs';
-import { createRoomStore } from './store.mjs';
+import { createRoomStore, sanitizePublicError } from './store.mjs';
+import { createCloudSaveService } from './cloud_saves.mjs';
 import { candidateNewgrfNames } from './presets.mjs';
 import { createGatewayServer } from '../ws-gateway/server.mjs';
 
@@ -263,6 +264,12 @@ export function createUnifiedPlatformServer(options = {}) {
         log = null,
         store: suppliedStore = null,
         orchestrator: suppliedOrchestrator = null,
+        cloudSavesDir = null,
+        cloudSaveMaxBytes = 25 * 1024 * 1024,
+        cloudSaveMaxTotalGlobalBytes = 2 * 1024 * 1024 * 1024,
+        cloudSaveGcIntervalMs = 15 * 60 * 1000,
+        cloudSaveOrphanGraceMs = 15 * 60 * 1000,
+        trustProxy = false,
     } = options;
 
     if ((tlsCert === null) !== (tlsKey === null)) throw new TypeError('Both tlsCert and tlsKey must be provided together.');
@@ -279,6 +286,35 @@ export function createUnifiedPlatformServer(options = {}) {
     }
     const store = suppliedStore ?? createRoomStore({ dbPath, defaultBuildId, maxTotalRooms });
     const ownsStore = !suppliedStore;
+    const cloudSaves = createCloudSaveService({
+        db: store.db,
+        rootDir: path.resolve(cloudSavesDir ?? path.join(dataRoot, 'cloud-saves')),
+        maxBytesPerSlot: cloudSaveMaxBytes,
+        maxTotalGlobalBytes: cloudSaveMaxTotalGlobalBytes,
+        orphanGraceMs: cloudSaveOrphanGraceMs,
+    });
+    if (!Number.isInteger(cloudSaveGcIntervalMs) || cloudSaveGcIntervalMs < 1) throw new TypeError('cloudSaveGcIntervalMs must be a positive integer.');
+    const logCloudCleanup = (event, summary) => {
+        if (typeof log !== 'function') return;
+        try { log({ event, ...summary }); } catch {}
+    };
+    try {
+        const startupGc = cloudSaves.pruneOrphanObjects();
+        if (startupGc.deleted_blobs + startupGc.deleted_manifests + startupGc.deleted_tmp > 0) {
+            logCloudCleanup('cloud_save_gc_startup', startupGc);
+        }
+    } catch (error) {
+        logCloudCleanup('cloud_save_gc_failed', { error: sanitizePublicError(error?.message) ?? 'Cloud save cleanup failed.' });
+    }
+    const cloudSaveGcTimer = setInterval(() => {
+        try {
+            const summary = cloudSaves.pruneOrphanObjects();
+            if (summary.deleted_blobs + summary.deleted_manifests + summary.deleted_tmp > 0) logCloudCleanup('cloud_save_gc_periodic', summary);
+        } catch (error) {
+            logCloudCleanup('cloud_save_gc_failed', { error: sanitizePublicError(error?.message) ?? 'Cloud save cleanup failed.' });
+        }
+    }, cloudSaveGcIntervalMs);
+    cloudSaveGcTimer.unref();
     const orchestrator = suppliedOrchestrator ?? createRoomOrchestrator({
         store,
         dataRoot,
@@ -300,6 +336,7 @@ export function createUnifiedPlatformServer(options = {}) {
     const apiServer = createRoomApiServer({
         store,
         orchestrator,
+        cloudSaves,
         defaultBuildId,
         allowedOrigins,
         allowServerAdminBootstrap,
@@ -328,6 +365,7 @@ export function createUnifiedPlatformServer(options = {}) {
         },
         autoListen: false,
         wsPathPrefix,
+        trustProxy,
         log: log ?? (() => {}),
     });
     const ticketTargetResolver = createTicketTargetResolver({ store, orchestrator, wsPathPrefix });
@@ -509,6 +547,7 @@ export function createUnifiedPlatformServer(options = {}) {
     function close() {
         if (closingPromise) return closingPromise;
         closingPromise = (async () => {
+            clearInterval(cloudSaveGcTimer);
             const closeTasks = [gateway.close()];
             if (ownsOrchestrator) closeTasks.push(orchestrator.shutdownAll());
             const outcomes = await Promise.allSettled(closeTasks);
@@ -525,7 +564,7 @@ export function createUnifiedPlatformServer(options = {}) {
         return closingPromise;
     }
 
-    return { server, store, orchestrator, gateway, expectedRevision: verifiedExpectedRevision, listen, close, getAddress };
+    return { server, store, orchestrator, gateway, cloudSaves, expectedRevision: verifiedExpectedRevision, listen, close, getAddress };
 }
 
 function formatHelp() {
@@ -537,6 +576,10 @@ function formatHelp() {
         '  --listen-port <port>',
         '  --db-path <path>',
         '  --data-root <path>',
+        '  --cloud-saves-dir <path>',
+        '  --cloud-save-max-bytes <n>',
+        '  --cloud-save-max-global-bytes <n>',
+        '  --cloud-save-gc-interval-ms <n>',
         '  --binary-path <path>',
         '  --baseset-path <path>',
         '  --newgrf-cache-dir <dir>',
@@ -551,6 +594,7 @@ function formatHelp() {
         '  --tls-cert <file>',
         '  --tls-key <file>',
         '  --allow-admin-bootstrap',
+        '  --trust-proxy',
         '  --admin-bootstrap-secret <secret>',
         '  --help',
     ].join('\n');
@@ -561,6 +605,7 @@ function parseCliArgs(argv) {
     const flags = new Map([
         ['--listen-host', 'listenHost'], ['--listen-port', 'listenPort'], ['--db-path', 'dbPath'],
         ['--data-root', 'dataRoot'], ['--binary-path', 'binaryPath'], ['--baseset-path', 'basesetPath'],
+        ['--cloud-saves-dir', 'cloudSavesDir'], ['--cloud-save-max-bytes', 'cloudSaveMaxBytes'], ['--cloud-save-max-global-bytes', 'cloudSaveMaxTotalGlobalBytes'], ['--cloud-save-gc-interval-ms', 'cloudSaveGcIntervalMs'],
         ['--newgrf-cache-dir', 'newgrfCacheDir'], ['--expected-revision', 'expectedRevision'],
         ['--backend', 'backend'], ['--docker-image', 'dockerImage'],
         ['--max-running-rooms', 'maxRunningRooms'], ['--max-total-rooms', 'maxTotalRooms'],
@@ -572,6 +617,10 @@ function parseCliArgs(argv) {
         if (arg === '--help' || arg === '-h') return { help: true };
         if (arg === '--allow-admin-bootstrap') {
             values.allowServerAdminBootstrap = true;
+            continue;
+        }
+        if (arg === '--trust-proxy') {
+            values.trustProxy = true;
             continue;
         }
         const equalAt = arg.indexOf('=');
@@ -601,6 +650,9 @@ async function runCli(argv) {
         listenPort: args.listenPort === undefined ? 0 : Number(args.listenPort),
         maxRunningRooms: args.maxRunningRooms === undefined ? 8 : Number(args.maxRunningRooms),
         maxTotalRooms: args.maxTotalRooms === undefined ? 16 : Number(args.maxTotalRooms),
+        cloudSaveMaxBytes: args.cloudSaveMaxBytes === undefined ? 25 * 1024 * 1024 : Number(args.cloudSaveMaxBytes),
+        cloudSaveMaxTotalGlobalBytes: args.cloudSaveMaxTotalGlobalBytes === undefined ? 2 * 1024 * 1024 * 1024 : Number(args.cloudSaveMaxTotalGlobalBytes),
+        cloudSaveGcIntervalMs: args.cloudSaveGcIntervalMs === undefined ? 15 * 60 * 1000 : Number(args.cloudSaveGcIntervalMs),
         tlsCert,
         tlsKey,
         defaultBuildId: buildId,

@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { sanitizePublicError } from './store.mjs';
 import {
@@ -10,7 +11,7 @@ import {
 const BODY_LIMIT = 65536;
 
 export function sanitizeLogFields(fields) {
-    const secretKey = /token|secret|password|authorization|invite|ticket|cookie/i;
+    const secretKey = /token|secret|password|authorization|invite|ticket|cookie|save-meta/i;
     function visit(value, key = '') {
         if (secretKey.test(key)) return '[REDACTED]';
         if ((key === 'url' || key === 'path') && typeof value === 'string') return value.split('?')[0];
@@ -103,16 +104,83 @@ export function createRoomApiServer(options = {}) {
         awaitOrchestratorStart = false,
         isPresetAvailable = null,
         authRateLimitPerMin = 20,
+        loginUsernameRateLimitPerMin = 10,
+        trustProxy = false,
+        cloudSaves = null,
     } = options;
     if (!store) throw new TypeError('createRoomApiServer requires a room store.');
     if (isPresetAvailable !== null && typeof isPresetAvailable !== 'function') throw new TypeError('isPresetAvailable must be a function or null.');
     if (!Number.isInteger(authRateLimitPerMin) || authRateLimitPerMin < 0) throw new TypeError('authRateLimitPerMin must be a non-negative integer.');
+    if (!Number.isInteger(loginUsernameRateLimitPerMin) || loginUsernameRateLimitPerMin < 0) throw new TypeError('loginUsernameRateLimitPerMin must be a non-negative integer.');
+    if (typeof trustProxy !== 'boolean') throw new TypeError('trustProxy must be a boolean.');
 
     const originAllowlist = new Set(allowedOrigins);
-    const authRequestTimesByIp = new Map();
+    const authRequestTimesByBucket = new Map();
+    const loginRequestTimesByUsername = new Map();
+    let activeCloudSaves = cloudSaves;
     const writeLog = (fields) => {
         try { log(sanitizeLogFields(fields)); } catch {}
     };
+
+    function getClientIp(req) {
+        const remoteAddress = req.socket?.remoteAddress || 'unknown';
+        if (!trustProxy) return remoteAddress;
+        const forwarded = req.headers['x-forwarded-for'];
+        const forwardedChain = Array.isArray(forwarded) ? forwarded.join(',') : forwarded;
+        if (typeof forwardedChain === 'string') {
+            const parts = forwardedChain.split(',').map((part) => part.trim()).filter(Boolean);
+            if (parts.length > 0) return parts[parts.length - 1];
+        }
+        return remoteAddress;
+    }
+
+    function pruneRateLimitMap(map, cutoff, maxEntries = 4096) {
+        for (const [key, timestamps] of map) {
+            if (timestamps.every((timestamp) => timestamp <= cutoff)) map.delete(key);
+        }
+        if (map.size >= maxEntries) {
+            const ordered = [...map.entries()].sort((a, b) => Math.min(...a[1]) - Math.min(...b[1]));
+            const removeCount = map.size - maxEntries + 1;
+            for (let index = 0; index < removeCount; index++) map.delete(ordered[index][0]);
+        }
+    }
+
+    function rejectRateLimited(res, pathname, extraHeaders) {
+        json(res, 429, { code: 'RATE_LIMITED', error: 'Too many authentication requests; try again later.' }, {
+            ...extraHeaders,
+            'Retry-After': '60',
+        });
+        writeLog({ event: 'request_rejected', method: 'POST', path: pathname, status: 429, code: 'RATE_LIMITED' });
+        return false;
+    }
+
+    function rateLimitAuthRequest(req, res, pathname, extraHeaders, action) {
+        if (authRateLimitPerMin === 0) return true;
+        const requestTime = Date.now();
+        pruneRateLimitMap(authRequestTimesByBucket, requestTime - 60000);
+        const bucket = `${action}:${getClientIp(req)}`;
+        const activeTimes = (authRequestTimesByBucket.get(bucket) || []).filter((timestamp) => timestamp > requestTime - 60000);
+        if (activeTimes.length >= authRateLimitPerMin) return rejectRateLimited(res, pathname, extraHeaders);
+        activeTimes.push(requestTime);
+        authRequestTimesByBucket.set(bucket, activeTimes);
+        return true;
+    }
+
+    function rateLimitLoginUsername(username, res, pathname, extraHeaders) {
+        if (loginUsernameRateLimitPerMin === 0) return true;
+        const requestTime = Date.now();
+        pruneRateLimitMap(loginRequestTimesByUsername, requestTime - 60000);
+        const usernameNorm = typeof username === 'string' ? username.trim().toLowerCase().slice(0, 64) : '';
+        const activeTimes = (loginRequestTimesByUsername.get(usernameNorm) || []).filter((timestamp) => timestamp > requestTime - 60000);
+        if (activeTimes.length >= loginUsernameRateLimitPerMin) return rejectRateLimited(res, pathname, extraHeaders);
+        activeTimes.push(requestTime);
+        loginRequestTimesByUsername.set(usernameNorm, activeTimes);
+        return true;
+    }
+
+    function cloudUnavailable(res, extraHeaders) {
+        json(res, 503, { code: 'CLOUD_SAVES_UNAVAILABLE', error: 'Cloud saves are unavailable.' }, extraHeaders);
+    }
 
     async function handleApiRequest(req, res) {
         const method = String(req.method || 'GET').toUpperCase();
@@ -163,6 +231,17 @@ export function createRoomApiServer(options = {}) {
             }
             return true;
         };
+        const needRegisteredUser = () => {
+            if (!needUser()) return false;
+            if (user.account_type !== 'registered') {
+                json(res, 403, {
+                    code: 'REGISTERED_ACCOUNT_REQUIRED',
+                    error: 'Sign in with a registered account to use cloud saves.',
+                }, extraHeaders);
+                return false;
+            }
+            return true;
+        };
         const inviteToken = typeof req.headers['x-room-invite'] === 'string' ? req.headers['x-room-invite'] : null;
         const roomMatch = pathname.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)(?:\/(manifest|invite\/rotate|invite\/revoke|members(?:\/([a-zA-Z0-9_-]+))?|sessions|sleep|wake|snapshots))?$/);
         const roomId = roomMatch?.[1] ?? null;
@@ -175,6 +254,7 @@ export function createRoomApiServer(options = {}) {
                     default_build_id: defaultBuildId,
                     build_launch_path: buildLaunchPath || `/builds/${defaultBuildId}/openttd.html`,
                     ws_path_prefix: wsPathPrefix,
+                    cloud_saves: activeCloudSaves ? activeCloudSaves.getQuotaConfig() : { enabled: false },
                 }, extraHeaders);
             } else if (method === 'GET' && pathname === '/api/health') {
                 json(res, 200, { ok: true, service: 'openttd-room-api' }, extraHeaders);
@@ -187,22 +267,32 @@ export function createRoomApiServer(options = {}) {
                     min_players: MIN_PLAYERS, max_players: MAX_PLAYERS,
                     min_starting_year: MIN_STARTING_YEAR, max_starting_year: MAX_STARTING_YEAR,
                 } }, extraHeaders);
+            } else if (method === 'POST' && pathname === '/api/auth/register') {
+                if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:register')) return;
+                const body = await readJsonBody(req);
+                const isServerAdmin = Boolean(allowServerAdminBootstrap && adminBootstrapSecret && adminSecretMatches(body.admin_secret, adminBootstrapSecret));
+                const account = await store.registerAccount({
+                    username: body.username,
+                    password: body.password,
+                    displayName: body.display_name,
+                    isServerAdmin,
+                });
+                json(res, 201, account, extraHeaders);
+                writeLog({ event: 'account_registered', user_id: account.user.user_id, is_server_admin: isServerAdmin, status: 201 });
+            } else if (method === 'POST' && pathname === '/api/auth/login') {
+                if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:login')) return;
+                const body = await readJsonBody(req);
+                if (!rateLimitLoginUsername(body.username, res, pathname, extraHeaders)) return;
+                const account = await store.authenticateAccount({ username: body.username, password: body.password });
+                json(res, 200, account, extraHeaders);
+                writeLog({ event: 'account_authenticated', user_id: account.user.user_id, status: 200 });
+            } else if (method === 'POST' && pathname === '/api/auth/logout') {
+                if (!needUser()) return;
+                store.revokeSessionToken(authRaw);
+                json(res, 200, { ok: true }, extraHeaders);
+                writeLog({ event: 'session_revoked', user_id: user.user_id, status: 200 });
             } else if (method === 'POST' && pathname === '/api/auth/session') {
-                if (authRateLimitPerMin > 0) {
-                    const requestTime = Date.now();
-                    const ip = req.socket?.remoteAddress || 'unknown';
-                    const activeTimes = (authRequestTimesByIp.get(ip) || []).filter((timestamp) => timestamp > requestTime - 60000);
-                    if (activeTimes.length >= authRateLimitPerMin) {
-                        json(res, 429, { code: 'RATE_LIMITED', error: 'Too many session requests; try again later.' }, {
-                            ...extraHeaders,
-                            'Retry-After': '60',
-                        });
-                        writeLog({ event: 'request_rejected', method, path: pathname, status: 429, code: 'RATE_LIMITED' });
-                        return;
-                    }
-                    activeTimes.push(requestTime);
-                    authRequestTimesByIp.set(ip, activeTimes);
-                }
+                if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:session')) return;
                 const body = await readJsonBody(req);
                 if (typeof body.display_name !== 'string' || body.display_name.trim().length < 2 || body.display_name.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(body.display_name)) {
                     json(res, 400, { error: 'display_name must contain 2 to 32 characters and no control characters.' }, extraHeaders);
@@ -215,6 +305,110 @@ export function createRoomApiServer(options = {}) {
             } else if (method === 'GET' && pathname === '/api/auth/me') {
                 if (!needUser()) return;
                 json(res, 200, { user }, extraHeaders);
+            } else if (pathname === '/api/cloud-saves' && method === 'GET') {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                json(res, 200, activeCloudSaves.listSlots(user.user_id), extraHeaders);
+            } else if (method === 'PUT' && /^\/api\/cloud-saves\/slots\/[^/]+$/.test(pathname)) {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const slot = Number(pathname.split('/').at(-1));
+                const rawSaveName = req.headers['x-save-name'];
+                let saveName = rawSaveName;
+                if (typeof rawSaveName === 'string') {
+                    try { saveName = decodeURIComponent(rawSaveName); }
+                    catch { throw Object.assign(new Error('Save name header is not valid URI encoding.'), { code: 'INVALID_SAVE_NAME', statusCode: 400 }); }
+                }
+                const buildId = typeof req.headers['x-save-build-id'] === 'string' ? req.headers['x-save-build-id'] : defaultBuildId;
+                const parentRevision = typeof req.headers['x-parent-revision'] === 'string' ? req.headers['x-parent-revision'] : null;
+                const expectedSha256 = typeof req.headers['x-save-sha256'] === 'string' ? req.headers['x-save-sha256'] : null;
+                let metadata = {};
+                const metadataHeader = req.headers['x-save-meta'];
+                if (metadataHeader !== undefined) {
+                    if (typeof metadataHeader !== 'string' || Buffer.byteLength(metadataHeader, 'utf8') > 16 * 1024) {
+                        throw Object.assign(new Error('Save metadata header exceeds 16384 bytes.'), { code: 'INVALID_SAVE_METADATA', statusCode: 400 });
+                    }
+                    try {
+                        const parsed = JSON.parse(Buffer.from(metadataHeader, 'base64url').toString('utf8'));
+                        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+                        metadata = parsed;
+                    } catch {
+                        throw Object.assign(new Error('Save metadata header must contain base64url encoded JSON object data.'), { code: 'INVALID_SAVE_METADATA', statusCode: 400 });
+                    }
+                }
+                const guard = activeCloudSaves.beginUploadGuard({ ownerId: user.user_id, slot, parentRevision });
+                try {
+                    const uploaded = await activeCloudSaves.streamUploadToTemp(req, { expectedSha256 });
+                    const result = activeCloudSaves.commitUpload({
+                        ownerId: user.user_id,
+                        slot,
+                        parentRevision,
+                        saveName,
+                        buildId,
+                        ...uploaded,
+                        metadata,
+                    });
+                    json(res, result.httpStatus, result, extraHeaders);
+                    writeLog({ event: 'cloud_save_uploaded', user_id: user.user_id, slot, status: result.httpStatus, code: result.code ?? null });
+                } finally {
+                    guard.release();
+                }
+            } else if (method === 'GET' && /^\/api\/cloud-saves\/slots\/[^/]+\/revisions\/[^/]+\/download$/.test(pathname)) {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const match = pathname.match(/^\/api\/cloud-saves\/slots\/([^/]+)\/revisions\/([^/]+)\/download$/);
+                const { revision, filePath } = await activeCloudSaves.openRevisionForDownload({ ownerId: user.user_id, slot: Number(match[1]), revisionId: match[2] });
+                const asciiName = revision.save_name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+                res.writeHead(200, {
+                    'Content-Type': 'application/octet-stream',
+                    'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(revision.save_name)}`,
+                    'Content-Length': revision.size_bytes,
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                    'Referrer-Policy': 'no-referrer',
+                    'X-Save-Revision': revision.revision_id,
+                    'X-Save-Sha256': revision.sha256,
+                    'X-Save-Build-Id': revision.build_id,
+                    'X-Save-Name': encodeURIComponent(revision.save_name),
+                    'X-Save-Codec': revision.codec,
+                    ...extraHeaders,
+                });
+                const stream = fs.createReadStream(filePath);
+                stream.on('error', () => res.destroy());
+                stream.pipe(res);
+                writeLog({ event: 'cloud_save_downloaded', user_id: user.user_id, slot: revision.slot, revision_id: revision.revision_id, status: 200 });
+                return;
+            } else if (method === 'POST' && /^\/api\/cloud-saves\/slots\/[^/]+\/conflicts\/[^/]+\/resolve$/.test(pathname)) {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const match = pathname.match(/^\/api\/cloud-saves\/slots\/([^/]+)\/conflicts\/([^/]+)\/resolve$/);
+                const body = await readJsonBody(req);
+                const slot = activeCloudSaves.resolveConflict({ ownerId: user.user_id, slot: Number(match[1]), revisionId: match[2], action: body.action });
+                json(res, 200, slot, extraHeaders);
+            } else if (method === 'DELETE' && /^\/api\/cloud-saves\/slots\/[^/]+$/.test(pathname)) {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const slot = activeCloudSaves.deleteSlot({ ownerId: user.user_id, slot: Number(pathname.split('/').at(-1)) });
+                json(res, 200, slot, extraHeaders);
+            } else if (method === 'DELETE' && /^\/api\/cloud-saves\/slots\/[^/]+\/revisions\/[^/]+$/.test(pathname)) {
+                if (!needRegisteredUser()) return;
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const match = pathname.match(/^\/api\/cloud-saves\/slots\/([^/]+)\/revisions\/([^/]+)$/);
+                const slot = activeCloudSaves.deleteRevision({ ownerId: user.user_id, slot: Number(match[1]), revisionId: match[2] });
+                json(res, 200, slot, extraHeaders);
+            } else if (method === 'POST' && pathname === '/api/admin/cloud-saves/gc') {
+                if (!needUser()) return;
+                if (user.is_server_admin !== true) {
+                    json(res, 403, { code: 'FORBIDDEN', error: 'Only a server admin can run cloud save cleanup.' }, extraHeaders);
+                    return;
+                }
+                if (!activeCloudSaves) { cloudUnavailable(res, extraHeaders); return; }
+                const body = await readJsonBody(req);
+                if (body.grace_ms !== undefined && (!Number.isInteger(body.grace_ms) || body.grace_ms < 0)) {
+                    throw Object.assign(new Error('grace_ms must be a non-negative integer.'), { code: 'INVALID_GRACE', statusCode: 400 });
+                }
+                const summary = activeCloudSaves.pruneOrphanObjects(body.grace_ms === undefined ? {} : { graceMs: body.grace_ms });
+                json(res, 200, summary, extraHeaders);
             } else if (method === 'POST' && pathname === '/api/rooms') {
                 if (!needUser()) return;
                 const key = req.headers['idempotency-key'];
@@ -389,15 +583,19 @@ export function createRoomApiServer(options = {}) {
             }
             writeLog({ event: 'request', method, path: pathname, status: res.statusCode });
         } catch (error) {
-            const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 400;
+            const statusCode = Number.isInteger(error?.statusCode)
+                ? error.statusCode
+                : error instanceof SyntaxError || error instanceof TypeError ? 400 : 500;
             const code = typeof error?.code === 'string' ? error.code : undefined;
-            json(res, statusCode, { ...(code ? { code } : {}), error: safeErrorMessage(error) }, extraHeaders);
+            const fallback = statusCode >= 500 ? 'Internal server error.' : 'Request failed.';
+            json(res, statusCode, { ...(code ? { code } : {}), error: safeErrorMessage(error, fallback) }, extraHeaders);
             writeLog({ event: 'request_error', method, path: pathname, status: statusCode, code: code ?? null });
         }
     }
 
     const server = createServer((req, res) => { void handleApiRequest(req, res); });
     server.handleApiRequest = handleApiRequest;
+    server.configureCloudSaves = (service) => { activeCloudSaves = service ?? null; };
     latestHandler = handleApiRequest;
     if (autoListen) {
         server.ready = new Promise((resolve, reject) => {
@@ -424,8 +622,9 @@ export function handleApiRequest(req, res) {
     return latestHandler(req, res);
 }
 
-export function configureRoomApiHandler(server) {
+export function configureRoomApiHandler(server, { cloudSaves = null } = {}) {
     if (!server?.handleApiRequest) throw new TypeError('Expected a room API server.');
+    server.configureCloudSaves?.(cloudSaves);
     latestHandler = server.handleApiRequest;
     return server;
 }

@@ -1,10 +1,12 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { getPresetById, validateRoomCreateOptions } from './presets.mjs';
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const randomHex = (bytes = 8) => randomBytes(bytes).toString('hex');
 const opaque = (prefix) => `${prefix}_${randomHex(24)}`;
+const scryptAsync = promisify(scrypt);
 
 function codedError(message, code, statusCode) {
     const error = new Error(message);
@@ -156,10 +158,28 @@ export function createRoomStore(options = {}) {
         }
     }
     ensureColumn('users', 'expires_at', 'INTEGER');
+    ensureColumn('users', 'username', 'TEXT');
+    ensureColumn('users', 'username_norm', 'TEXT');
+    ensureColumn('users', 'password_hash', 'TEXT');
+    ensureColumn('users', 'password_salt', 'TEXT');
     ensureColumn('rooms', 'has_been_ready', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('rooms', 'source_snapshot_id', 'TEXT');
     ensureColumn('rooms', 'deleted_at', 'INTEGER');
     ensureColumn('room_memberships', 'granted_invite_version', 'INTEGER');
+
+    db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_norm
+            ON users(username_norm) WHERE username_norm IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            token_hash TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            revoked_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+    `);
 
     const roomById = db.prepare('SELECT * FROM rooms WHERE room_id = ?');
     const membershipByIds = db.prepare('SELECT room_id, user_id, room_role, company_id, granted_invite_version, joined_at FROM room_memberships WHERE room_id = ? AND user_id = ?');
@@ -197,22 +217,142 @@ export function createRoomStore(options = {}) {
         const token = opaque('sess');
         const created_at = now();
         const expires_at = created_at + sessionTtlMs;
-        db.prepare('INSERT INTO users (user_id, display_name, is_server_admin, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(user_id, displayName.trim(), isServerAdmin ? 1 : 0, sha256(token), created_at, expires_at);
+        const token_hash = sha256(token);
+        withTransaction(db, () => {
+            db.prepare('INSERT INTO users (user_id, display_name, is_server_admin, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+                .run(user_id, displayName.trim(), isServerAdmin ? 1 : 0, token_hash, created_at, expires_at);
+            db.prepare('INSERT INTO user_sessions (session_id, user_id, token_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)')
+                .run(`us_${randomHex()}`, user_id, token_hash, created_at, expires_at);
+        });
         return {
-            user: { user_id, display_name: displayName.trim(), is_server_admin: Boolean(isServerAdmin), created_at, expires_at },
+            user: { user_id, username: null, display_name: displayName.trim(), account_type: 'guest', is_server_admin: Boolean(isServerAdmin), created_at, expires_at },
             token,
         };
+    }
+
+    function validateDisplayName(value, fallback = null) {
+        const displayName = value === undefined && fallback !== null ? fallback : value;
+        if (typeof displayName !== 'string' || displayName.trim().length < 2 || displayName.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(displayName)) {
+            throw codedError('displayName must contain 2 to 32 characters and no control characters.', 'INVALID_DISPLAY_NAME', 400);
+        }
+        return displayName.trim();
+    }
+
+    function registeredUserView(row) {
+        return {
+            user_id: row.user_id,
+            username: row.username,
+            display_name: row.display_name,
+            account_type: 'registered',
+            is_server_admin: Boolean(row.is_server_admin),
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        };
+    }
+
+    async function registerAccount({ username, password, displayName, isServerAdmin = false } = {}) {
+        if (typeof username !== 'string' || username.trim().length < 3 || username.trim().length > 24 || !/^[A-Za-z0-9][A-Za-z0-9_.-]{2,23}$/.test(username.trim())) {
+            throw codedError('username must contain 3 to 24 letters, numbers, dots, underscores, or hyphens.', 'INVALID_USERNAME', 400);
+        }
+        if (typeof password !== 'string' || password.length < 8 || password.length > 128 || password.includes('\u0000')) {
+            throw codedError('password must contain 8 to 128 characters and no NUL character.', 'INVALID_PASSWORD', 400);
+        }
+        const normalizedUsername = username.trim();
+        const usernameNorm = normalizedUsername.toLowerCase();
+        const normalizedDisplayName = validateDisplayName(displayName, normalizedUsername);
+        const salt = randomBytes(16).toString('hex');
+        const passwordHash = (await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1 })).toString('hex');
+        const user_id = `u_${randomHex()}`;
+        const token = opaque('sess');
+        const token_hash = sha256(token);
+        const created_at = now();
+        const expires_at = created_at + sessionTtlMs;
+        const user = withTransaction(db, () => {
+            if (db.prepare('SELECT user_id FROM users WHERE username_norm = ?').get(usernameNorm)) {
+                throw codedError('Username is already registered.', 'USERNAME_TAKEN', 409);
+            }
+            db.prepare(`INSERT INTO users (user_id, display_name, is_server_admin, token_hash, created_at, expires_at, username, username_norm, password_hash, password_salt)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+                user_id, normalizedDisplayName, isServerAdmin ? 1 : 0, token_hash, created_at, expires_at,
+                normalizedUsername, usernameNorm, passwordHash, salt,
+            );
+            db.prepare('INSERT INTO user_sessions (session_id, user_id, token_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)')
+                .run(`us_${randomHex()}`, user_id, token_hash, created_at, expires_at);
+            return registeredUserView({ user_id, username: normalizedUsername, display_name: normalizedDisplayName, is_server_admin: isServerAdmin, created_at, expires_at });
+        });
+        return { user, token };
+    }
+
+    async function authenticateAccount({ username, password } = {}) {
+        if (typeof username !== 'string' || username.trim().length === 0 || typeof password !== 'string' || password.length === 0) {
+            throw codedError('username and password are required.', 'INVALID_CREDENTIALS', 401);
+        }
+        const usernameNorm = username.trim().toLowerCase();
+        const row = db.prepare('SELECT user_id, username, display_name, username_norm, password_hash, password_salt, is_server_admin, created_at FROM users WHERE username_norm = ?').get(usernameNorm);
+        if (!row || !row.password_hash) {
+            await scryptAsync(password, '0'.repeat(32), 64, { N: 16384, r: 8, p: 1 });
+            throw codedError('Invalid username or password.', 'INVALID_CREDENTIALS', 401);
+        }
+        const computed = await scryptAsync(password, row.password_salt, 64, { N: 16384, r: 8, p: 1 });
+        const expected = Buffer.from(row.password_hash, 'hex');
+        if (expected.length !== computed.length || !timingSafeEqual(computed, expected)) {
+            throw codedError('Invalid username or password.', 'INVALID_CREDENTIALS', 401);
+        }
+        const token = opaque('sess');
+        const token_hash = sha256(token);
+        const created_at = now();
+        const expires_at = created_at + sessionTtlMs;
+        withTransaction(db, () => {
+            db.prepare('INSERT INTO user_sessions (session_id, user_id, token_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)')
+                .run(`us_${randomHex()}`, row.user_id, token_hash, created_at, expires_at);
+        });
+        return {
+            user: registeredUserView({ ...row, created_at: row.created_at, expires_at }),
+            token,
+        };
+    }
+
+    function revokeSessionToken(rawToken) {
+        if (typeof rawToken !== 'string' || rawToken.length < 8 || rawToken.length > 512) return false;
+        const tokenHash = sha256(rawToken);
+        return withTransaction(db, () => {
+            const session = db.prepare('SELECT session_id FROM user_sessions WHERE token_hash = ?').get(tokenHash);
+            const legacy = db.prepare('SELECT user_id FROM users WHERE token_hash = ?').get(tokenHash);
+            if (!session && !legacy) return false;
+            if (session) {
+                db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL').run(now(), session.session_id);
+            }
+            if (legacy) {
+                db.prepare('UPDATE users SET token_hash = ? WHERE user_id = ? AND token_hash = ?').run(sha256(opaque('revoked')), legacy.user_id, tokenHash);
+            }
+            return true;
+        });
     }
 
     function authenticateToken(rawToken) {
         if (typeof rawToken !== 'string' || rawToken.length < 8 || rawToken.length > 512) return null;
         const tokenHash = sha256(rawToken);
-        const row = db.prepare(`SELECT ${USER_COLUMNS}, token_hash FROM users WHERE token_hash = ?`).get(tokenHash);
+        const session = db.prepare(`SELECT s.session_id, s.token_hash AS session_token_hash, s.expires_at AS session_expires_at, s.revoked_at,
+            u.user_id, u.username, u.username_norm, u.display_name, u.is_server_admin, u.created_at
+            FROM user_sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = ?`).get(tokenHash);
+        if (session) {
+            if (!safeEqualHex(session.session_token_hash, tokenHash) || session.revoked_at !== null || session.session_expires_at <= now()) return null;
+            return {
+                user_id: session.user_id,
+                username: session.username ?? null,
+                display_name: session.display_name,
+                account_type: session.username_norm ? 'registered' : 'guest',
+                is_server_admin: Boolean(session.is_server_admin),
+                created_at: session.created_at,
+            };
+        }
+        const row = db.prepare(`SELECT ${USER_COLUMNS}, username, username_norm, token_hash FROM users WHERE token_hash = ?`).get(tokenHash);
         if (!row || !safeEqualHex(row.token_hash, tokenHash) || (row.expires_at !== null && row.expires_at <= now())) return null;
         return {
             user_id: row.user_id,
+            username: row.username ?? null,
             display_name: row.display_name,
+            account_type: row.username_norm ? 'registered' : 'guest',
             is_server_admin: Boolean(row.is_server_admin),
             created_at: row.created_at,
         };
@@ -509,8 +649,12 @@ export function createRoomStore(options = {}) {
     }
 
     return {
+        db,
         close: () => db.close(),
         createUserSession,
+        registerAccount,
+        authenticateAccount,
+        revokeSessionToken,
         authenticateToken,
         createRoomIdempotent,
         getRoomInternal,

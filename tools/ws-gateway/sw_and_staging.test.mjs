@@ -2224,6 +2224,32 @@ describe('Round 5 service worker regression gates', () => {
     });
 });
 
+describe('Cloud save service worker bypass', () => {
+    test('passes cloud save API and revision downloads through without cache reads or writes', async () => {
+        let cacheReads = 0;
+        let cacheWrites = 0;
+        const sw = loadServiceWorker({
+            scope: 'https://game.example.com/',
+            onMatch: async () => { cacheReads++; },
+            onPut: async () => { cacheWrites++; },
+            fetchImpl: async (url) => makeMockResponse('network', { url: String(url) }),
+        });
+        const urls = [
+            'https://game.example.com/api/cloud-saves',
+            'https://game.example.com/api/cloud-saves/slots/1/revisions/csr_123/download',
+        ];
+        for (const url of urls) {
+            const result = await sw.dispatchFetch(makeMockRequest(url, { headers: { authorization: 'Bearer cloud-token' } }));
+            assert.equal(result.responded, false, url);
+            assert.equal(result.response, null, url);
+        }
+        assert.equal(cacheReads, 0);
+        assert.equal(cacheWrites, 0);
+        assert.equal(sw.cacheEnv.putOrder.length, 0);
+        assert.equal(sw.fetchCalls.length, 0);
+    });
+});
+
 describe('Round 5 staging regression gates', () => {
     const COMMIT = 'a1'.repeat(20);
     const BANNER = '[DEVELOPMENT BUILD — DIRTY WORKING TREE]';

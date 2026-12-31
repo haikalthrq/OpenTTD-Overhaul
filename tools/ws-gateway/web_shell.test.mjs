@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,6 @@ class MockElement {
         this.id = id;
         this.className = '';
         this.textContent = '';
-        this.innerHTML = '';
         this.type = '';
         this.disabled = false;
         this.hidden = false;
@@ -150,6 +150,7 @@ function loadWebShell({
         ['ul', 'bookmarks-stations-list'],
         ['div', 'bookmarks-sr-status'],
         ['dd', 'storage-state-text'],
+        ['dd', 'storage-cloud-state-text'],
         ['dd', 'storage-last-saved'],
         ['dd', 'storage-build-id'],
         ['dd', 'storage-usage-text'],
@@ -165,6 +166,29 @@ function loadWebShell({
         ['ul', 'saves-list'],
         ['p', 'saves-scroll-hint'],
         ['p', 'saves-list-feedback'],
+        ['span', 'cloud-quota-text'],
+        ['div', 'cloud-offline-banner'],
+        ['div', 'cloud-account-bar'],
+        ['span', 'cloud-account-text'],
+        ['button', 'btn-cloud-signout'],
+        ['form', 'cloud-auth-form'],
+        ['input', 'cloud-username-input'],
+        ['input', 'cloud-password-input'],
+        ['button', 'btn-cloud-toggle-password'],
+        ['button', 'btn-cloud-signin'],
+        ['button', 'btn-cloud-register'],
+        ['form', 'cloud-upload-form'],
+        ['select', 'cloud-local-save-select'],
+        ['select', 'cloud-slot-select'],
+        ['button', 'btn-cloud-upload'],
+        ['button', 'btn-refresh-cloud'],
+        ['progress', 'cloud-transfer-progress'],
+        ['p', 'cloud-saves-feedback'],
+        ['div', 'cloud-confirm-bar'],
+        ['p', 'cloud-confirm-text'],
+        ['button', 'btn-cloud-confirm-yes'],
+        ['button', 'btn-cloud-confirm-cancel'],
+        ['ul', 'cloud-slots-list'],
         ['p', 'import-blocked-note'],
         ['input', 'import-sav-input'],
         ['input', 'import-meta-input'],
@@ -243,10 +267,16 @@ function loadWebShell({
     const windowListeners = new Map();
     const navigator = { onLine };
     const localStorageValues = new Map();
+    const sessionStorageValues = new Map();
     const localStorage = {
         getItem(key) { return localStorageValues.has(key) ? localStorageValues.get(key) : null; },
         setItem(key, value) { localStorageValues.set(String(key), String(value)); },
         removeItem(key) { localStorageValues.delete(String(key)); },
+    };
+    const sessionStorage = {
+        getItem(key) { return sessionStorageValues.has(key) ? sessionStorageValues.get(key) : null; },
+        setItem(key, value) { sessionStorageValues.set(String(key), String(value)); },
+        removeItem(key) { sessionStorageValues.delete(String(key)); },
     };
     if (serviceWorkerImpl !== undefined) {
         navigator.serviceWorker = serviceWorkerImpl;
@@ -266,6 +296,10 @@ function loadWebShell({
         document,
         navigator,
         localStorage,
+        sessionStorage,
+        crypto: webcrypto,
+        TextEncoder,
+        btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
         HTMLDialogElement,
         AbortController,
         CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
@@ -322,6 +356,7 @@ function loadWebShell({
         get: (id) => elements.get(id),
         document,
         localStorage,
+        sessionStorage,
         dispatchWindow: (type, event = {}) => {
             for (const fn of windowListeners.get(type) || []) fn(event);
         },
@@ -676,6 +711,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\s*\{[^}]*height:\s*calc\(100% - 30px\)[^}]*left:\s*0[^}]*top:\s*30px/);
         assert.match(SHELL_HTML_SOURCE, /onWarningFs:\s*function\(\)[\s\S]*filesystem-dismiss-btn[\s\S]*filesystemWarningTimer/);
         assert.doesNotMatch(SHELL_HTML_SOURCE, /\.innerHTML/);
+        assert.doesNotMatch(WEB_SHELL_SOURCE, /\.innerHTML/);
         assert.match(SHELL_HTML_SOURCE, /<button id="bookmarks-close-btn" type="button" class="btn-secondary btn-small" aria-label="Close">×<\/button>\s*<h1 id="bookmarks-dialog-title">/);
         assert.doesNotMatch(SHELL_HTML_SOURCE, /bookmarks-footer-close-btn/);
         assert.match(WEB_SHELL_SOURCE, /if \(bookmarksFooterCloseBtn && typeof bookmarksFooterCloseBtn\.addEventListener === 'function'\)/);
@@ -929,9 +965,9 @@ describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
         assert.equal(list.children.length, 1);
         const row = list.children[0];
         const nameSpan = row.children[0].children[0].children[0];
-        // Safe textContent (never innerHTML).
+        // The hostile filename remains plain text.
         assert.equal(nameSpan.textContent, '<img src=x>.sav');
-        assert.equal(nameSpan.innerHTML, '');
+        assert.equal(nameSpan.children.length, 0);
 
         // Export .sav and .meta.json buttons work.
         const actions = row.children[1];
@@ -1483,5 +1519,284 @@ describe('os/emscripten/web_shell.js local NewGRF fallback import UI (Phase D3)'
         env.window.openttd_fs_tab_locked = true; await env.window.openttdWebShell.handleManualNewGrfImport();
         assert.equal(calls, 1); assert.match(env.get('newgrf-manual-import-feedback').textContent, /locked/); assert.equal(env.get('newgrf-manual-submit-btn').disabled, true);
         env.window.openttdWebShell.cancelNewGrfJoin(); await done;
+    });
+});
+
+describe('os/emscripten/web_shell.js Cloud Saves UI (Phase H)', () => {
+    const sessionKey = 'openttd.lobby.session';
+    const session = { token: 'cloud-token', user: { user_id: 'user-1', username: 'railfan', display_name: 'Railfan', account_type: 'registered' } };
+    const jsonResponse = (body = {}, status = 200, headers = {}) => {
+        const values = new Map(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), String(value)]));
+        return {
+            status,
+            ok: status >= 200 && status < 300,
+            json: async () => body,
+            arrayBuffer: async () => new Uint8Array(0).buffer,
+            headers: { get: (name) => values.get(String(name).toLowerCase()) ?? null },
+        };
+    };
+    const slotsResponse = (withConflict = false) => ({
+        quota: { max_slots: 3, used_slots: 1, max_bytes_per_slot: 25 * 1024 * 1024, max_revisions_per_slot: 2, total_bytes_used: 1234 },
+        slots: [
+            {
+                slot: 1,
+                state: withConflict ? 'conflict' : 'synced',
+                current: { revision_id: 'rev1', save_name: 'Helsinki.sav', size_bytes: 1234, created_at: '2026-12-30T10:00:00.000Z', build_id: 'build-1', sha256: 'a'.repeat(64), metadata: {} },
+                backups: [],
+                conflicts: withConflict ? [{ revision_id: 'csr_123', save_name: 'Helsinki-device-b.sav', size_bytes: 2345, created_at: '2026-12-30T10:01:00.000Z', build_id: 'build-1', sha256: 'b'.repeat(64), metadata: {} }] : [],
+                total_bytes: 1234,
+            },
+            { slot: 2, state: 'empty', current: null, backups: [], conflicts: [], total_bytes: 0 },
+            { slot: 3, state: 'empty', current: null, backups: [], conflicts: [], total_bytes: 0 },
+        ],
+    });
+    const makeStorage = (onImport = null) => {
+        const saves = [{ path: '/save/Helsinki.sav', name: 'Helsinki.sav', sizeBytes: 1234, mtime: 1, folder: 'save', codec: 'zstd' }];
+        return {
+            getStatus: () => ({ state: 'ready', buildId: 'build-1', persisted: true }),
+            listSaves: () => saves,
+            exportSave: async () => ({ filename: 'Helsinki.sav', bytes: new Uint8Array([1, 2, 3]), metadata: { build_id: 'build-1', sha256: 'abc123', newgrfs: [], exported_at: '2026-12-30T10:00:00.000Z' } }),
+            importSave: async (filename, bytes, metadata) => {
+                if (onImport) return onImport(filename, bytes, metadata, saves);
+                saves.push({ path: '/save/' + filename, name: filename, sizeBytes: bytes.byteLength, mtime: 2, folder: 'save', codec: 'zstd' });
+                return { ok: true, filename, path: '/save/' + filename };
+            },
+        };
+    };
+    const treeText = (node) => [node.textContent, ...node.children.map(treeText)].join(' ');
+
+    test('does not fetch cloud saves on init and shows offline notice when the dialog opens offline', async () => {
+        const calls = [];
+        const env = loadWebShell({
+            onLine: false,
+            fetchImpl: async (url, init) => {
+                calls.push({ url: String(url), init });
+                if (String(url).includes('build-manifest.json')) return jsonResponse({});
+                return jsonResponse({ error: 'unexpected' }, 500);
+            },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(calls.some((call) => call.url === '/api/cloud-saves'), false);
+        assert.equal(calls.some((call) => call.url.startsWith('/api/auth/')), false);
+        env.window.openttdWebShell.openDialog();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(env.get('cloud-offline-banner').hidden, false);
+        assert.equal(env.get('cloud-auth-form').hidden, true);
+        assert.equal(calls.filter((call) => call.url === '/api/cloud-saves').length, 0);
+    });
+
+    test('guest Lobby sessions show cloud authentication without fetching or clearing the guest session', async () => {
+        const guest = { token: 'guest-token', user: { user_id: 'guest-1', account_type: 'guest' } };
+        const calls = [];
+        const env = loadWebShell({ fetchImpl: async (url) => { calls.push(String(url)); return jsonResponse({}); } });
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(guest));
+        env.window.openttdWebShell.openDialog();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(env.get('cloud-auth-form').hidden, false);
+        assert.equal(env.get('cloud-slots-list').hidden, true);
+        assert.equal(calls.includes('/api/cloud-saves'), false);
+        assert.deepEqual(JSON.parse(env.sessionStorage.getItem(sessionKey)), guest);
+    });
+
+    test('sign in stores the Lobby session, loads three slots and quota, then sign out clears it', async () => {
+        const calls = [];
+        const env = loadWebShell({
+            fetchImpl: async (url, init = {}) => {
+                calls.push({ url: String(url), init });
+                if (String(url).includes('build-manifest.json')) return jsonResponse({});
+                if (url === '/api/auth/login') return jsonResponse(session);
+                if (url === '/api/cloud-saves') return jsonResponse(slotsResponse());
+                if (url === '/api/auth/logout') return jsonResponse({ ok: true });
+                return jsonResponse({ error: 'unexpected request' }, 404);
+            },
+        });
+        env.get('cloud-username-input').value = 'railfan';
+        env.get('cloud-password-input').value = 'strong-password';
+        await env.window.openttdWebShell.handleCloudAuthSubmit('login', { preventDefault() {} });
+        assert.deepEqual(JSON.parse(env.sessionStorage.getItem(sessionKey)), session);
+        assert.equal(env.get('cloud-password-input').value, '');
+        assert.equal(env.get('cloud-slots-list').children.length, 3);
+        assert.equal(env.get('cloud-quota-text').textContent, '1/3 slots · 1.2 KiB / 75.0 MiB · 2 revisions/slot');
+        assert.equal(calls.filter((call) => call.url === '/api/cloud-saves').length, 1);
+        await env.window.openttdWebShell.handleCloudSignOut();
+        assert.equal(calls.some((call) => call.url === '/api/auth/logout' && call.init.method === 'POST'), true);
+        assert.equal(env.sessionStorage.getItem(sessionKey), null);
+        assert.equal(env.get('cloud-auth-form').hidden, false);
+    });
+
+    test('upload sends save metadata and parent revision, and a later local save marks cloud sync dirty', async () => {
+        const calls = [];
+        const env = loadWebShell({
+            storageApi: makeStorage(),
+            fetchImpl: async (url, init = {}) => {
+                calls.push({ url: String(url), init });
+                if (String(url).includes('build-manifest.json')) return jsonResponse({});
+                if (url === '/api/cloud-saves/slots/1' && init.method === 'PUT') return jsonResponse({ status: 'synced', revision: { revision_id: 'rev2' } }, 201);
+                if (url === '/api/cloud-saves') return jsonResponse(slotsResponse());
+                return jsonResponse({ error: 'unexpected request' }, 404);
+            },
+        });
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        env.window.openttdWebShell.openDialog();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        env.get('cloud-local-save-select').value = '/save/Helsinki.sav';
+        env.get('cloud-slot-select').value = '1';
+        assert.ok(await env.window.openttdWebShell.handleCloudUploadSubmit({ preventDefault() {} }));
+        const upload = calls.find((call) => call.url === '/api/cloud-saves/slots/1' && call.init.method === 'PUT');
+        assert.ok(upload);
+        assert.equal(upload.init.headers['X-Parent-Revision'], '');
+        assert.equal(upload.init.headers['X-Save-Sha256'], 'abc123');
+        assert.equal(upload.init.headers['X-Save-Name'], 'Helsinki.sav');
+        assert.equal(env.get('storage-cloud-state-text').textContent, 'Synced to cloud');
+        env.window.openttdWebShell.handleStatus({ state: 'saved' });
+        assert.equal(env.get('storage-cloud-state-text').textContent, 'Local changes not uploaded');
+    });
+
+    test('409 conflict renders keep/use controls and posts a conflict resolution action', async () => {
+        const calls = [];
+        const env = loadWebShell({
+            storageApi: makeStorage(),
+            fetchImpl: async (url, init = {}) => {
+                calls.push({ url: String(url), init });
+                if (String(url).includes('build-manifest.json')) return jsonResponse({});
+                if (url === '/api/cloud-saves/slots/1' && init.method === 'PUT') return jsonResponse({ code: 'CLOUD_SAVE_CONFLICT', error: 'Conflict' }, 409);
+                if (url === '/api/cloud-saves/slots/1/conflicts/csr_123/resolve') return jsonResponse(slotsResponse(false).slots[0]);
+                if (url === '/api/cloud-saves') return jsonResponse(slotsResponse(true));
+                return jsonResponse({ error: 'unexpected request' }, 404);
+            },
+        });
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        env.window.openttdWebShell.openDialog();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        env.get('cloud-local-save-select').value = '/save/Helsinki.sav';
+        await env.window.openttdWebShell.handleCloudUploadSubmit({ preventDefault() {} });
+        assert.match(treeText(env.get('cloud-slots-list')), /Keep current/);
+        assert.match(treeText(env.get('cloud-slots-list')), /Use conflict copy/);
+        assert.equal(env.get('storage-cloud-state-text').textContent, 'Conflict detected');
+        await env.window.openttdWebShell.handleCloudResolveConflict(1, 'csr_123', 'use_conflict');
+        const resolution = calls.find((call) => call.url === '/api/cloud-saves/slots/1/conflicts/csr_123/resolve');
+        assert.ok(resolution);
+        assert.equal(resolution.init.method, 'POST');
+        assert.deepEqual(JSON.parse(resolution.init.body), { action: 'use_conflict' });
+    });
+
+    test('restore verifies downloaded bytes before importing into a new local save slot', async () => {
+        const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        let includeDigestHeader = false;
+        const imports = [];
+        const api = makeStorage(async (filename, data, metadata, saves) => {
+            imports.push({ filename, bytes: Array.from(data), metadata });
+            saves.push({ path: '/save/Helsinki-copy.sav', name: 'Helsinki-copy.sav', sizeBytes: data.byteLength, mtime: 2, folder: 'save', codec: 'zstd' });
+            return { ok: true, filename: 'Helsinki-copy.sav', path: '/save/Helsinki-copy.sav' };
+        });
+        const env = loadWebShell({
+            storageApi: api,
+            fetchImpl: async (url) => {
+                if (String(url).includes('build-manifest.json')) return jsonResponse({});
+                if (String(url).endsWith('/download')) {
+                    const headers = includeDigestHeader ? { 'X-Save-Sha256': digest, 'X-Save-Name': 'Helsinki.sav', 'X-Save-Build-Id': 'build-1' } : {};
+                    const result = jsonResponse({}, 200, headers);
+                    result.arrayBuffer = async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                    return result;
+                }
+                return jsonResponse({ error: 'unexpected request' }, 404);
+            },
+        });
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        assert.equal(await env.window.openttdWebShell.handleCloudRestore(1, 'rev1', 'Helsinki.sav', '0'.repeat(64), {}), null);
+        assert.equal(imports.length, 0);
+        assert.match(env.get('cloud-saves-feedback').textContent, /verification failed/);
+        includeDigestHeader = true;
+        assert.ok(await env.window.openttdWebShell.handleCloudRestore(1, 'rev1', 'Helsinki.sav', digest, {}));
+        assert.equal(imports.length, 1);
+        assert.equal(imports[0].filename, 'Helsinki.sav');
+        assert.deepEqual(imports[0].bytes, Array.from(bytes));
+        assert.equal(imports[0].metadata.cloud_slot, 1);
+        assert.equal(api.listSaves().some((entry) => entry.path === '/save/Helsinki-copy.sav'), true);
+        assert.equal(env.get('cloud-saves-feedback').textContent, 'Restored Helsinki-copy.sav to local storage.');
+    });
+
+    test('deleting a backup preserves the stored parent while deleting current advances it', async () => {
+        const calls = [];
+        let deleteCount = 0;
+        const env = loadWebShell({ fetchImpl: async (url, init = {}) => {
+            calls.push({ url: String(url), init });
+            if (String(url).includes('build-manifest.json')) return jsonResponse({});
+            if (url === '/api/cloud-saves') return jsonResponse({ quota: {}, slots: [{ slot: 1, current: { revision_id: deleteCount > 1 ? 'current-2' : 'current-1' }, backups: [], conflicts: [] }] });
+            if (init.method === 'DELETE') deleteCount++;
+            return jsonResponse({ ok: true });
+        }});
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        const key = 'openttd.cloud.parents.' + session.user.user_id;
+        env.localStorage.setItem(key, JSON.stringify({ 1: 'parent-before' }));
+        await env.window.openttdWebShell.refreshCloudSaves({ silent: true });
+        await env.window.openttdWebShell.handleCloudDeleteRevision(1, 'backup-1');
+        assert.equal(JSON.parse(env.localStorage.getItem(key))['1'], 'parent-before');
+        await env.window.openttdWebShell.handleCloudDeleteRevision(1, 'current-1');
+        assert.equal(JSON.parse(env.localStorage.getItem(key))['1'], 'current-2');
+        assert.equal(calls.filter((call) => call.init.method === 'DELETE').length, 2);
+    });
+
+    test('upload preserves a conflict state in another slot after refreshing', async () => {
+        const env = loadWebShell({ storageApi: makeStorage(), fetchImpl: async (url, init = {}) => {
+            if (String(url).includes('build-manifest.json')) return jsonResponse({});
+            if (url === '/api/cloud-saves/slots/2' && init.method === 'PUT') return jsonResponse({ revision: { revision_id: 'rev2' } }, 201);
+            if (url === '/api/cloud-saves') return jsonResponse(slotsResponse(true));
+            return jsonResponse({ error: 'unexpected request' }, 404);
+        }});
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        await env.window.openttdWebShell.refreshCloudSaves({ silent: true });
+        env.get('cloud-local-save-select').value = '/save/Helsinki.sav';
+        env.get('cloud-slot-select').value = '2';
+        await env.window.openttdWebShell.handleCloudUploadSubmit({ preventDefault() {} });
+        assert.equal(env.get('storage-cloud-state-text').textContent, 'Conflict detected');
+    });
+
+    test('sign out cancels a pending cloud confirmation before it can issue a request', async () => {
+        const calls = [];
+        const env = loadWebShell({ fetchImpl: async (url, init = {}) => {
+            calls.push({ url: String(url), init });
+            if (String(url).includes('build-manifest.json')) return jsonResponse({});
+            if (url === '/api/cloud-saves') return jsonResponse({ quota: {}, slots: [{ slot: 1, state: 'synced', current: { revision_id: 'rev1', save_name: 'Save', size_bytes: 1, created_at: '', build_id: 'b' }, backups: [], conflicts: [] }] });
+            return jsonResponse({ ok: true });
+        }});
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        await env.window.openttdWebShell.refreshCloudSaves({ silent: true });
+        const findButton = (node, label) => {
+            if (node.tagName === 'BUTTON' && node.textContent === label) return node;
+            for (const child of node.children) { const found = findButton(child, label); if (found) return found; }
+            return null;
+        };
+        const deleteButton = findButton(env.get('cloud-slots-list'), 'Delete slot');
+        assert.ok(deleteButton);
+        deleteButton.dispatch('click');
+        assert.equal(env.get('cloud-confirm-bar').hidden, false);
+        await env.window.openttdWebShell.handleCloudSignOut();
+        assert.equal(env.get('cloud-confirm-bar').hidden, true);
+        assert.equal(env.get('cloud-confirm-text').textContent, '');
+        env.get('btn-cloud-confirm-yes').dispatch('click');
+        assert.equal(calls.filter((call) => call.url === 'destructive-action').length, 0);
+    });
+
+    test('restoring a backup with current bytes does not persist the backup revision as parent', async () => {
+        const bytes = new Uint8Array([1, 2, 3]);
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        const env = loadWebShell({ storageApi: makeStorage(), fetchImpl: async (url) => {
+            if (String(url).includes('build-manifest.json')) return jsonResponse({});
+            if (url === '/api/cloud-saves') return jsonResponse({ quota: {}, slots: [{ slot: 1, current: { revision_id: 'current-1', sha256: digest }, backups: [], conflicts: [] }] });
+            if (String(url).endsWith('/download')) {
+                const response = jsonResponse({}, 200, { 'X-Save-Sha256': digest });
+                response.arrayBuffer = async () => bytes.buffer;
+                return response;
+            }
+            return jsonResponse({ error: 'unexpected request' }, 404);
+        }});
+        env.sessionStorage.setItem(sessionKey, JSON.stringify(session));
+        const key = 'openttd.cloud.parents.' + session.user.user_id;
+        env.localStorage.setItem(key, JSON.stringify({ 1: 'parent-before' }));
+        await env.window.openttdWebShell.refreshCloudSaves({ silent: true });
+        await env.window.openttdWebShell.handleCloudRestore(1, 'backup-1', 'backup.sav', digest, {});
+        assert.equal(JSON.parse(env.localStorage.getItem(key))['1'], 'parent-before');
     });
 });

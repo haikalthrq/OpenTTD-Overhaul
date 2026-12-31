@@ -393,7 +393,7 @@ test('orchestrator errors returned by sleep and wake are scrubbed from public AP
     for (const endpoint of ['sleep', 'wake']) {
         const response = await postJson(ctx.baseUrl, `/api/rooms/${roomId}/${endpoint}`, {}, { Authorization: `Bearer ${owner.token}` });
         const body = await response.json();
-        assert.equal(response.status, 400);
+        assert.equal(response.status, 500);
         assert.equal(body.error.includes('/var/lib/secret'), false);
         assert.equal(body.error, sanitizePublicError(`ENOENT: ${secretPath}`));
     }
