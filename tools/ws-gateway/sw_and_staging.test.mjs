@@ -2893,3 +2893,98 @@ describe('Phase J OpenMSX bundle staging', () => {
         } finally { f.cleanup(); }
     });
 });
+
+describe('M3 stamped OpenMSX MP3 cache', () => {
+    const scope = 'https://game.example.com/';
+    const trackPath = 'music/openmsx-0.4.2/theme.mp3';
+    const trackBytes = toBytes('verified title track bytes');
+    const openmsxPath = 'baseset/openmsx-0.4.2.tar';
+    const openmsxBytes = makeUstarTar([['openmsx/theme.mid', 'theme']]);
+    function fixture({ tampered = false } = {}) {
+        const bundle = makeCanonicalBundle({
+            scope,
+            buildId: 'm3-openmsx',
+            manifestMutator(manifest) {
+                manifest.optional_assets = { openmsx: { id: 'openmsx-0.4.2', bytes: openmsxBytes.byteLength, sha256: sha256Hex(openmsxBytes), tracks: {
+                    'theme.mid': { path: trackPath, bytes: trackBytes.byteLength, sha256: sha256Hex(trackBytes) },
+                } } };
+            },
+            overrideBodies: {
+                [trackPath]: () => makeMockResponse(tampered ? toBytes('tampered track') : trackBytes, { headers: { 'content-type': 'audio/mpeg' }, url: scope + trackPath }),
+                [openmsxPath]: () => makeMockResponse(openmsxBytes, { headers: { 'content-type': 'application/x-tar' }, url: scope + openmsxPath }),
+            },
+        });
+        return { ...bundle, source: makeStampedSw('m3-openmsx', bundle.manifest) };
+    }
+
+    test('verifies and caches declared MP3, rejects undeclared and tampered tracks, passes Range through, and clears cache', async () => {
+        const f = fixture();
+        const sw = loadServiceWorker({ source: f.source, fetchImpl: (url) => f.map.get(String(url))?.() ?? makeMockResponse('missing', { status: 404 }) });
+        const url = scope + trackPath;
+        const first = await sw.dispatchFetch(makeMockRequest(url));
+        assert.equal(first.response.status, 200);
+        assert.deepEqual([...toBytes(await first.response.arrayBuffer())], [...trackBytes]);
+        const second = await sw.dispatchFetch(makeMockRequest(url));
+        assert.equal(second.response.status, 200);
+        assert.equal(sw.fetchCalls.filter((call) => call.url === url).length, 1);
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${f.scopeId}`), true);
+
+        const undeclared = await sw.dispatchFetch(makeMockRequest(scope + 'music/openmsx-0.4.2/unknown.mp3'));
+        assert.equal(undeclared.response.status, 503);
+        const range = await sw.dispatchFetch(makeMockRequest(url, { headers: { range: 'bytes=0-5' } }));
+        assert.equal(range.responded, false);
+        assert.equal((await sw.sendMessage({ type: 'CLEAR_CACHE' })).ok, true);
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${f.scopeId}`), false);
+
+        const bad = fixture({ tampered: true });
+        const badSw = loadServiceWorker({ source: bad.source, fetchImpl: (requestUrl) => bad.map.get(String(requestUrl))?.() ?? makeMockResponse('missing', { status: 404 }) });
+        const rejected = await badSw.dispatchFetch(makeMockRequest(scope + trackPath));
+        assert.equal(rejected.response.status, 503);
+        assert.match(await rejected.response.text(), /Integrity verification failed/);
+    });
+
+    test('deduplicates concurrent track fetches and does not recreate warm cache after clear', async () => {
+        const f = fixture();
+        let release;
+        const url = scope + trackPath;
+        const sw = loadServiceWorker({ source: f.source, fetchImpl: (requestUrl) => String(requestUrl) === url ? new Promise((resolve) => { release = () => resolve(makeMockResponse(trackBytes, { headers: { 'content-type': 'audio/mpeg' }, url: scope + trackPath })); }) : f.map.get(String(requestUrl))?.() ?? makeMockResponse('missing', { status: 404 }) });
+        const first = sw.dispatchFetch(makeMockRequest(url));
+        const second = sw.dispatchFetch(makeMockRequest(url));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        while (!release) await new Promise((r) => setTimeout(r, 5));
+        assert.equal(sw.fetchCalls.filter((call) => call.url === url).length, 1);
+        const clearing = sw.sendMessage({ type: 'CLEAR_CACHE' });
+        release();
+        assert.equal((await (await first).response).status, 200);
+        assert.equal((await (await second).response).status, 200);
+        assert.equal((await clearing).ok, true);
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${f.scopeId}`), false);
+    });
+
+    test('serves verified bytes when cache writes fail and falls back after cache read errors', async () => {
+        const f = fixture();
+        const url = scope + trackPath;
+        let failRead = false;
+        const sw = loadServiceWorker({ source: f.source, onPut: async ({ cacheName }) => { if (cacheName.startsWith('openttd-warm-')) { const err = new Error('full'); err.name = 'QuotaExceededError'; throw err; } }, onMatch: async ({ cacheName, request }) => { if (failRead && cacheName.startsWith('openttd-warm-') && String(request) === url) throw new Error('transient read'); }, fetchImpl: (requestUrl) => f.map.get(String(requestUrl))?.() ?? makeMockResponse('missing', { status: 404 }) });
+        const first = await sw.dispatchFetch(makeMockRequest(url));
+        assert.equal(first.response.status, 200);
+        assert.deepEqual([...toBytes(await first.response.arrayBuffer())], [...trackBytes]);
+        failRead = true;
+        const fallback = await sw.dispatchFetch(makeMockRequest(url));
+        assert.equal(fallback.response.status, 200);
+        assert.deepEqual([...toBytes(await fallback.response.arrayBuffer())], [...trackBytes]);
+    });
+
+    test('rejects and replaces a corrupt warm-cached OpenMSX tar', async () => {
+        const f = fixture();
+        const url = scope + openmsxPath;
+        const warmName = `openttd-warm-${f.scopeId}`;
+        const sw = loadServiceWorker({ source: f.source, initialCaches: { [warmName]: { [url]: makeMockResponse(makeUstarTar([['bad', 'corrupt']]), { headers: { 'content-type': 'application/x-tar' }, url }) } }, fetchImpl: (requestUrl) => f.map.get(String(requestUrl))?.() ?? makeMockResponse('missing', { status: 404 }) });
+        const result = await sw.dispatchFetch(makeMockRequest(url));
+        assert.equal(result.response.status, 200);
+        assert.deepEqual([...toBytes(await result.response.arrayBuffer())], [...openmsxBytes]);
+        assert.equal(sw.fetchCalls.filter((call) => call.url === url).length, 1);
+        const cached = await sw.cacheEnv.store.get(warmName).get(url).arrayBuffer();
+        assert.deepEqual([...toBytes(cached)], [...openmsxBytes]);
+    });
+});

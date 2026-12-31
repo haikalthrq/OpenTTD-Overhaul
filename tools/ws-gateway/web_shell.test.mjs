@@ -117,6 +117,8 @@ function loadWebShell({
     hasRequestFullscreen = true,
     webkitFullscreen = false,
     mobileApi = null,
+    musicApi = null,
+    musicDisabled = false,
     innerWidth = 1024,
     innerHeight = 768,
 } = {}) {
@@ -323,6 +325,7 @@ function loadWebShell({
         setItem(key, value) { localStorageValues.set(String(key), String(value)); },
         removeItem(key) { localStorageValues.delete(String(key)); },
     };
+    if (musicDisabled) localStorage.setItem('openttd.music.enabled', '0');
     const sessionStorage = {
         getItem(key) { return sessionStorageValues.has(key) ? sessionStorageValues.get(key) : null; },
         setItem(key, value) { sessionStorageValues.set(String(key), String(value)); },
@@ -397,6 +400,7 @@ function loadWebShell({
         console: { log() {}, warn() {}, error() {} },
     };
     if (mobileApi) sandbox.openttdMobile = mobileApi;
+    if (musicApi) sandbox.openttdMusic = musicApi;
     if (storageApi) sandbox.openttdStorage = storageApi;
     if (fetchImpl) {
         sandbox.fetch = fetchImpl;
@@ -483,6 +487,69 @@ function attachCompanyReserveApi(env, initialStatus) {
 }
 
 describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () => {
+    test('init prefetches OpenMSX with the shared manifest unless music is saved off', async () => {
+        const prefetched = [];
+        let manifestFetches = 0;
+        const api = { prefetchOpenMSX: ({ manifest }) => prefetched.push(manifest) };
+        const env = loadWebShell({ musicApi: api, fetchImpl: async () => { manifestFetches++; return { status: 200, json: async () => ({ build_id: 'prefetch-test' }) }; } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(prefetched.length, 1);
+        assert.equal(prefetched[0].build_id, 'prefetch-test');
+        assert.equal(manifestFetches, 1);
+
+        const lateCalls = [];
+        const lateEnv = loadWebShell({ fetchImpl: async () => ({ status: 200, json: async () => ({ build_id: 'late-prefetch' }) }) });
+        lateEnv.window.openttdMusic = { prefetchOpenMSX: ({ manifest }) => lateCalls.push(manifest) };
+        lateEnv.window.openttdWebShell.triggerOpenMsxPrefetch();
+        lateEnv.window.openttdWebShell.triggerOpenMsxPrefetch();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(lateCalls, [{ build_id: 'late-prefetch' }]);
+
+        let skipped = 0;
+        loadWebShell({ musicApi: { prefetchOpenMSX: () => skipped++ }, musicDisabled: true, fetchImpl: async () => ({ status: 200, json: async () => ({}) }) });
+        assert.equal(skipped, 0);
+    });
+    test('cold OpenSFX waits for title audio, falls back, and cancels after Sound Off', async () => {
+        const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+        const make = () => {
+            const timers = [];
+            const calls = [];
+            let resolveTitle;
+            const env = loadWebShell({
+                musicApi: { whenTitleAudioReady: () => new Promise((resolve) => { resolveTitle = resolve; }) },
+                fetchImpl: async () => ({ status: 200, json: async () => ({}) }),
+                setTimeoutImpl: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+            });
+            env.window.openttdAudio = { isOpenSfxCached: async () => false, enableOpenSFX: async (options) => { calls.push(options); return { ok: true }; } };
+            env.Module.onRuntimeInitialized();
+            return { env, calls, timers, resolveTitle: () => resolveTitle && resolveTitle() };
+        };
+        const waiting = make();
+        await flush();
+        assert.deepEqual(waiting.calls, []);
+        assert.equal(waiting.timers.find((timer) => timer.ms === 3500) !== undefined, true);
+        waiting.resolveTitle();
+        await flush();
+        assert.deepEqual(JSON.parse(JSON.stringify(waiting.calls)), [{ manifest: {}, priority: 'low' }]);
+        waiting.timers.find((timer) => timer.ms === 3500).fn();
+        await flush();
+        assert.equal(waiting.calls.length, 1);
+
+        const fallback = make();
+        await flush();
+        fallback.timers.find((timer) => timer.ms === 3500).fn();
+        await flush();
+        assert.deepEqual(JSON.parse(JSON.stringify(fallback.calls)), [{ manifest: {}, priority: 'low' }]);
+
+        const cancelled = make();
+        await flush();
+        cancelled.env.get('btn-sound').dispatch('click');
+        cancelled.env.localStorage.setItem('openttd.audio.enabled', '1');
+        cancelled.resolveTitle();
+        cancelled.timers.find((timer) => timer.ms === 3500).fn();
+        await flush();
+        assert.deepEqual(cancelled.calls, []);
+    });
     test('includes preload hints, native boot progress, and mobile shell controls', () => {
         assert.match(SHELL_HTML_SOURCE, /<link rel="preload" href="openttd\.wasm" as="fetch" crossorigin fetchpriority="high">/);
         assert.match(SHELL_HTML_SOURCE, /<progress id="boot-progress" class="boot-progress" max="100" value="0"/);
@@ -524,6 +591,26 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
             env.Module.onRuntimeInitialized();
             assert.equal(scales[0], expected);
         }
+
+        const scales = [];
+        const env = loadWebShell({
+            innerWidth: 844,
+            innerHeight: 390,
+            mobileApi: { isTouchDevice: () => true, setGuiScale: (value) => { scales.push(value); return value < 0 ? 150 : value; } },
+        });
+        env.localStorage.setItem('openttd.mobile.lastAutoScale', '150');
+        env.Module.onRuntimeInitialized();
+        assert.deepEqual(scales, [-100, 100]);
+
+        const userScales = [];
+        const userEnv = loadWebShell({
+            innerWidth: 844,
+            innerHeight: 390,
+            mobileApi: { isTouchDevice: () => true, setGuiScale: (value) => { userScales.push(value); return value < 0 ? 200 : value; } },
+        });
+        userEnv.localStorage.setItem('openttd.mobile.lastAutoScale', '150');
+        userEnv.Module.onRuntimeInitialized();
+        assert.deepEqual(userScales, [-100]);
     });
 
     test('boot graphics progress uses byte totals and ignores status only updates', () => {

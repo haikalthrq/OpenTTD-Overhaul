@@ -399,14 +399,17 @@ EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_send_key(int action)
 
 EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_set_gui_scale(int scale)
 {
-	if (scale < 0) {
-		if (_gui_scale_cfg != -1) return _gui_scale;
+	static int _last_auto_gui_scale = -1;
+	bool is_auto = scale < 0;
+	if (is_auto) {
+		if (_gui_scale_cfg != -1 && _gui_scale_cfg != _last_auto_gui_scale) return _gui_scale;
 		scale = std::abs(scale);
 	}
 	if (GetMainWindow() == nullptr) return -1;
 
 	int clamped = scale == 0 ? -1 : std::clamp(((std::clamp(scale, MIN_INTERFACE_SCALE, MAX_INTERFACE_SCALE) + 12) / 25) * 25, MIN_INTERFACE_SCALE, MAX_INTERFACE_SCALE);
 	_gui_scale_cfg = clamped;
+	_last_auto_gui_scale = is_auto ? clamped : -1;
 	if (AdjustGUIZoom(AGZM_MANUAL)) ReInitAllWindows(true);
 	return _gui_scale;
 }

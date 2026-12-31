@@ -88,6 +88,7 @@
     var swRegistration = null;
     var swRegisterStarted = false;
     var buildManifestPromise = null;
+    var openmsxPrefetchStarted = false;
     var activeRoomCtx = null;
     var activeRoomManifest = null;
     var roomDisconnectTimer = null;
@@ -253,6 +254,7 @@
     }
 
     var deferredOpenSfxTimer = null;
+    var deferredOpenSfxToken = 0;
     function bindMobileDrawer() {
         var menu = getEl('btn-mobile-menu'), close = getEl('btn-close-mobile-menu'), drawer = getEl('mobile-menu-drawer'), backdrop = getEl('mobile-menu-backdrop');
         if (!menu || !drawer) return;
@@ -300,7 +302,7 @@
         if (soundButton && typeof soundButton.addEventListener === 'function') {
             soundButton.addEventListener('click', function() {
                 if (soundButton.getAttribute('aria-busy') === 'true' && soundButton.textContent === 'Sound: Loading…') {
-                    if (deferredOpenSfxTimer !== null) { clearTimeout(deferredOpenSfxTimer); deferredOpenSfxTimer = null; }
+                    if (deferredOpenSfxTimer !== null) { clearTimeout(deferredOpenSfxTimer); deferredOpenSfxTimer = null; deferredOpenSfxToken += 1; }
                     saveAudioPreference(false);
                     var loadingApi = typeof window !== 'undefined' && window ? window.openttdAudio : null;
                     if (loadingApi && typeof loadingApi.setMuted === 'function') Promise.resolve(loadingApi.setMuted(true)).catch(function() {});
@@ -2685,6 +2687,7 @@
         };
         Module.onRuntimeInitialized = function() {
             if (prevRuntimeHook) prevRuntimeHook.apply(this, arguments);
+            activateOpenMSX();
             var savedAudioOff = false; try { savedAudioOff = localStorage.getItem('openttd.audio.enabled') === '0'; } catch (_err) {}
             var audioApi = typeof window !== 'undefined' && window ? window.openttdAudio : null;
             if (savedAudioOff) reflectAudioPreference();
@@ -2696,12 +2699,25 @@
                         var soundBtn = getEl('btn-sound');
                         setSoundButton(soundBtn, 'loading', 'Loading OpenSFX in background…');
                         if (soundBtn) soundBtn.setAttribute('aria-busy', 'true');
-                        deferredOpenSfxTimer = setTimeout(function() {
-                            deferredOpenSfxTimer = null;
+                        var token = ++deferredOpenSfxToken;
+                        var deferredStarted = false;
+                        var runDeferredOpenSfx = function() {
+                            if (deferredStarted || token !== deferredOpenSfxToken) return;
+                            deferredStarted = true;
+                            if (deferredOpenSfxTimer !== null) { clearTimeout(deferredOpenSfxTimer); deferredOpenSfxTimer = null; }
                             var currentBtn = getEl('btn-sound');
                             if (currentBtn) currentBtn.removeAttribute('aria-busy');
-                            reflectAudioPreference({ priority: 'low' });
-                        }, 500);
+                            var audioStillEnabled = true;
+                            try { audioStillEnabled = localStorage.getItem('openttd.audio.enabled') !== '0'; } catch (_err) {}
+                            if (audioStillEnabled) reflectAudioPreference({ priority: 'low' });
+                        };
+                        var musicApi = typeof window !== 'undefined' && window ? window.openttdMusic : null;
+                        if (isSavedMusicEnabled() && musicApi && typeof musicApi.whenTitleAudioReady === 'function') {
+                            deferredOpenSfxTimer = setTimeout(runDeferredOpenSfx, 3500);
+                            Promise.resolve(musicApi.whenTitleAudioReady()).then(runDeferredOpenSfx).catch(runDeferredOpenSfx);
+                        } else {
+                            deferredOpenSfxTimer = setTimeout(runDeferredOpenSfx, 500);
+                        }
                     }
                 }).catch(function() { reflectAudioPreference(); });
             }
@@ -2711,20 +2727,33 @@
                         var sw = navigator.serviceWorker && navigator.serviceWorker.controller;
                         if (sw) sw.postMessage({ type: 'WARM_CACHE', background: true });
                     } catch (_err) {}
-                }, 2500);
+                }, 4000);
             }
-            activateOpenMSX();
             bindMobileControls();
             var mobile = typeof window !== 'undefined' && window ? window.openttdMobile : null;
             if (mobile && typeof mobile.isTouchDevice === 'function' && mobile.isTouchDevice() && !mobileGuiScaleApplied && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 640 && typeof mobile.setGuiScale === 'function') {
                 var scaleAttempts = 0;
                 var lastAutoScale = null;
+                var savedAutoScale = null;
+                try {
+                    var savedAutoScaleValue = parseInt(localStorage.getItem('openttd.mobile.lastAutoScale'), 10);
+                    if (savedAutoScaleValue === 100 || savedAutoScaleValue === 150) savedAutoScale = savedAutoScaleValue;
+                } catch (_err) {}
                 var targetScale = function() { return (window.innerHeight || 0) > 480 ? -150 : -100; };
                 var applyMobileScale = function() {
                     if (mobileGuiScaleApplied || scaleAttempts >= 20) return;
                     scaleAttempts += 1;
                     var initialScale = targetScale();
-                    if (mobile.setGuiScale(initialScale) > 0) { mobileGuiScaleApplied = true; lastAutoScale = initialScale; }
+                    var applied = mobile.setGuiScale(initialScale);
+                    if (applied > 0) {
+                        var wantedPos = Math.abs(initialScale);
+                        if (applied !== wantedPos && savedAutoScale === applied) applied = mobile.setGuiScale(wantedPos);
+                        mobileGuiScaleApplied = true;
+                        lastAutoScale = initialScale;
+                        if (applied === wantedPos) {
+                            try { localStorage.setItem('openttd.mobile.lastAutoScale', String(wantedPos)); } catch (_err) {}
+                        }
+                    }
                     else if (scaleAttempts < 20) setTimeout(applyMobileScale, 250);
                 };
                 setTimeout(applyMobileScale, 250);
@@ -2732,7 +2761,15 @@
                     if (!mobileGuiScaleApplied || !mobile.isTouchDevice()) return;
                     var target = targetScale();
                     var current = typeof mobile.getGuiScale === 'function' ? mobile.getGuiScale() : lastAutoScale;
-                    if (current === lastAutoScale && target !== lastAutoScale && mobile.setGuiScale(target) > 0) lastAutoScale = target;
+                    if (current === lastAutoScale && target !== lastAutoScale) {
+                        var applied = mobile.setGuiScale(target);
+                        if (applied > 0) {
+                            lastAutoScale = target;
+                            if (applied === Math.abs(target)) {
+                                try { localStorage.setItem('openttd.mobile.lastAutoScale', String(Math.abs(target))); } catch (_err) {}
+                            }
+                        }
+                    }
                 };
                 window.addEventListener('resize', adjustMobileScale);
                 window.addEventListener('orientationchange', adjustMobileScale);
@@ -3294,10 +3331,26 @@
         update();
     }
 
+    function isSavedMusicEnabled() {
+        try { return typeof localStorage === 'undefined' || localStorage.getItem('openttd.music.enabled') !== '0'; }
+        catch (_err) { return true; }
+    }
+
+    function prefetchOpenMSXEarly() {
+        if (openmsxPrefetchStarted || !isSavedMusicEnabled()) return;
+        var api = typeof window !== 'undefined' && window ? window.openttdMusic : null;
+        if (!api || typeof api.prefetchOpenMSX !== 'function') return;
+        openmsxPrefetchStarted = true;
+        getBuildManifest().then(function(manifest) {
+            return api.prefetchOpenMSX({ manifest: manifest });
+        }).catch(function() { openmsxPrefetchStarted = false; });
+    }
+
     function init() {
         bindCorrespondingSource();
         bindLobbyOverlay();
         bindMusicButton();
+        prefetchOpenMSXEarly();
         bindMobileControls();
         installModuleHooks();
         bindEvents();
@@ -3315,6 +3368,7 @@
 
     if (typeof window !== 'undefined' && window) {
         window.openttdWebShell = {
+            triggerOpenMsxPrefetch: prefetchOpenMSXEarly,
             openNewGrfJoinDialog: openNewGrfJoinDialog,
             parseRoomLaunchHash: parseRoomLaunchHash,
             startLobbyRoomJoin: startLobbyRoomJoin,

@@ -323,6 +323,7 @@ function loadPreJs({
     memFs = null,
     bridgeExports = {},
     documentBaseUri = undefined,
+    openttdWebShell = undefined,
 } = {}) {
     const logs = { log: [], warn: [], error: [] };
     const addedServers = [];
@@ -331,7 +332,11 @@ function loadPreJs({
     const cwrapCalls = [];
     const windowListeners = new Map();
     const windowListenerOptions = new Map();
+    const documentListeners = new Map();
+    let documentHidden = false;
     let sandboxAudio = null;
+    let audioElCount = 0;
+    let musicContext = null;
     let warningFsCount = 0;
     let inFlight = 0;
     let maxInFlight = 0;
@@ -418,7 +423,8 @@ function loadPreJs({
         UTF8ToString: () => '',
         document: {
             ...(documentBaseUri ? { baseURI: documentBaseUri } : {}),
-            addEventListener() {},
+            hidden: false,
+            addEventListener(type, fn) { if (!documentListeners.has(type)) documentListeners.set(type, []); documentListeners.get(type).push(fn); },
             removeEventListener() {},
         },
         addEventListener(type, fn) {
@@ -450,11 +456,19 @@ function loadPreJs({
         TextEncoder,
         TextDecoder,
         Audio: class {
-            constructor() { this.paused = true; this.ended = false; this.src = ''; this.volume = 1; this.currentTime = 0; this.loop = false; this.listeners = new Map(); sandboxAudio = this; }
+            constructor() { audioElCount += 1; this.paused = true; this.ended = false; this.src = ''; this.volume = 1; this.currentTime = 0; this.loop = false; this.listeners = new Map(); sandboxAudio = this; }
             addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
             dispatchEvent(event) { for (const fn of this.listeners.get(event.type) || []) fn(event); }
             play() { this.playCalls = (this.playCalls || 0) + 1; this.paused = false; return Promise.reject(new Error('autoplay blocked')); }
             pause() { this.paused = true; }
+        },
+        AudioContext: class {
+            constructor() { this.state = 'suspended'; this.destination = {}; this.sources = []; this.gains = []; musicContext = this; }
+            createGain() { const gain = { gain: { value: 1 }, connect() {} }; this.gains.push(gain); return gain; }
+            createBufferSource() { const source = { buffer: null, loop: false, onended: null, started: false, connect() {}, disconnect() {}, start() { this.started = true; }, stop() { this.stopped = true; } }; this.sources.push(source); return source; }
+            decodeAudioData(_bytes, success) { const decoded = { decoded: true }; if (success) success(decoded); return Promise.resolve(decoded); }
+            resume() { this.state = 'running'; return Promise.resolve(); }
+            suspend() { this.state = 'suspended'; return Promise.resolve(); }
         },
         MouseEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
         WheelEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
@@ -481,6 +495,7 @@ function loadPreJs({
     if (hydrationTimeoutMs !== undefined) sandbox.OPENTTD_HYDRATION_TIMEOUT_MS = hydrationTimeoutMs;
     sandbox.AbortController = AbortController;
     sandbox.window = sandbox;
+    if (openttdWebShell !== undefined) sandbox.openttdWebShell = openttdWebShell;
     if (config !== undefined) {
         sandbox.OPENTTD_CONFIG = config;
     }
@@ -500,6 +515,11 @@ function loadPreJs({
         const arr = windowListeners.get(type) || [];
         for (const fn of arr) fn(ev);
     }
+    function dispatchDocumentEvent(type, hidden = documentHidden) {
+        documentHidden = Boolean(hidden);
+        sandbox.document.hidden = documentHidden;
+        for (const fn of documentListeners.get(type) || []) fn({ type });
+    }
 
     return {
         window: sandbox,
@@ -518,6 +538,9 @@ function loadPreJs({
         dispatchWindowEvent,
         windowListenerOptions,
         getAudioEl: () => sandboxAudio,
+        getAudioElCount: () => audioElCount,
+        getMusicContext: () => musicContext,
+        dispatchDocumentEvent,
         memFs,
     };
 }
@@ -3567,86 +3590,181 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         assert.deepEqual(Array.from(memFs.files.get('/baseset/opensfx-1.0.3.tar').bytes), Array.from(opensfxBytes));
     });
 
-    test('enables verified OpenMSX, rejects unsafe tar entries, and handles music controls after autoplay rejection', async () => {
+    test('uses verified Web Audio playback, parallel prefetch, autoplay unlock, visibility pause, and fail-closed assets', async () => {
         const trackBytes = new TextEncoder().encode('audio-track');
         const trackSha = createHash('sha256').update(trackBytes).digest('hex');
         const archive = makeUstarTarBytes([{ name: 'openmsx-0.4.2/music/openmsx-0.4.2/tttheme2.mid', bytes: 'midi' }]);
         const archiveSha = createHash('sha256').update(archive).digest('hex');
-        const manifestEntry = {
-            id: 'openmsx-0.4.2', path: 'baseset/openmsx-0.4.2.tar', bytes: archive.length, sha256: archiveSha,
-            tracks: { 'openmsx-0.4.2/tttheme2.mid': { path: 'music/openmsx-0.4.2/tttheme2.mp3', bytes: trackBytes.length, sha256: trackSha } },
-        };
+        const trackData = trackBytes.buffer.slice(trackBytes.byteOffset, trackBytes.byteOffset + trackBytes.byteLength);
+        const archiveData = archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength);
+        const manifestEntry = { id: 'openmsx-0.4.2', path: 'baseset/openmsx-0.4.2.tar', bytes: archive.length, sha256: archiveSha, tracks: { 'openmsx-0.4.2/tttheme2.mid': { path: 'music/openmsx-0.4.2/tttheme2.mp3', bytes: trackBytes.length, sha256: trackSha } } };
+        const manifest = { optional_assets: { openmsx: manifestEntry } };
         const calls = [];
+        let automaticPrefetchCalls = 0;
+        let failTrack = false;
         const env = loadPreJs({
             memFs: createMockMemFs(), cryptoImpl: webcrypto,
+            openttdWebShell: { triggerOpenMsxPrefetch() { automaticPrefetchCalls += 1; } },
             fetchImpl: async (url) => {
                 calls.push(url);
-                return {
-                    ok: true,
-                    status: 200,
-                    redirected: false,
-                    url,
-                    headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? 'application/x-tar' : null; } },
-                    arrayBuffer: async () => archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength),
-                };
+                if (!url.endsWith('.tar') && failTrack) throw new Error('track network failure');
+                const data = url.endsWith('.tar') ? archiveData : trackData;
+                return { ok: true, status: 200, redirected: false, url, headers: { get: () => 'application/x-tar' }, arrayBuffer: async () => data.slice(0) };
             },
             bridgeExports: { em_openttd_activate_openmsx: () => 1 },
         });
-        const enabled = await env.window.openttdMusic.enableOpenMSX({ manifest: { optional_assets: { openmsx: manifestEntry } } });
+        const music = env.window.openttdMusic;
+        assert.equal(automaticPrefetchCalls, 1);
+        const waitLoaded = async (api) => {
+            await api.whenTitleAudioReady();
+            while (api.getStatus().loading || (api.getStatus().autoplayPending && api.getStatus().contextState === 'running')) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            await new Promise((resolve) => setImmediate(resolve));
+        };
+        const prefetched = await music.prefetchOpenMSX({ manifest });
+        assert.equal(prefetched.ok, true);
+        assert.equal(calls.length, 2);
+        assert.equal(calls.filter((url) => url.endsWith('.tar')).length, 1);
+        assert.equal(calls.filter((url) => url.endsWith('.mp3')).length, 1);
+        const enabled = await music.enableOpenMSX({ manifest });
         assert.equal(enabled.ok, true, enabled.message);
         assert.equal(enabled.trackCount, 1);
-        assert.equal(calls[0], './baseset/openmsx-0.4.2.tar');
         assert.equal(env.memFs.files.has('/baseset/openmsx-0.4.2/music/openmsx-0.4.2/tttheme2.mid'), true);
-        let rejectStalePlay;
-        env.getAudioEl().play = () => { env.getAudioEl().playCalls = (env.getAudioEl().playCalls || 0) + 1; return new Promise((_resolve, reject) => { rejectStalePlay = reject; }); };
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'Stale', false), true);
-        env.window.openttdMusic.stopSong();
-        rejectStalePlay(new Error('stale rejection'));
+        music.playSong('tttheme2.mid', 'Theme', true);
+        await waitLoaded(music);
+        assert.equal(calls.length, 2);
+        assert.equal(env.getAudioElCount(), 0);
+        assert.equal(music.getStatus().backend, 'webaudio');
+        assert.equal(music.getStatus().contextState, 'running');
+        assert.equal(env.getMusicContext().sources.at(-1).loop, true);
+        music.setVolume(32);
+        assert.ok(Math.abs(env.getMusicContext().gains[0].gain.value - 32 / 127) < 1e-12);
+        assert.equal(env.getMusicContext().sources.at(-1).loop, true);
+        assert.equal(music.getStatus().volume, 32);
+        const musicCtx = env.getMusicContext();
+        music.setEnabled(false);
         await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(env.window.openttdMusic.getStatus().autoplayPending, false);
-        env.getAudioEl().play = () => { env.getAudioEl().playCalls = (env.getAudioEl().playCalls || 0) + 1; return Promise.reject(new Error('autoplay blocked')); };
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', true), true);
-        assert.equal(env.window.openttdMusic.getStatus().loop, true);
-        assert.equal(env.window.openttdMusic.getStatus().loading, true);
-        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
-        await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(env.window.openttdMusic.getStatus().autoplayPending, true);
-        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', false), true);
-        assert.equal(env.window.openttdMusic.getStatus().loop, false);
-        env.getAudioEl().dispatchEvent({ type: 'ended' });
-        assert.equal(env.window.openttdMusic.isSongPlaying(), false);
-        assert.equal(env.window.openttdMusic.getStatus().ended, true);
-        env.dispatchWindowEvent('pointerdown');
-        assert.ok(env.getAudioEl().playCalls >= 3);
-        assert.equal(env.windowListenerOptions.get('pointerdown').capture, true);
-        env.dispatchWindowEvent('touchend');
-        assert.equal(env.windowListenerOptions.get('touchend').capture, true);
-        assert.equal(env.window.openttdMusic.setVolume(32), 32);
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme', false), true);
-        assert.equal(env.window.openttdMusic.setEnabled(false), false);
-        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
-        env.window.openttdMusic.stopSong();
-        assert.equal(env.window.openttdMusic.isSongPlaying(), false);
-        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/not-staged.mid', 'Missing Track'), true);
-        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
-        env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'Error Track', false);
-        env.getAudioEl().dispatchEvent({ type: 'error' });
-        env.getAudioEl().dispatchEvent({ type: 'error' });
-        env.getAudioEl().dispatchEvent({ type: 'error' });
-        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
-        assert.equal(env.window.openttdMusic.getStatus().ended, false);
+        assert.equal(musicCtx.sources.at(-1).stopped, true);
+        assert.equal(musicCtx.state, 'suspended');
+        music.setEnabled(true);
+        await waitLoaded(music);
+        assert.equal(music.isSongPlaying(), true);
+        await env.window.openttdAudio.setMuted(true);
+        assert.equal(musicCtx.state, 'running');
+        assert.equal(music.isSongPlaying(), true);
+        await env.window.openttdAudio.setMuted(false);
+        assert.equal(musicCtx.state, 'running');
+        music.stopSong();
 
-        for (const badEntry of [
-            { name: 'openmsx-0.4.2/../escape', bytes: 'bad' },
-            { name: 'openmsx-0.4.2/link', bytes: '', typeFlag: 50 },
-        ]) {
+        const early = loadPreJs({ memFs: createMockMemFs(), cryptoImpl: webcrypto, fetchImpl: async (url) => ({ status: 200, redirected: false, url, arrayBuffer: async () => url.endsWith('.tar') ? archiveData.slice(0) : trackData.slice(0) }), bridgeExports: { em_openttd_activate_openmsx: () => 1 } });
+        early.dispatchWindowEvent('pointerdown');
+        assert.equal(early.getMusicContext().state, 'running');
+        await early.window.openttdMusic.enableOpenMSX({ manifest });
+        early.window.openttdMusic.playSong('tttheme2.mid', 'Theme', false);
+        await waitLoaded(early.window.openttdMusic);
+        assert.equal(early.window.openttdMusic.getStatus().autoplayPending, false);
+        assert.equal(early.getMusicContext().sources.at(-1).started, true);
+
+        const pending = loadPreJs({ memFs: createMockMemFs(), cryptoImpl: webcrypto, fetchImpl: async (url) => ({ status: 200, redirected: false, url, arrayBuffer: async () => url.endsWith('.tar') ? archiveData.slice(0) : trackData.slice(0) }), bridgeExports: { em_openttd_activate_openmsx: () => 1 } });
+        await pending.window.openttdMusic.enableOpenMSX({ manifest });
+        pending.dispatchWindowEvent('pointerdown');
+        pending.getMusicContext().resume = () => Promise.reject(new Error('unlock blocked'));
+        pending.getMusicContext().state = 'suspended';
+        pending.window.openttdMusic.playSong('tttheme2.mid', 'Theme', false);
+        await waitLoaded(pending.window.openttdMusic);
+        assert.equal(pending.window.openttdMusic.getStatus().autoplayPending, true);
+        pending.getMusicContext().resume = function() { this.state = 'running'; return Promise.resolve(); };
+        pending.dispatchWindowEvent('touchend');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(pending.window.openttdMusic.getStatus().autoplayPending, false);
+
+        music.playSong('tttheme2.mid', 'Theme', false);
+        await waitLoaded(music);
+        env.getMusicContext().sources.at(-1).onended();
+        assert.equal(music.getStatus().ended, true);
+        assert.equal(music.isSongPlaying(), false);
+        music.playSong('tttheme2.mid', 'Theme', true);
+        await waitLoaded(music);
+        env.dispatchDocumentEvent('visibilitychange', true);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(env.getMusicContext().state, 'suspended');
+        env.dispatchDocumentEvent('visibilitychange', false);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(env.getMusicContext().state, 'running');
+        assert.equal(music.getStatus().ended, false);
+
+        const ctx = env.getMusicContext();
+        const normalDecode = ctx.decodeAudioData;
+        const sourceCountBeforeStaleDecode = ctx.sources.length;
+        let finishDecode;
+        ctx.decodeAudioData = () => new Promise((resolve) => { finishDecode = resolve; });
+        music.playSong('tttheme2.mid', 'Stale', false);
+        while (!finishDecode) await new Promise((r) => setTimeout(r, 5));
+        music.stopSong();
+        finishDecode({ decoded: true });
+        ctx.decodeAudioData = normalDecode;
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(music.getStatus().autoplayPending, false);
+        assert.equal(music.getStatus().currentFilename, '');
+        assert.equal(ctx.sources.length, sourceCountBeforeStaleDecode);
+
+        assert.equal(music.playSong('openmsx-0.4.2/not-staged.mid', 'Missing Track'), true);
+        assert.equal(music.isSongPlaying(), true);
+
+        music.playSong('tttheme2.mid', 'Interrupted', true);
+        await waitLoaded(music);
+        ctx.state = 'interrupted';
+        assert.equal(music.isSongPlaying(), true);
+        assert.equal(music.getStatus().ended, false);
+        ctx.state = 'running';
+
+        let resumeCalls = 0;
+        const resumeContext = ctx.resume;
+        ctx.resume = function() { resumeCalls += 1; return resumeContext.call(this); };
+        env.dispatchDocumentEvent('visibilitychange', true);
+        ctx.state = 'running';
+        env.dispatchDocumentEvent('visibilitychange', false);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(resumeCalls >= 1);
+        ctx.resume = () => Promise.reject(new Error('visibility resume blocked'));
+        env.dispatchDocumentEvent('visibilitychange', true);
+        env.dispatchDocumentEvent('visibilitychange', false);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(music.getStatus().autoplayPending, true);
+        ctx.resume = resumeContext;
+        env.dispatchWindowEvent('pointerdown');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(music.getStatus().autoplayPending, false);
+
+        const throwingContext = loadPreJs({ cryptoImpl: webcrypto, fetchImpl: async (url) => ({ status: 200, redirected: false, url, arrayBuffer: async () => url.endsWith('.tar') ? archiveData.slice(0) : trackData.slice(0) }), bridgeExports: { em_openttd_activate_openmsx: () => 1 } });
+        await throwingContext.window.openttdMusic.enableOpenMSX({ manifest });
+        throwingContext.window.AudioContext = class { constructor() { throw new Error('AudioContext blocked'); } };
+        assert.doesNotThrow(() => throwingContext.dispatchWindowEvent('pointerdown'));
+        assert.doesNotThrow(() => throwingContext.window.openttdMusic.playSong('tttheme2.mid', 'Blocked', false));
+
+        failTrack = true;
+        for (let i = 0; i < 3; i += 1) {
+            music.playSong('tttheme2.mid', 'Error Track', false);
+            await waitLoaded(music);
+        }
+        assert.equal(music.getStatus().missingCurrentTrack, true);
+        assert.equal(music.getStatus().ended, false);
+        assert.equal(env.getAudioElCount(), 0);
+
+        const tampered = loadPreJs({ cryptoImpl: webcrypto, fetchImpl: async (url) => ({ status: 200, redirected: false, url, arrayBuffer: async () => url.endsWith('.tar') ? archiveData.slice(0) : new TextEncoder().encode('tampered').buffer }) });
+        const tamperedResult = await tampered.window.openttdMusic.prefetchOpenMSX({ manifest });
+        assert.equal(tamperedResult.ok, false);
+        for (const badEntry of [{ name: 'openmsx-0.4.2/../escape', bytes: 'bad' }, { name: 'openmsx-0.4.2/link', bytes: '', typeFlag: 50 }]) {
             const badArchive = makeUstarTarBytes([badEntry]);
-            const badEnv = loadPreJs({ cryptoImpl: webcrypto, fetchImpl: async () => ({ ok: true, status: 200, redirected: false, url: 'http://localhost/baseset/openmsx-0.4.2.tar', headers: { get: () => 'application/x-tar' }, arrayBuffer: async () => badArchive.buffer.slice(badArchive.byteOffset, badArchive.byteOffset + badArchive.byteLength) }) });
-            const badManifest = { ...manifestEntry, bytes: badArchive.length, sha256: createHash('sha256').update(badArchive).digest('hex') };
-            const result = await badEnv.window.openttdMusic.enableOpenMSX({ manifest: { optional_assets: { openmsx: badManifest } } });
+            const badData = badArchive.buffer.slice(badArchive.byteOffset, badArchive.byteOffset + badArchive.byteLength);
+            const badEnv = loadPreJs({ cryptoImpl: webcrypto, fetchImpl: async (url) => ({ status: 200, redirected: false, url, arrayBuffer: async () => badData.slice(0) }) });
+            const badManifest = { optional_assets: { openmsx: { ...manifestEntry, bytes: badArchive.length, sha256: createHash('sha256').update(badArchive).digest('hex') } } };
+            const result = await badEnv.window.openttdMusic.enableOpenMSX({ manifest: badManifest });
             assert.equal(result.ok, false);
             assert.match(result.message, /Unsafe OpenMSX archive path|Unsupported OpenMSX archive entry type/);
         }
+        assert.equal(env.windowListenerOptions.get('pointerdown').capture, true);
+        assert.equal(env.windowListenerOptions.get('touchend').capture, true);
     });
 });

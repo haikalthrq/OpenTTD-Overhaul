@@ -267,7 +267,8 @@ function validateStaticAssetPath(rawPath, kind) {
     } else if (mode === 'any') {
         allowed = isAllowedCorePath(normalized)
             || isAllowedBasesetPath(normalized)
-            || normalized === MANIFEST_REL_PATH;
+            || normalized === MANIFEST_REL_PATH
+            || /^music\/openmsx-0\.4\.2\/[A-Za-z0-9_.-]+\.mp3$/.test(normalized);
     }
     if (!allowed) return null;
 
@@ -1290,6 +1291,61 @@ function makeIntegrityErrorResponse() {
     });
 }
 
+function handleStampedOpenMsxTrackFetch(relPath, assetUrl) {
+    var capturedGen = clearGeneration;
+    return resolveTrustedState().then(function(trusted) {
+        var tracks = trusted.optionalAssets && trusted.optionalAssets.openmsx && trusted.optionalAssets.openmsx.tracks;
+        var spec = null;
+        if (tracks && typeof tracks === 'object') {
+            Object.keys(tracks).some(function(key) {
+                if (tracks[key] && tracks[key].path === relPath) { spec = tracks[key]; return true; }
+                return false;
+            });
+        }
+        if (!spec || !Number.isSafeInteger(spec.bytes) || spec.bytes <= 0 || !/^[a-f0-9]{64}$/i.test(String(spec.sha256 || ''))) {
+            return makeIntegrityErrorResponse();
+        }
+        var warmName = getWarmCacheName();
+        return matchExisting(warmName, assetUrl).catch(function() { return null; }).then(function(cached) {
+            if (!cached) return null;
+            return cached.clone().arrayBuffer().then(function(buf) {
+                return computeSha256HexStrict(buf).then(function(hash) {
+                    return buf.byteLength === spec.bytes && hash === String(spec.sha256).toLowerCase() ? cached : null;
+                });
+            }).catch(function() { return null; });
+        }).then(function(cached) {
+            if (cached) return cached;
+            var existing = inFlightAssetLoads[relPath];
+            if (existing) return existing.then(function(item) {
+                return new Response(item.buffer.slice(0), { status: 200, headers: item.headers });
+            });
+            var task = fetchStrict(assetUrl).then(function(res) {
+                return res.arrayBuffer().then(function(buffer) {
+                    return computeSha256HexStrict(buffer).then(function(hash) {
+                        if (buffer.byteLength !== spec.bytes || hash !== String(spec.sha256).toLowerCase()) throw new Error('OpenMSX track integrity mismatch');
+                        var headers = { 'content-type': (res.headers && res.headers.get('content-type')) || 'audio/mpeg' };
+                        var item = { buffer: buffer, headers: headers };
+                        if (capturedGen !== clearGeneration || cacheClearInFlight) return item;
+                        return caches.open(warmName).then(function(cache) {
+                            if (capturedGen !== clearGeneration || cacheClearInFlight) return item;
+                            return cache.put(assetUrl, new Response(buffer.slice(0), { status: 200, headers: headers })).catch(function() {
+                                /* Cache API quota and write failures never block serving verified network bytes. */
+                                return undefined;
+                            }).then(function() { return item; });
+                        }).catch(function() { return item; });
+                    });
+                });
+            });
+            inFlightAssetLoads[relPath] = task;
+            return task.then(function(item) {
+                return new Response(item.buffer.slice(0), { status: 200, headers: item.headers });
+            }).finally(function() {
+                if (inFlightAssetLoads[relPath] === task) delete inFlightAssetLoads[relPath];
+            });
+        });
+    }).catch(function() { return makeIntegrityErrorResponse(); });
+}
+
 /* Returns the cached response only if it verifies; otherwise a verified network copy;
  * otherwise an error response. Unverified bytes are never returned. */
 function serveVerified(spec, cacheNames, allowWarmWrite) {
@@ -1725,7 +1781,22 @@ function handleStampedOpenMsxFetch(assetUrl) {
     return resolveTrustedState().then(function(trusted) {
         if (!trusted.complete && !trusted.baseset && !trusted.coreSpecs) return makeIntegrityErrorResponse();
         var warmName = getWarmCacheName();
-        return matchExisting(warmName, assetUrl).then(function(cached) {
+        return matchExisting(warmName, assetUrl).catch(function() { return null; }).then(function(cached) {
+            var optional = trusted.optionalAssets && trusted.optionalAssets.openmsx;
+            if (cached) {
+                return cached.clone().arrayBuffer().then(function(buffer) {
+                    var bytes = new Uint8Array(buffer);
+                    if (!bytes.length || !isValidUstarTar(bytes)) return null;
+                    var expectedSize = optional && (optional.bytes || optional.sizeBytes);
+                    if (expectedSize && expectedSize !== bytes.byteLength) return null;
+                    if (!optional || !optional.sha256) return cached;
+                    return computeSha256HexStrict(buffer).then(function(digest) {
+                        return digest === String(optional.sha256).toLowerCase() ? cached : null;
+                    });
+                }).catch(function() { return null; });
+            }
+            return null;
+        }).then(function(cached) {
             if (cached) return cached;
             var existing = inFlightAssetLoads[relPath];
             if (existing) return existing.then(function(item) { return new Response(item.buffer.slice(0), { status: 200, headers: item.headers }); });
@@ -1742,9 +1813,9 @@ function handleStampedOpenMsxFetch(assetUrl) {
                     if (capturedGen === clearGeneration && !cacheClearInFlight) {
                         return caches.open(warmName).then(function(cache) {
                             if (capturedGen !== clearGeneration || cacheClearInFlight) return undefined;
-                            return cache.put(assetUrl, new Response(buffer.slice(0), { status: 200, headers: headers })).catch(function(err) {
-                                if (err && err.name === 'QuotaExceededError') return undefined;
-                                throw err;
+                            return cache.put(assetUrl, new Response(buffer.slice(0), { status: 200, headers: headers })).catch(function() {
+                                /* Cache API quota and write failures never block serving verified network bytes. */
+                                return undefined;
                             });
                         }).then(function() { return { buffer: buffer, headers: headers }; });
                     }
@@ -1886,7 +1957,16 @@ self.addEventListener('fetch', function(event) {
         return;
     }
     var assetUrl = validateStaticAssetPath(relPath, 'any');
-    if (/^music\/openmsx-0\.4\.2\/.+\.mp3$/i.test(relPath)) return;
+    if (/^music\/openmsx-0\.4\.2\/.+\.mp3$/i.test(relPath)) {
+        if (!stamped) return;
+        var rangeHeader = event.request && event.request.headers && typeof event.request.headers.get === 'function'
+            ? event.request.headers.get('range') : null;
+        if (rangeHeader) return;
+        event.respondWith(assetUrl
+            ? handleStampedOpenMsxTrackFetch(relPath, assetUrl)
+            : Promise.resolve(makeIntegrityErrorResponse()));
+        return;
+    }
     if (relPath === 'baseset/openmsx-0.4.2.tar') {
         event.respondWith(assetUrl
             ? (stamped ? handleStampedOpenMsxFetch(assetUrl) : fetchStrict(assetUrl).catch(function() { return makeIntegrityErrorResponse(); }))
