@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 export const PINNED_OPENGFX_ID = 'opengfx-7.1';
@@ -52,6 +53,34 @@ const SOURCE_REPO_URL = 'https://github.com/haikalthrq/OpenTTD-Overhaul';
 const DIRTY_NOTICE_TAG = '[DEVELOPMENT BUILD — DIRTY WORKING TREE]';
 const COMMIT_REGEX = /^[0-9a-f]{40}$/;
 const O_NOFOLLOW = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+const PRECOMPRESS_EXTENSIONS = new Set(['.wasm', '.data', '.js', '.mjs', '.css', '.html', '.json', '.txt', '.tar']);
+const PRECOMPRESS_SKIP_EXTENSIONS = new Set(['.mp3', '.ogg', '.png', '.ico', '.webmanifest']);
+
+function writePrecompressedSidecars(filePath) {
+    const extension = path.extname(filePath).toLowerCase();
+    if (!PRECOMPRESS_EXTENSIONS.has(extension) || PRECOMPRESS_SKIP_EXTENSIONS.has(extension)) return;
+    const raw = fs.readFileSync(filePath);
+    const quality = raw.length <= 2 * 1024 * 1024 ? 9 : 6;
+    const outputs = [
+        [`${filePath}.br`, zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } })],
+        [`${filePath}.gz`, zlib.gzipSync(raw, { level: 6 })],
+    ];
+    for (const [sidecarPath, compressed] of outputs) {
+        if (compressed.length >= raw.length) {
+            try {
+                const sidecarStat = fs.lstatSync(sidecarPath);
+                const outputDir = fs.realpathSync(path.dirname(filePath));
+                if (sidecarStat.isFile() || (sidecarStat.isSymbolicLink() && isSameOrSubpath(outputDir, fs.realpathSync(sidecarPath)))) {
+                    fs.unlinkSync(sidecarPath);
+                }
+            } catch (error) {
+                if (error?.code !== 'ENOENT') throw error;
+            }
+        } else {
+            writeBufferNoSymlink(path.dirname(sidecarPath), path.basename(sidecarPath), compressed, compressed.length, crypto.createHash('sha256').update(compressed).digest('hex'));
+        }
+    }
+}
 
 function usage() {
     return [
@@ -859,11 +888,13 @@ export async function stageWebBundle(rawOpts) {
     for (const rel of sortedAssets) {
         const info = coreFileData.get(rel);
         writeBufferNoSymlink(outDir, rel, info.buffer, info.size_bytes, info.sha256);
+        writePrecompressedSidecars(path.join(outDir, rel));
     }
 
     let basesetEntry = null;
     if (opengfxData) {
         writeBufferNoSymlink(outDir, PINNED_OPENGFX_PATH, opengfxData.buffer, opengfxData.size_bytes, opengfxData.sha256);
+        writePrecompressedSidecars(path.join(outDir, PINNED_OPENGFX_PATH));
         basesetEntry = {
             id: PINNED_OPENGFX_ID,
             path: PINNED_OPENGFX_PATH,
@@ -877,6 +908,7 @@ export async function stageWebBundle(rawOpts) {
     let optionalAssets = undefined;
     if (opensfxData) {
         writeBufferNoSymlink(outDir, PINNED_OPENSFX_PATH, opensfxData.buffer, opensfxData.size_bytes, opensfxData.sha256);
+        writePrecompressedSidecars(path.join(outDir, PINNED_OPENSFX_PATH));
         optionalAssets = {
             opensfx: {
                 id: PINNED_OPENSFX_ID,
@@ -890,6 +922,7 @@ export async function stageWebBundle(rawOpts) {
     }
     if (openmsxData) {
         writeBufferNoSymlink(outDir, PINNED_OPENMSX_PATH, openmsxData.buffer, openmsxData.size_bytes, openmsxData.sha256);
+        writePrecompressedSidecars(path.join(outDir, PINNED_OPENMSX_PATH));
         const tracks = {};
         for (const track of openmsxTracks) {
             const relPath = `${PINNED_OPENMSX_TRACKS_DIR}/${track.filename}`;

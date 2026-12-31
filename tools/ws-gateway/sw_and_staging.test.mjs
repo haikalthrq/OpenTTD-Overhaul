@@ -142,6 +142,9 @@ function createMockCacheStorage(initialCaches = {}, { onPut = null, onDelete = n
                 const key = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
                 return m.delete(key);
             },
+            async keys() {
+                return Array.from(m.keys());
+            },
         };
     }
 
@@ -195,6 +198,7 @@ function loadServiceWorker({
     const fetchCalls = [];
     const cacheEnv = createMockCacheStorage(initialCaches, { onPut, onDelete, onMatch, onKeys });
     let claimCount = 0;
+    let skipWaitingCount = 0;
     let indexedDbTouched = 0;
 
     const self = {
@@ -204,6 +208,7 @@ function loadServiceWorker({
                 claimCount += 1;
             },
         },
+        skipWaiting: async () => { skipWaitingCount += 1; },
         addEventListener(type, fn) {
             if (!listeners.has(type)) listeners.set(type, []);
             listeners.get(type).push(fn);
@@ -285,6 +290,7 @@ function loadServiceWorker({
     return {
         cacheEnv,
         fetchCalls,
+        get skipWaitingCalls() { return skipWaitingCount; },
         getClaimCount: () => claimCount,
         getIndexedDbTouched: () => indexedDbTouched,
         self,
@@ -451,7 +457,7 @@ function makeCompleteEngineCacheEntries(scope, scopeId, buildId, manifest, compl
 describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Phase C3 Round 2)', () => {
     const ORIGIN = 'https://game.example.com/';
 
-    test('H5: install populates isolated candidate cache, writes completion marker last, and reports ready', async () => {
+    test('Phase L: install precaches only the lightweight shell; WARM_CACHE promotes atomically', async () => {
         const { manifest, map, scopeId } = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
         const sw = loadServiceWorker({
             source: makeStampedSw('b1'),
@@ -461,10 +467,29 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
 
         await sw.dispatchLifecycle('install');
 
+        assert.deepEqual(sw.fetchCalls.map((call) => new URL(call.url).pathname.slice(1)).sort(), [
+            'THIRD_PARTY_NOTICES.txt', 'build-manifest.json', 'manifest.webmanifest', 'openttd.html', 'web_shell.js',
+            'icons/openttd-128.png', 'icons/openttd-256.png', 'icons/openttd-512.png',
+        ].sort());
+        assert.equal(sw.skipWaitingCalls, 1);
+        assert.equal(Array.from(sw.cacheEnv.store.keys()).some((k) => k.startsWith(`openttd-engine-${scopeId}-`)), false);
+        const warmCache = sw.cacheEnv.store.get(`openttd-warm-${scopeId}`);
+        assert.equal(warmCache.size, 8);
+        assert.equal(warmCache.has(ORIGIN + 'openttd.wasm'), false);
+
+        const warmStart = sw.fetchCalls.length;
+        const warmed = await sw.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(warmed.ok, true, warmed.error);
         // Verify fetchStrict options on every request.
         assert.ok(sw.fetchCalls.length >= 12);
-        for (const call of sw.fetchCalls) {
+        for (const call of sw.fetchCalls.slice(0, warmStart)) {
             assert.equal(call.init.cache, 'no-store');
+            assert.equal(call.init.redirect, 'error');
+            assert.equal(call.init.credentials, 'same-origin');
+        }
+        for (const call of sw.fetchCalls.slice(warmStart)) {
+            const rel = new URL(call.url).pathname.slice(1);
+            assert.equal(call.init.cache, rel === 'build-manifest.json' ? 'no-store' : 'default');
             assert.equal(call.init.redirect, 'error');
             assert.equal(call.init.credentials, 'same-origin');
         }
@@ -500,6 +525,109 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
         assert.equal(manifest.core_assets.length, 10);
     });
 
+    test('M1: background WARM_CACHE returns an already verified complete status without fetches or writes', async () => {
+        const bundle = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
+        const engineName = `openttd-engine-${bundle.scopeId}-b1-gen-existing`;
+        const basesetName = `openttd-baseset-${bundle.scopeId}-opengfx-7.1-${BASESET_SHA.slice(0, 16)}`;
+        const sw = loadServiceWorker({
+            source: makeStampedSw('b1'), scope: ORIGIN,
+            initialCaches: {
+                [engineName]: makeCompleteEngineCacheEntries(ORIGIN, bundle.scopeId, 'b1', bundle.manifest),
+                [basesetName]: { [ORIGIN + 'baseset/opengfx-7.1.tar']: makeMockResponse(BASESET_BYTES, { headers: { 'content-type': 'application/x-tar' }, url: ORIGIN + 'baseset/opengfx-7.1.tar' }) },
+            },
+            fetchImpl: async () => makeMockResponse('unexpected network', { status: 404 }),
+        });
+        const beforeWrites = sw.cacheEnv.putOrder.length;
+        const status = await sw.sendMessage({ type: 'WARM_CACHE', background: true });
+        assert.equal(status.ok, true);
+        assert.equal(status.engineReady, true);
+        assert.equal(status.basesetReady, true);
+        assert.equal(status.missingCoreAssets.length, 0);
+        assert.equal(sw.fetchCalls.length, 0);
+        assert.equal(sw.cacheEnv.putOrder.length, beforeWrites);
+    });
+
+    test('M2: a fetch completing after CLEAR_CACHE does not recreate warmCache', async () => {
+        const bundle = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
+        let reached;
+        let release;
+        const reachedPromise = new Promise((resolve) => { reached = resolve; });
+        const blocked = new Promise((resolve) => { release = resolve; });
+        const openmsx = makeUstarTar([['music/test', 'data']]);
+        const sw = loadServiceWorker({
+            source: makeStampedSw('b1'), scope: ORIGIN,
+            initialCaches: {
+                [`openttd-engine-${bundle.scopeId}-b1-gen-existing`]: makeCompleteEngineCacheEntries(ORIGIN, bundle.scopeId, 'b1', bundle.manifest),
+                [`openttd-baseset-${bundle.scopeId}-opengfx-7.1-${BASESET_SHA.slice(0, 16)}`]: { [ORIGIN + 'baseset/opengfx-7.1.tar']: makeMockResponse(BASESET_BYTES, { headers: { 'content-type': 'application/x-tar' }, url: ORIGIN + 'baseset/opengfx-7.1.tar' }) },
+            },
+            fetchImpl: async (url) => {
+                if (String(url).endsWith('openmsx-0.4.2.tar')) {
+                    reached(); await blocked;
+                    return makeMockResponse(openmsx, { headers: { 'content-type': 'application/x-tar' }, url: String(url) });
+                }
+                return bundle.map.get(String(url))?.() ?? makeMockResponse('404', { status: 404, url: String(url) });
+            },
+        });
+        const pendingFetch = sw.dispatchFetch(makeMockRequest(ORIGIN + 'baseset/openmsx-0.4.2.tar'));
+        await reachedPromise;
+        await sw.sendMessage({ type: 'CLEAR_CACHE' });
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${bundle.scopeId}`), false);
+        release();
+        assert.equal((await pendingFetch).response.status, 200);
+        assert.equal(sw.cacheEnv.store.has(`openttd-warm-${bundle.scopeId}`), false);
+    });
+
+    test('M4: HTTP cached WARM_CACHE bytes retry once with no-store after integrity failure', async () => {
+        const bundle = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
+        let jsCalls = 0;
+        const sw = loadServiceWorker({
+            source: makeStampedSw('b1'), scope: ORIGIN,
+            fetchImpl: async (url) => {
+                const key = String(url);
+                if (key === ORIGIN + 'openttd.js' && jsCalls++ === 0) return makeMockResponse('// bad cached body', { headers: { 'content-type': 'application/javascript' }, url: key });
+                return bundle.map.get(key)?.() ?? makeMockResponse('404', { status: 404, url: key });
+            },
+        });
+        const warmed = await sw.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(warmed.ok, true, warmed.error);
+        const jsCallsMade = sw.fetchCalls.filter((call) => call.url === ORIGIN + 'openttd.js');
+        assert.deepEqual(jsCallsMade.map((call) => call.init.cache), ['default', 'no-store']);
+        assert.ok(sw.fetchCalls.some((call) => call.url === ORIGIN + 'baseset/opengfx-7.1.tar' && call.init.cache === 'default'));
+    });
+
+    test('Phase L: page fetches and WARM_CACHE share one download per heavy asset', async () => {
+        const bundle = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
+        const counts = new Map();
+        const sw = loadServiceWorker({
+            source: makeStampedSw('b1'),
+            scope: ORIGIN,
+            fetchImpl: async (url) => {
+                const key = String(url);
+                counts.set(key, (counts.get(key) || 0) + 1);
+                return bundle.map.get(key)?.() ?? makeMockResponse('404', { status: 404, url: key });
+            },
+        });
+        await sw.dispatchLifecycle('install');
+        for (const rel of ['openttd.wasm', 'openttd.data', 'openttd.js', 'baseset/opengfx-7.1.tar']) {
+            assert.equal(counts.get(ORIGIN + rel) || 0, 0, `${rel} is deferred from install`);
+        }
+        const concurrent = await Promise.all([
+            sw.dispatchFetch(makeMockRequest(ORIGIN + 'openttd.wasm')),
+            sw.dispatchFetch(makeMockRequest(ORIGIN + 'baseset/opengfx-7.1.tar')),
+            sw.sendMessage({ type: 'WARM_CACHE' }),
+        ]);
+        assert.equal(concurrent[2].ok, true);
+        assert.equal(counts.get(ORIGIN + 'openttd.wasm'), 1);
+        assert.equal(counts.get(ORIGIN + 'baseset/opengfx-7.1.tar'), 1);
+        const complete = Array.from(sw.cacheEnv.store.keys()).find((name) => name.startsWith(`openttd-engine-${bundle.scopeId}-b1-gen-`));
+        assert.ok(complete);
+        assert.ok(sw.cacheEnv.store.get(complete).has(ORIGIN + '__openttd_engine_complete__'));
+        await sw.dispatchFetch(makeMockRequest(ORIGIN + 'openttd.wasm'));
+        await sw.dispatchFetch(makeMockRequest(ORIGIN + 'baseset/opengfx-7.1.tar'));
+        assert.equal(counts.get(ORIGIN + 'openttd.wasm'), 1);
+        assert.equal(counts.get(ORIGIN + 'baseset/opengfx-7.1.tar'), 1);
+    });
+
     test('H5: failed Wasm cache write during install and WARM_CACHE leaves active complete cache untouched', async () => {
         const b1 = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b1' });
         const b1CacheName = `openttd-engine-${b1.scopeId}-b1-gen-active1`;
@@ -509,7 +637,7 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
             [ORIGIN + 'baseset/opengfx-7.1.tar']: makeMockResponse(BASESET_BYTES, { headers: { 'content-type': 'application/x-tar' } }),
         };
 
-        // Case 1: install fails mid-write on openttd.wasm -> candidate deleted, b1 untouched.
+        // Case 1: a bad shell update fails without mutating the prior complete generation.
         const b2 = makeCanonicalBundle({ scope: ORIGIN, buildId: 'b2' });
         const swInstall = loadServiceWorker({
             source: makeStampedSw('b2'),
@@ -525,7 +653,10 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
             },
             fetchImpl: async (url) => (b2.map.get(String(url)) ? b2.map.get(String(url))() : makeMockResponse('404', { status: 404 })),
         });
-        await assert.rejects(() => swInstall.dispatchLifecycle('install'), /QuotaExceededError/);
+        await swInstall.dispatchLifecycle('install');
+        assert.equal(swInstall.cacheEnv.store.has(b1CacheName), true);
+        const badInstallWarm = await swInstall.sendMessage({ type: 'WARM_CACHE' });
+        assert.equal(badInstallWarm.ok, false);
         assert.equal(swInstall.cacheEnv.store.has(b1CacheName), true);
         assert.equal(swInstall.cacheEnv.store.get(b1CacheName).size, 12);
         const leftoverB2 = Array.from(swInstall.cacheEnv.store.keys()).filter((k) => k.includes('-b2-gen-'));
@@ -747,7 +878,11 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
                 scope: ORIGIN,
                 fetchImpl: async (url) => (map.get(String(url)) ? map.get(String(url))() : makeMockResponse('404', { status: 404 })),
             });
-            await assert.rejects(() => sw.dispatchLifecycle('install'), tc.re, tc.name);
+            await assert.rejects(async () => {
+                await sw.dispatchLifecycle('install');
+                const warmed = await sw.sendMessage({ type: 'WARM_CACHE' });
+                if (!warmed.ok) throw new Error(warmed.error);
+            }, tc.re, tc.name);
             assert.equal(
                 Array.from(sw.cacheEnv.store.keys()).filter((k) => k.startsWith(`openttd-engine-${scopeId}-`)).length,
                 0,
@@ -885,6 +1020,7 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
         });
 
         await swA.dispatchLifecycle('install');
+        await swA.sendMessage({ type: 'WARM_CACHE' });
         await swA.dispatchLifecycle('activate');
 
         assert.equal(swA.cacheEnv.store.has(oldEngineA), false);
@@ -978,6 +1114,7 @@ describe('os/emscripten/sw.js atomic caching, integrity, and scope isolation (Ph
             fetchImpl: async (url) => (rootBundle.map.get(String(url)) ? rootBundle.map.get(String(url))() : makeMockResponse('404', { status: 404 })),
         });
         await swRoot.dispatchLifecycle('install');
+        await swRoot.sendMessage({ type: 'WARM_CACHE' });
         assert.equal(
             Array.from(swRoot.cacheEnv.store.keys()).some((k) => k.startsWith('openttd-engine-root-r1-gen-')),
             true
@@ -1234,6 +1371,7 @@ describe('Round 3 service worker regression gates', () => {
             ...options,
         });
         await sw.dispatchLifecycle('install');
+        assert.equal((await sw.sendMessage({ type: 'WARM_CACHE' })).ok, true);
         const engine = () => Array.from(sw.cacheEnv.store.keys()).filter((k) => k.startsWith('openttd-engine-'));
         const basesets = () => Array.from(sw.cacheEnv.store.keys()).filter((k) => k.startsWith('openttd-baseset-'));
         return { sw, state, bundle, engine, basesets };
@@ -1289,7 +1427,14 @@ describe('Round 3 service worker regression gates', () => {
                 },
             });
             const sw = loadServiceWorker({ source: makeStampedSw('b1'), scope: ORIGIN, fetchImpl: fromMap(() => bundle.map) });
-            await assert.rejects(() => sw.dispatchLifecycle('install'), /Content-Type/, rel);
+            if (['openttd.js', 'openttd.data', 'openttd.wasm'].includes(rel)) {
+                await sw.dispatchLifecycle('install');
+                const warmed = await sw.sendMessage({ type: 'WARM_CACHE' });
+                assert.equal(warmed.ok, false, rel);
+                assert.match(warmed.error, /Content-Type/, rel);
+            } else {
+                await assert.rejects(() => sw.dispatchLifecycle('install'), /Content-Type/, rel);
+            }
         }
     });
 
@@ -1562,6 +1707,7 @@ describe('Round 4 service worker regression gates', () => {
             ...options,
         });
         await sw.dispatchLifecycle('install');
+        assert.equal((await sw.sendMessage({ type: 'WARM_CACHE' })).ok, true);
         const names = (prefix) => Array.from(sw.cacheEnv.store.keys()).filter((k) => k.startsWith(prefix));
         return { sw, state, bundle, engine: names('openttd-engine-')[0], baseset: names('openttd-baseset-')[0] };
     }
@@ -1737,7 +1883,15 @@ describe('Round 4 service worker regression gates', () => {
                 scope: ORIGIN,
                 fetchImpl: serve({ map: bundle.map }),
             });
-            await assert.rejects(() => sw.dispatchLifecycle('install'), expected, `${rel} ${expected}`);
+            const shellAsset = ['manifest.webmanifest', 'openttd.html', 'THIRD_PARTY_NOTICES.txt'].includes(rel);
+            if (shellAsset) {
+                await assert.rejects(() => sw.dispatchLifecycle('install'), expected, `${rel} ${expected}`);
+            } else {
+                await sw.dispatchLifecycle('install');
+                const res = await sw.sendMessage({ type: 'WARM_CACHE' });
+                assert.equal(res.ok, false, `${rel} should fail WARM_CACHE`);
+                assert.match(res.error, expected, `${rel} ${expected}`);
+            }
         }
     });
 
@@ -1806,9 +1960,29 @@ describe('Round 4 staging regression gates', () => {
                 },
             });
             await sw.dispatchLifecycle('install');
+            await sw.sendMessage({ type: 'WARM_CACHE' });
             const status = await sw.sendMessage({ type: 'GET_OFFLINE_STATUS' });
             assert.equal(status.engineReady, true);
             assert.equal(status.basesetReady, true);
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('Phase L: staging writes compressed sidecars without changing manifest assets or raw hashes', async () => {
+        const { tmp, stage, buildDir, cleanup } = fixture();
+        try {
+            const raw = Buffer.from('compressible OpenTTD asset '.repeat(400));
+            fs.writeFileSync(path.join(buildDir, 'openttd.js'), raw);
+            const tar = path.join(tmp, 'gfx.tar');
+            fs.writeFileSync(tar, BASESET_BYTES);
+            await stage('out', { opengfx: tar, allowCustomOpengfx: true, buildId: 'sidecars' });
+            const out = path.join(tmp, 'out');
+            assert.ok(fs.statSync(path.join(out, 'openttd.js.br')).size > 0);
+            assert.ok(fs.statSync(path.join(out, 'openttd.js.gz')).size > 0);
+            const manifest = JSON.parse(fs.readFileSync(path.join(out, 'build-manifest.json'), 'utf8'));
+            assert.equal(manifest.core_assets.some((asset) => /\.(br|gz)$/.test(asset.path)), false);
+            assert.equal(manifest.core_assets.find((asset) => asset.path === 'openttd.js').sha256, sha256Hex(raw));
         } finally {
             cleanup();
         }
@@ -1894,6 +2068,7 @@ describe('Round 5 service worker regression gates', () => {
             ...options,
         });
         await sw.dispatchLifecycle('install');
+        assert.equal((await sw.sendMessage({ type: 'WARM_CACHE' })).ok, true);
         const names = (prefix) => Array.from(sw.cacheEnv.store.keys()).filter((k) => k.startsWith(prefix));
         return { sw, state, bundle, engine: names('openttd-engine-')[0], baseset: names('openttd-baseset-')[0] };
     }
@@ -1923,7 +2098,12 @@ describe('Round 5 service worker regression gates', () => {
             scope: ORIGIN,
             fetchImpl: serve({ map: bundle.map }),
         });
-        return sw.dispatchLifecycle('install');
+        return sw.dispatchLifecycle('install').then(function() {
+            return sw.sendMessage({ type: 'WARM_CACHE' }).then(function(status) {
+                if (!status.ok) throw new Error(status.error || 'WARM_CACHE failed');
+                return status;
+            });
+        });
     }
 
     test('M-R4-1: encoded aliases of managed assets are verified, never passed through', async () => {

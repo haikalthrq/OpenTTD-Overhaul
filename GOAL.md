@@ -30,54 +30,26 @@ Pengalaman yang dituju sederhana dari sisi pemain: seseorang membuka website di 
   - *Kesetaraan penuh ponsel/tablet (touch UI)* dan *layanan 24 jam penuh untuk setiap room gratis*.
 - **Eksperimen penentu (Kill-Test / Spike #1):** Sebelum membangun akun, desain lobby penuh, atau cloud save, buktikan terlebih dahulu bahwa **dua browser berbeda (Chrome & Firefox)** dapat terhubung ke **satu dedicated server Linux** lewat **satu gateway WSS-to-TCP tetap**, bermain 60 menit memakai fitur khas JGRPP, lalu putus-sambung dan reload dari save **tanpa desync**.
 
-> **Catatan Kejujuran Status:** Dokumen ini disusun berdasarkan audit source code, rilis, workflow CI, dan proyek pembanding pada 26–27 Desember 2026. Belum ada kompilasi WASM/native, sesi multiplayer nyata, benchmark VPS, atau uji langsung BaNaNaS dari origin produksi. Seluruh target angka kapasitas, kuota, dan durasi adalah patokan awal yang wajib direvisi setelah data eksperimen tersedia.
+> **Status bukti:** Audit kode/rilis dilakukan 26–27 Desember 2026. Pada saat baseline dokumen dibuat, build, multiplayer, benchmark VPS, dan BaNaNaS produksi belum diuji. Angka kapasitas/kuota/durasi adalah target awal yang direvisi setelah eksperimen. Progres historis desktop v1 lalu mobile Fase K/L dicatat di §10.
 
-### Matriks Kelayakan (Feasibility Scorecard)
+### Kelayakan ringkas
 
-| Sasaran | Kelayakan | Dasar & Batas Realistis |
-|---|---|---|
-| Fitur custom di website (lobby, preset, UX overlay) | **Tinggi** | Terpisah dari simulasi C++; bisa berevolusi cepat tanpa memutus save/protokol. |
-| Perubahan gameplay C++ (fitur kecil–menengah) | **Tinggi–Menengah** | Kendali penuh di fork. Perubahan simulasi wajib deterministik (`DoCommand`) dan terversi di format save. |
-| Single-player desktop di browser (Chrome/Edge/Firefox) | **Tinggi** *(prototipe)* | Toolchain Emscripten, SDL2, dan IDBFS sudah ada. Audio default mati (`-mnull -snull`) dan bootstrap offline perlu pekerjaan tambahan. |
-| Multiplayer antarbrowser via Dedicated Server sendiri | **Menengah–Tinggi** *(setelah Spike #1 lolos)* | Jalur WSS-to-TCP punya preseden kuat. Determinisme WASM32 vs Linux x86_64 pada JGRPP 0.74.0 adalah hal #1 yang harus dibuktikan. |
-| Create Room privat/publik, undangan, sleep/wake | **Menengah–Tinggi** *(pasca-Spike #1)* | Butuh orchestrator proses, isolasi resource, kunci penulis tunggal per dunia, dan snapshot otomatis. |
-| NewGRF 1 klik untuk preset/paket BaNaNaS terverifikasi | **Menengah–Tinggi** | Engine mendukung exact `GRFID + MD5` dan `wss://bananas-server.openttd.org/`. Perlu uji kecepatan fallback WSS vs tambah HTTP client Emscripten. |
-| NewGRF 1 klik untuk semua file lokal/privat host | **Tidak bisa dijamin** | File privat/hilang atau tanpa izin redistribusi tidak boleh di-mirror otomatis; sediakan impor file lokal manual. |
-| Save lokal andal, ekspor/impor `.sav` | **Tinggi** | IDBFS sudah terpasang; wajib perbaiki error handling `FS.syncfs`, cegah konflik multi-tab, dan samakan codec `zstd`/`lzma`. |
-| Main solo offline sejati setelah persiapan awal | **Menengah–Tinggi** | Butuh Service Worker untuk bundle engine + `OpenGFX` + bahasa + dependensi dunia agar bebas bootstrap online. |
-| Cloud save terbatas (upload manual + deteksi konflik) | **Tinggi** | Mudah dibangun di backend dengan kuota slot/ukuran ketat dan pemisahan objek privat per akun. |
-| Self-host dari PC/VPS pemain (Docker + konektor) | **Menengah** *(target v2)* | Memerlukan container server + konektor keluar terautentikasi; room berhenti saat mesin host mati. |
-| Host murni dari tab browser / join semua server publik lain | **Rendah** *(di luar v1)* | Biaya engineering besar dan bertabrakan dengan isolasi revisi fork custom. |
-| Mobile/touch setara desktop | **Belum terbukti** *(di luar v1)* | Jalur UX, input, dan anggaran RAM terpisah; jangan dijanjikan di beta desktop. |
+UI/web, gameplay C++ kecil–menengah, save lokal, cloud save, dan room terkelola layak diprototipekan. Multiplayer baru layak setelah bukti determinisme WASM32–Linux x86_64; NewGRF otomatis hanya untuk paket terverifikasi; solo offline memerlukan PWA. Self-host adalah target v2, sedangkan host dari tab dan join universal server publik berbiaya tinggi/di luar v1. Mobile dibangun bertahap pada K–L; kapasitas dan RAM harus diukur. Semua perubahan simulasi deterministik dan terversi di save.
 
 ---
 
 ## 2. Bukti Source Code, Proyek Pembanding & Temuan Audit
 
-### 2.1 Evaluasi Upstream & Proyek Pembanding
+### 2.1 Audit Upstream, Pembanding & Kode Kritis
 
-| Sumber / Referensi | Temuan Terverifikasi | Implikasi Proyek |
-|---|---|---|
-| [JGRPP v0.74.0](https://github.com/JGRennison/OpenTTD-patches/releases/tag/jgrpp-0.74.0) (`025f4755c0`) | Rilis 6 Des 2026. Cabang `jgrpp` di upstream dan di `haikalthrq/OpenTTD-Overhaul` sudah maju ke `b6d3d32de5` (25 Des 2026). Patchpack adalah versi game terpisah; save tidak kompatibel dengan vanilla. | Kunci `web-main` pada tag `jgrpp-0.74.0` agar build selalu bisa direproduksi, sementara branch `jgrpp` dibiarkan bersih sebagai cermin upstream. |
-| [embeddedt/OpenTTD-modded](https://github.com/embeddedt/OpenTTD-modded/blob/28c2587a6295ecf41e92b0a9e40f05c201be90d2/README.md) | Berbasis JGRPP 0.59.1, memiliki [demo web](https://embeddedt.github.io/OpenTTD-modded/), tetapi **resmi dihentikan pemeliharaannya pada 2026** karena berat mengikuti refactor upstream. `os/emscripten/pre.js`-nya identik dengan JGRPP. | Jangan jadikan induk repo. Pelajari/port fitur berguna satu per satu dengan kredit—khususnya **default mouse scroll RMB tanpa pointer lock untuk web** dan referensi CI [.github/workflows/deploy.yml](https://github.com/embeddedt/OpenTTD-modded/blob/stock_jgr/.github/workflows/deploy.yml). |
-| [nettyks/transport-tycoon-web](https://github.com/nettyks/transport-tycoon-web) | Mendokumentasikan topologi HTTPS + WSS proxy + TCP dedicated, namun workflow build-nya sebenarnya checkout `OpenTTD/OpenTTD` vanilla, bukan JGRPP. | Berguna sebagai referensi arsitektur gateway, bukan bukti stabilitas JGRPP WASM. |
-| [Port komunitas Ake](https://ake.neocities.org/games/openttd/main) | Pernah mem-port JGRPP 0.63.3 ke browser dengan catatan keterbatasan multiplayer, audio, font, dan kontrol ponsel. | Preseden bahwa JGRPP bisa berjalan di browser; ukuran/kinerja lama tidak mewakili 0.74.0. |
-| [montytorr/openttd](https://github.com/montytorr/openttd) | Menjalankan GUI di server lewat KasmVNC (video streaming). | Bukan pola yang tepat: boros CPU/bandwidth server, latensi tinggi, dan tidak mendukung offline play. |
-| Issue historis JGRPP ([#401](https://github.com/JGRennison/OpenTTD-patches/issues/401), [#447](https://github.com/JGRennison/OpenTTD-patches/issues/447), [#149](https://github.com/JGRennison/OpenTTD-patches/issues/149)) | Laporan desync lintas-platform dan saat join (sudah ditutup di versi lama). | Jadikan referensi skenario uji regresi multiplayer, bukan asumsi bug masih ada di 0.74.0. |
-
-### 2.2 Peta Kode Kritis untuk Engineer Pertama (Tag `jgrpp-0.74.0`)
-
-| Lokasi Kode | Perilaku Aktual yang Diverifikasi | Implikasi & Tindak Lanjut |
-|---|---|---|
-| [CMakeLists.txt L437–489](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/CMakeLists.txt#L437-L489) | Heap awal 32 MiB (`ALLOW_MEMORY_GROWTH=1`), ekspor `_main` dan `_em_openttd_add_server`, preload `english.lng` + docs, `-lidbfs.js`, **tanpa `-pthread`**. | Ukur puncak RAM nyata. Jika butuh Bahasa Indonesia, tambahkan file `.lng` + uji rendering font (FreeType/FontConfig tidak dikompilasi di Emscripten). |
-| [os/emscripten/Dockerfile](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/os/emscripten/Dockerfile), [os/emscripten/cmake](https://github.com/JGRennison/OpenTTD-patches/tree/jgrpp-0.74.0/os/emscripten/cmake), [ci-emscripten.yml](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/.github/workflows/ci-emscripten.yml) | Memakai `emscripten/emsdk:6.0.1` + custom port `liblzma.py`. Hanya ada `FindLibLZMA`, `FindPNG`, `FindSDL2`, `FindZLIB` — **tidak ada `ZSTD`**. Workflow CI memakai `workflow_call` (tidak otomatis jalan di push). | Keberadaan YAML tidak menjamin build hijau—wajib tes kompilasi lokal dulu. Selesaikan gap `zstd` vs `lzma` untuk kompatibilitas save server ↔ browser. |
-| [os/emscripten/pre.js](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/os/emscripten/pre.js) & [shell.html](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/os/emscripten/shell.html) | Argumen `-mnull -snull -vsdl` (musik & suara mati). Redirect `content.openttd.org:3978` → `wss://bananas-server.openttd.org/`. Memakai polyfill internal `SOCKFS.websocket_sock_ops.createPeer`. `FS.syncfs(false, ...)` **mengabaikan parameter `err`**. `shell.html` mengunduh base graphics saat startup. | Isolasi adaptor `SOCKFS` (rawan berubah saat naik versi SDK). Tangani error `FS.syncfs` agar tidak terjadi *silent data loss*. Preload/cache `OpenGFX` agar tidak gagal saat offline. |
-| [src/network/core/CMakeLists.txt](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/core/CMakeLists.txt), [http_none.cpp](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/core/http_none.cpp), [network_content.cpp L571–589](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network_content.cpp#L571-L589) | **Temuan Audit Kritis:** Build Emscripten tidak memakai `libcurl` dan me-link `http_none.cpp`, yang langsung memanggil `callback->OnFailure()` untuk semua request HTTP. Akibatnya download BaNaNaS selalu jatuh ke protokol fallback lama lewat `wss://bananas-server.openttd.org/`. | Download BaNaNaS dapat jalan tanpa masalah CORS HTTP, tetapi jalur fallback WSS jauh lebih lambat dari HTTP CDN. Uji kecepatan fallback dulu; jika lambat untuk preset besar, implementasikan `http_emscripten.cpp` (via `fetch` + CORS/proxy sah). |
-| [src/network/network_gui.cpp L466–474, L610–615](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network_gui.cpp#L610-L615) & [network.cpp L1587](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network.cpp#L1587) | Pada `__EMSCRIPTEN__`, tombol *Search Internet*, *Search LAN*, *Add Server*, dan *Start Server* dinonaktifkan. Daftar server diisi via `em_openttd_add_server`. | Bangun lobby di website luar. Untuk auto-join 1 klik setelah konten siap, tambahkan fungsi ekspor C++ khusus join (bukan hanya `NetworkAddServer`). |
-| [network_game_info.cpp L103–120](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/core/network_game_info.cpp#L103-L120) & [network_server.cpp L705–707, L1037–1044, L1221](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network_server.cpp#L1037-L1044) | `IsNetworkCompatibleVersion` mewajibkan kecocokan penuh untuk tagged release (atau hash suffix jika untagged). Server mengecek versi NewGRF engine dan flag `supports_zstd` klien saat transfer peta. | Jangan matikan validasi versi atau memalsukan revisi. Gunakan pasangan biner dari commit yang sama; gunakan nama tag singkat yang unik karena panjang string revisi jaringan dibatasi engine. |
-| [network_client.cpp L927–956](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network_client.cpp#L927-L956) & [newgrf_config.cpp](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/newgrf_config.cpp) | Klien mencocokkan NewGRF dengan exact `GRFID + MD5` (`CalcGRFMD5Sum` memakai `GRFGetSizeOfDataSection`, bukan MD5 arsip `.tar.gz`). | Jangan ganti paket otomatis ke "versi terbaru" hanya karena nama sama. Gunakan scanner bawaan engine untuk verifikasi sebelum join. |
-| [src/sl/saveload.cpp L3663–3950](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/sl/saveload.cpp#L3945-L3950) | Memanggil `openttd_syncfs()` setelah save selesai; mendukung `zstd` pada native Linux (30× lebih cepat dari `lzma`), namun absen pada build Emscripten standar. | Samakan codec save lintas platform: set `savegame_format = lzma` untuk save yang dibagikan ke browser, ATAU tambahkan port `zstd` ke Emscripten SDK agar browser bisa membuka autosave native secara langsung. |
-| [src/thread.h L99–135](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/thread.h#L99-L135) & [src/video/sdl2_v.cpp L1024–1061](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/video/sdl2_v.cpp#L1024-L1061) | **Temuan Audit Kritis:** Tanpa `-pthread`, `StartNewThread` menangkap `std::system_error` dan fallback ke main thread. Loop web memakai callback Emscripten yang bisa di-throttle browser saat tab tidak aktif. | Ukur stutter/freeze akibat CargoDist (Linkgraph) dan autosave pada peta 512²/1024² di single-thread, serta ukur batas ketertinggalan tick saat tab disembunyikan 1/5/15 menit. |
+- `web-main` harus tetap berbasis `jgrpp-0.74.0` (`025f4755c066816e045b7d53b169b9f35ff430e7`); branch upstream `jgrpp` bergerak sampai `b6d3d32de5` per 25 Desember 2026 dan dipertahankan sebagai mirror bersih. JGRPP adalah varian game tersendiri; save tidak kompatibel dengan vanilla.
+- `embeddedt/OpenTTD-modded` berbasis JGRPP 0.59.1, dihentikan pada 2026, dan `pre.js`-nya identik dengan JGRPP. Gunakan hanya sebagai referensi/port terpilih beratribusi: RMB scroll tanpa pointer lock dan CI `deploy.yml`; jangan jadikan induk atau merge seluruh `stock_jgr`. `nettyks/transport-tycoon-web` memberi referensi topologi HTTPS/WSS/TCP tetapi membangun vanilla; Ake memberi preseden JGRPP 0.63.3 web yang bukan tolok ukur performa kini; `montytorr/openttd` memakai KasmVNC/video streaming dan bukan arsitektur sasaran. Issue desync historis JGRPP #401/#447/#149 adalah skenario regresi, bukan bukti bug masih ada.
+- Emscripten baseline memakai `emsdk:6.0.1`, custom `liblzma.py`, FindLibLZMA/PNG/SDL2/ZLIB (tanpa ZSTD), `-lidbfs.js`, heap awal 32 MiB dengan `ALLOW_MEMORY_GROWTH=1`, ekspor `_main`/`_em_openttd_add_server`, preload `english.lng` + docs, dan tanpa `-pthread`. CI `workflow_call` tidak otomatis jalan saat push. Bahasa Indonesia perlu `.lng`; font harus diuji karena FreeType/FontConfig tidak dikompilasi.
+- `pre.js` memakai `-mnull -snull -vsdl`, redirect BaNaNaS ke `wss://bananas-server.openttd.org/`, dan polyfill `SOCKFS.websocket_sock_ops.createPeer`. `shell.html` mengunduh base graphics saat startup. Audit menemukan callback error `FS.syncfs(false, ...)` diabaikan; isolasi adaptor SOCKFS yang rentan perubahan SDK, cek error syncfs, dan cache OpenGFX. Tanpa `-pthread`, `StartNewThread` menangkap `std::system_error` lalu fallback ke main thread; callback web bisa di-throttle saat tab tersembunyi.
+- **BaNaNaS:** build Emscripten tidak memakai libcurl dan menautkan `http_none.cpp`, yang memanggil `OnFailure()` untuk HTTP; konten jatuh ke fallback protokol WSS. Ukur dahulu; jika lambat untuk preset 20–50 MiB, pertimbangkan `http_emscripten.cpp` berbasis fetch/emscripten_fetch hanya dengan CORS/proxy sah. Di `__EMSCRIPTEN__`, Search Internet/LAN, Add Server, Start Server dinonaktifkan; lobby eksternal mengisi daftar via `em_openttd_add_server`. Auto-join memerlukan ekspor C++ khusus, bukan sekadar `NetworkAddServer`.
+- `IsNetworkCompatibleVersion` memerlukan exact tagged release (atau hash suffix jika untagged); server juga memeriksa versi NewGRF engine dan `supports_zstd`. Jangan bypass/memalsukan pemeriksaan; pakai pasangan biner satu commit dan tag singkat unik karena batas panjang revisi jaringan.
+- NewGRF dicocokkan sebagai exact `GRFID + MD5`; `CalcGRFMD5Sum` memakai data section (`GRFGetSizeOfDataSection`), bukan MD5 arsip. Jangan mengganti paket karena nama sama; scanner engine otoritatif. Native Linux mendukung `zstd` (sekitar 30× lebih cepat dari `lzma`) sedangkan Emscripten standar tidak; `saveload.cpp` memanggil `openttd_syncfs()` setelah save. Uji lintas WASM/native dan tetapkan `lzma` untuk file bersama atau port `zstd`.
+- Referensi audit tetap: [CMakeLists](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/CMakeLists.txt), [Emscripten source](https://github.com/JGRennison/OpenTTD-patches/tree/jgrpp-0.74.0/os/emscripten), [network content](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/network/network_content.cpp), [save/load](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/src/sl/saveload.cpp), [debugging desync](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/docs/debugging_desyncs.md).
 
 ---
 
@@ -85,7 +57,7 @@ Pengalaman yang dituju sederhana dari sisi pemain: seseorang membuka website di 
 
 ### 3.1 Alur Git untuk `haikalthrq/OpenTTD-Overhaul`
 
-Repo [haikalthrq/OpenTTD-Overhaul](https://github.com/haikalthrq/OpenTTD-Overhaul) sudah merupakan fork GitHub dari `JGRennison/OpenTTD-patches`. Terapkan pemisahan tanggung jawab berikut agar pemeliharaan jangka panjang tidak bernasib seperti `embeddedt`:
+Repo engine `OpenTTD-Overhaul` adalah fork GitHub dari JGRPP; layanan web dipisah untuk menjaga batas kode dan upgrade upstream. Kebijakan atribusi patch dari `embeddedt/OpenTTD-modded` dicatat pada commit `883e4ea32`: cherry-pick saja, audit, dan pertahankan kredit/rujukan. Rincian operasional:
 
 1. **Pisahkan repo engine dan repo layanan web:**
    - `OpenTTD-Overhaul` (repo ini): kode C++ engine, build Emscripten, adaptor JS/WASM tipis, dan patch gameplay.
@@ -117,10 +89,11 @@ git switch web-main
 Acuan: [COPYING.md](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/COPYING.md), [README bagian Licensing](https://github.com/JGRennison/OpenTTD-patches/blob/jgrpp-0.74.0/README.md#30-licensing), dan [teks GPLv2 pasal 1–3](https://opensource.org/license/gpl-2.0) (panduan operasional teknis, bukan nasihat hukum formal).
 
 - **WASM = distribusi binary:** Saat browser mengunduh `.wasm` + glue `.js`, pemain menerima executable hasil kompilasi di bawah GPLv2. Wajib sediakan tautan **"Source Code (GPLv2) untuk versi ini"** di halaman main menuju arsip sumber rilis persis yang sedang live (memuat seluruh modifikasi lokal, glue JS terkait, definisi antarmuka, dan skrip build). Tautan ke branch upstream yang bergerak **tidak cukup**.
+- Tautan sumber per rilis harus immutable: `https://github.com/haikalthrq/OpenTTD-Overhaul/archive/<commit>.tar.gz`.
 - **Pertahankan atribusi & penanda perubahan:** Pertahankan seluruh header copyright, teks lisensi, penyangkalan jaminan, dan `CREDITS.md`. Tandai file yang dimodifikasi beserta tanggal perubahannya.
 - **Rebranding jujur:** Gunakan nama, logo, domain, dan deskripsi sendiri. Nyatakan secara jelas sebagai *"Independent community fork based on JGR's Patch Pack & OpenTTD"*. Jangan mengklaim dukungan resmi.
 - **Pemisahan backend:** Layanan backend independen (API room, auth, gateway WSS) yang berkomunikasi lewat protokol jaringan tidak otomatis menjadi karya turunan GPLv2 selama tidak menautkan/menyalin kode GPL ke dalamnya. Meski begitu, membuka skrip launcher/gateway bila memungkinkan tetap menjadi praktik paling aman.
-- **Audit aset terpisah (Wajib sebelum live):** Gunakan base set bebas ([OpenGFX](https://www.openttd.org/downloads/opengfx-releases/latest), OpenSFX, OpenMSX) dengan versi terkunci. **Dilarang keras** membundel aset komersial *Transport Tycoon Deluxe* asli atau me-rehost NewGRF/font pihak ketiga ke CDN sendiri tanpa memeriksa hak redistribusinya.
+- **Audit aset terpisah (Wajib sebelum live):** kunci OpenGFX 7.1 (GPLv2), OpenSFX 1.0.3 (Sampling Plus 1.0), OpenMSX 0.4.2 (GPLv2), dan FluidR3 GM SoundFont (MIT; via FluidSynth LGPL-2.1). **Nol** aset komersial *Transport Tycoon Deluxe* dan nol mirroring NewGRF/font pihak ketiga yang hak redistribusinya belum diverifikasi.
 - **Tabel inventaris aset wajib:** `nama | versi | asal | penulis | lisensi | hak mirror | kewajiban source | bukti | status`. Paket dengan status belum jelas dilarang masuk ke CDN.
 - **Verifikasi sebelum rilis publik:** Unduh arsip source dari halaman GitHub Release menggunakan profil anonim, bangun ulang di mesin/container bersih, cocokkan versi yang dilaporkan game, dan pastikan arsip bebas dari secret, konfigurasi produksi, atau save pribadi.
 
@@ -298,7 +271,7 @@ Pisahkan dengan tegas 3 kelas data agar tombol "Bersihkan Cache" tidak pernah me
 
 - **Kuota awal solo beta:** 3 slot per akun, maksimal **15–25 MiB per slot**, menyimpan **2 revisi** (terbaru + 1 cadangan sebelumnya). Revisi angka setelah mengukur ukuran save peta 512²/1024² nyata.
 - **Alur manual dulu:** Pemain menekan unggah/pulihkan secara eksplisit; server menyimpan metadata (`owner_id`, `slot`, `parent_revision`, `build_id`, `sha256`, `size_bytes`, `manifest_ref`) di object storage privat. Jika dua perangkat mengubah `parent_revision` yang sama, simpan keduanya sebagai salinan konflik dan minta pemain memilih—jangan *merge* biner dan jangan overwrite diam-diam.
-- **Snapshot room hosted:** Autosave server tiap **5 menit**, sebelum shutdown/sleep, dan sebelum migrasi build. Contoh retensi: 6 snapshot terbaru + 1 harian selama 7 hari, ditambah minimal 1 salinan backup di luar host VPS utama. Uji restore secara berkala di proses terisolasi.
+- **Snapshot room hosted:** Autosave server tiap **5 menit**, sebelum shutdown/sleep, dan sebelum migrasi build. Retensi: 6 snapshot terbaru + 7 snapshot harian + minimal 1 salinan off-host. Uji restore secara berkala di proses terisolasi.
 
 ---
 
@@ -361,26 +334,42 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 | **Total Beta Managed Desktop** | **Inti v1 (tanpa cloud solo & self-host)** | **31–72** |
 | **H. Cloud Save Terbatas** | 3 slot/akun, deteksi konflik revisi, kuota & pembersihan objek yatim | +4–10 |
 | **J. Title Screen Asli & Musik OpenMSX** | Root `/` langsung memuat Main Menu OpenTTD asli (`opntitle.dat`) dengan tombol *Multiplayer* membuka overlay Server List, plus driver musik Emscripten + OpenMSX 0.4.2 (GPLv2) on-demand streaming | +2–4 |
-| **K. Audio Original & Kompatibilitas Mobile (Android/iOS)** | Musik loop/auto-next/shuffle default, OpenSFX efek klik & suara `On` by default, unlock audio sinkron Safari/iOS, kontrol sentuh (pan, pinch-zoom, mode Build/Pan, long-press), keyboard virtual mobile, auto GUI-scale, & HUD/modal responsif | +3–6 |
+| **K. Audio Original & Kompatibilitas Mobile (Android/iOS)** | Musik loop/auto-next/shuffle default, OpenSFX `On`, unlock audio sinkron, touch, keyboard, auto GUI-scale, HUD/modal responsif | +3–6 |
+| **L. Startup/CDN & Hybrid Compact Mobile HUD** | Cache immutable + sidecars lossless, SW single-flight, SFX deferred, progress nyata, HUD ringkas dan panduan landscape | +4–8 |
 | **I. Jalur v2 (Opsional)** | Paket Self-Host (Docker + konektor keluar) / Dual-client eksternal | +8–20 |
 
 > **Gerbang Keputusan Utama:** Fase **A–B (7–17 hari kerja)** menentukan kelayakan seluruh investasi proyek. Jangan melompat ke Fase E atau H sebelum Fase B terverifikasi hijau.
 
 ### 9.2.1 Spesifikasi Fase J: Main Menu OpenTTD Original & Musik OpenMSX
 
-- **Title Screen Original di `/` + Overlay Multiplayer:** Root `/` menyajikan klien WASM OpenTTD dengan `<base href="/builds/<defaultBuildId>/">` sehingga pengunjung langsung melihat Main Menu OpenTTD asli (`opntitle.dat` hidup dengan kereta/kendaraan berjalan). Klik **Multiplayer** di menu C++ OpenTTD (`WID_SGI_PLAY_NETWORK`) membuka overlay jendela **Multiplayer Server List** (`/lobby?embed=1` via same-origin `<dialog>` + `X-Frame-Options: SAMEORIGIN`); tautan `/lobby` standalone dan `#invite=` tetap didukung penuh, sementara scope Service Worker tetap terisolasi di `/builds/<buildId>/`.
-- **Musik OpenMSX 0.4.2 (GPLv2) & Emscripten Music Driver:** Karena musik TTD 1995 berhak cipta dan OpenTTD/JGRPP tidak memiliki driver MIDI bawaan untuk Emscripten (`null_m` / `NoMusic`, dan `BaseMusic::search_in_tars = false`), ditambahkan `MusicDriver_Emscripten` (`src/music/emscripten_m.{cpp,h}`) yang terhubung ke Jukebox/Soundtrack OpenTTD (`PlaySong`, `StopSong`, `IsSongPlaying`, `SetVolume`). Paket `openmsx-0.4.2.tar` (GPLv2, ~137 KB) diekstrak ke MEMFS `/baseset/openmsx-0.4.2/` agar 31 judul lagu & playlist muncul di Jukebox, sementara audio hasil pra-render dari MIDI OpenMSX 0.4.2 menggunakan FluidSynth + SoundFont bebas lisensi (`fluid-soundfont-gm`, MIT) di-stream per lagu on-demand (`music/openmsx-0.4.2/*.mp3`) untuk kompatibilitas lintas browser (Chrome, Firefox, Safari/iOS) tanpa membebani unduhan awal.
-- **Kepatuhan Lisensi & Uji:** Atribusi OpenMSX 0.4.2 (GPL-2.0-only) dan FluidR3 GM SoundFont (MIT) dicatat di `docs/THIRD_PARTY_ASSETS.md`, `os/emscripten/THIRD_PARTY_NOTICES.txt`, dan `build-manifest.json`; diverifikasi lewat unit test, TRIAD Visual + Binary Audit, build bersih berpasangan (tanpa `-m`), dan E2E live lintas browser sebelum deploy ke produksi.
+- `/` menjalankan main menu asli (`opntitle.dat`) dengan `<base href="/builds/<defaultBuildId>/">`. Tombol C++ `WID_SGI_PLAY_NETWORK` membuka server list dalam same-origin `<dialog>` menuju `/lobby?embed=1` dengan `X-Frame-Options: SAMEORIGIN`; standalone `/lobby` dan `#invite=` tetap tersedia. Scope SW tetap `/builds/<buildId>/`.
+- Musik TTD 1995 berhak cipta tidak digunakan. Driver baru `MusicDriver_Emscripten` (`src/music/emscripten_m.{cpp,h}`) menghubungkan `PlaySong`, `StopSong`, `IsSongPlaying`, `SetVolume` ke Jukebox karena Emscripten memakai `null_m`/`NoMusic` dan `BaseMusic::search_in_tars = false`. `openmsx-0.4.2.tar` (GPLv2, ~137 KB) diekstrak ke MEMFS `/baseset/openmsx-0.4.2/` (31 lagu/playlist); MP3 hasil render MIDI OpenMSX via FluidSynth + FluidR3 GM (MIT) di-stream per lagu (`music/openmsx-0.4.2/*.mp3`) demi kompatibilitas Chrome/Firefox/Safari iOS dan boot ringan.
+- Catat OpenMSX GPL-2.0-only dan FluidR3 GM MIT di `docs/THIRD_PARTY_ASSETS.md`, `os/emscripten/THIRD_PARTY_NOTICES.txt`, `build-manifest.json`. Gerbang Fase J: unit test, TRIAD Visual + Binary Audit, build WASM/native berpasangan (tanpa `-m`), E2E lintas browser sebelum produksi.
 
 ### 9.2.2 Spesifikasi Fase K: Audio Original & Kompatibilitas Mobile (Android & iOS)
 
-- **Perbaikan Musik OpenMSX (Loop, Auto-Next & Shuffle Default):** `MusicDriver_Emscripten::PlaySong` meneruskan flag `song.loop` sehingga lagu tema Main Menu (`ThemeOnly`) berulang mulus. State machine `<audio>` membedakan fase `loading` vs `ended` agar lagu in-game otomatis berlanjut ke track berikutnya (`CheckStatus() -> Next()`) tanpa berhenti setelah 1 lagu; `music.shuffle` aktif secara default saat OpenMSX diinisialisasi di browser.
-- **Sound Effect (OpenSFX) `On` by Default & Unlock Sinkron Safari/iOS:** Efek suara OpenSFX 1.0.3 (klik tombol, kereta, lonceng, kas) aktif secara default (tetap bisa dimatikan via tombol HUD `Sound` dan disimpan di `localStorage`). Listener unlock audio dipasang pada fase `capture: true` (`pointerdown`, `touchstart`, `touchend`, `mousedown`, `click`, `keydown`) dengan panggilan `play()`/`resume()` sinkron agar lolos kebijakan autoplay Chrome, Firefox, Android, maupun Safari iOS pada sentuhan/klik pertama di atas `<canvas>`.
-- **Kompatibilitas Mobile Android & iOS:**
-  - Viewport `viewport-fit=cover` + `touch-action: none` pada `<canvas>` + safe-area inset (`env(safe-area-inset-*)`) dan unit `100dvh`.
-  - Jembatan gestur sentuh (`window.openttdMobile`): 1-jari tap (klik kiri), 1-jari geser peta (mode *Pan*) atau drag bangun rel/jalan (mode *Build* yang bisa diganti dari HUD mobile), 2-jari *pinch-to-zoom* (sintesis event wheel), dan *long-press* (klik kanan/tooltip).
-  - Jembatan keyboard virtual mobile: hook C++ `EditBoxGainedFocus`/`EditBoxLostFocus` + `em_openttd_send_text_input`/`em_openttd_send_key` terhubung ke `<input id="mobile-kbd-input">` & tombol HUD keyboard mobile.
-  - Auto GUI-scale (`em_openttd_set_gui_scale`) pada layar sempit, sembunyikan otomatis tombol `#btn-fullscreen` bila Fullscreen API tidak didukung (iPhone Safari), HUD & semua modal (`#lobby-overlay-dialog`, `#saves-dialog`, `#bookmarks-dialog`, `#newgrf-join-dialog`, `/lobby`) responsif pada orientasi portrait (`390×844`) & landscape (`844×390`), serta peringatan ramah memori untuk peta `1024×1024` di perangkat mobile.
+- `MusicDriver_Emscripten::PlaySong` meneruskan `song.loop` untuk tema `ThemeOnly`; state `<audio>` memisahkan `loading`/`ended` agar `CheckStatus() -> Next()` auto-next; `music.shuffle` aktif default.
+- OpenSFX 1.0.3 (klik, kereta, lonceng, kas) `On` default, dapat dimatikan via HUD `Sound` dan disimpan di `localStorage`. Unlock listener pada `capture: true` untuk `pointerdown`, `touchstart`, `touchend`, `mousedown`, `click`, `keydown`, memanggil `play()`/`resume()` sinkron saat interaksi pertama di canvas untuk Chrome/Firefox/Android/Safari iOS.
+- Viewport `viewport-fit=cover`, canvas `touch-action:none`, safe-area `env(safe-area-inset-*)`, `100dvh`. `window.openttdMobile`: tap satu jari=klik kiri; drag satu jari=Pan atau Build; pinch dua jari=sintesis wheel; long-press=klik kanan/tooltip.
+- Keyboard virtual: hook C++ `EditBoxGainedFocus`/`EditBoxLostFocus`, `em_openttd_send_text_input`/`em_openttd_send_key`, `<input id="mobile-kbd-input">`, tombol HUD. Jika `_gui_scale_cfg == -1`, set auto GUI scale ke `-150` via `em_openttd_set_gui_scale`; sembunyikan `#btn-fullscreen` jika API tidak didukung (iPhone Safari); modal (`#lobby-overlay-dialog`, `#saves-dialog`, `#bookmarks-dialog`, `#newgrf-join-dialog`, `/lobby`) responsif pada 390×844 dan 844×390. Peringatan memori ramah untuk peta 1024×1024.
+
+
+### 9.2.3 Spesifikasi Fase L: Startup/CDN Mobile, HUD Ringkas & Panduan Landscape
+
+#### Startup cepat tanpa kehilangan kualitas
+
+- **Cache immutable:** aset statis `/builds/<build_id>/*` (`.wasm`, `.data`, `.js`, `.css`, `.tar`, `.mp3`, `.png`, `.ico`) memakai `Cache-Control: public, max-age=31536000, immutable` dan `ETag`; `If-None-Match` cocok memberi `304`. `/`, `openttd.html`, `sw.js`, `build-manifest.json` tetap `no-cache`. Cloudflare Cache Rule mencache `/builds/*` di edge; target `cf-cache-status: HIT` untuk `.wasm` dan `.data`.
+- **Sidecar lossless:** `tools/stage-web-bundle.mjs` membuat `.br` dan `.gz` untuk aset kompresibel `.wasm`, `.data`, `.js`, `.html`, `.json`, serta `opengfx-7.1.tar`, `opensfx-1.0.3.tar`, `openmsx-0.4.2.tar`. `tools/room-service/server.mjs` melayani sidecar cocok dengan `Content-Encoding` + `Vary: Accept-Encoding`; hilangkan latency Brotli origin dan kurangi wire transfer `.tar` sekitar 2.4 MB tanpa kehilangan kualitas.
+- **Service Worker `os/emscripten/sw.js`:** install hanya precache shell ringan (`openttd.html`, `web_shell.js`, `manifest.webmanifest`, `build-manifest.json`), lalu `skipWaiting()` dan `clients.claim()`. Intersep aset berat (`openttd.js`, `.wasm`, `.data`, tiga `.tar` baseset) dengan map single-flight (deduplikasi request), verifikasi SHA-256, dan tulis ke Cache API pada pass pertama: nol byte diunduh dua kali serta tiap file segera offline-persistent. Setelah top-off pasca-boot lengkap, promosikan completion marker `__openttd_engine_complete__` secara atomik.
+- **OpenSFX deferred (13 MB):** Title Screen tampil segera setelah `wasm + data + opengfx` siap pada cold visit; unduh `opensfx-1.0.3.tar` di background tanpa blocking. `Sound: Loading…` berubah otomatis menjadi `Sound: On`; cache membuat aktivasi kunjungan ulang instan.
+- **Preload/progres:** `<link rel="preload">` untuk `openttd.wasm`, `openttd.data`, `baseset/opengfx-7.1.tar`. Ganti teks statis `(2 / 42) Loading ... / Preparing game ...` dengan progress bar berisi persentase, MB terunduh, dan tahap `Engine → Graphics → Starting`.
+
+#### Hybrid Compact Mobile HUD (`<= 720px` / touch) & landscape
+
+- Desktop `> 720px` non-touch mempertahankan HUD klasik penuh dengan bevel horizontal. Mobile `<= 720px` atau coarse pointer bebas scroll horizontal dan tombol terpotong; bar atas 38px portrait, 32–34px landscape.
+- Kiri: `☰ Menu` membuka drawer/dropdown bevel OpenTTD dengan target sentuh 44px berisi `Servers`, `Saves`, `Bookmarks`, `Sound: On/Off`, `Music: On/Off`, dan status storage/sync. Peringatan storage merah pindah ke menu bersama indikator ringkas agar tidak menutup canvas.
+- Kontrol utama selalu terlihat dan satu tap: `Pan`/`Build`, `Keys`, serta `⛶` Fullscreen Android. Sembunyikan Fullscreen otomatis di iPhone Safari bila API tidak tersedia.
+- Pada touch portrait (`pointer: coarse` + `orientation: portrait`), tampilkan prompt non-blocking: **“Rotate your device to landscape for the best OpenTTD experience”**. `Enter Landscape & Fullscreen` memanggil `requestFullscreen()` + `screen.orientation.lock('landscape')` di Android; sembunyikan aksi jika Fullscreen/Orientation Lock tidak didukung. `Continue in Portrait` menutup prompt untuk sesi lewat `sessionStorage`. Prompt hilang segera saat landscape. Tombol `⛶` juga mencoba `screen.orientation.lock('landscape')` secara senyap.
 
 ### 9.3 Mengukur Kapasitas VPS & Biaya Secara Empiris
 
@@ -393,28 +382,17 @@ Jangan menebak jumlah room per VPS hanya dari besar RAM. Simulasi CPU single-cor
   - *Bandwidth map transfer:* 20 pemain × 3 kali join × peta 12 MiB = 720 MiB trafik keluar sebelum paket permainan reguler.
   - Untuk pemain Indonesia, bandingkan RTT nyata region Jakarta vs Singapura sebelum memilih host produksi.
 
-### 9.4 Backlog Eksperimen Empiris (P0–P2) & Rencana Minggu Pertama
+### 9.4 Eksperimen Empiris P0–P2 & Minggu Pertama
 
-Riset baca kode sudah cukup; sisa pertanyaan berikut **hanya bisa ditutup lewat eksekusi nyata**:
+| Prioritas | Pertanyaan/bukti penutup |
+|---|---|
+| **P0** | Build `emsdk:6.0.1` bersih (log, artefak, ukuran, solo profil kosong); query/join WSS-to-TCP tanpa patch protokol besar (handshake + 2 browser 60 menit); determinisme WASM/native pada save sibuk (soak/replay, `-d desync=1` bila gagal). |
+| **P0** | Ukur fallback BaNaNaS WSS (`http_none.cpp`) pada paket kecil dan preset 20–50 MiB; putuskan perlu tidaknya `http_emscripten.cpp`. Profil stutter CargoDist/autosave 512²/1024² dan round-trip `zstd`/`lzma`. |
+| **P0** | Buktikan IndexedDB konsisten: 20 save/reload, cold-start offline, kuota penuh, dua tab. |
+| **P1** | Tab background 1/5/15 menit di Chrome/Firefox; kapasitas/biaya VPS melalui benchmark 1/2/4/8 room serta bandwidth. |
+| **P2** | Stabilitas SDL2/OpenSFX di perangkat fisik, audit lisensi suara, kelayakan self-host/mobile v2 dan konektor NAT. |
 
-| Prioritas | Pertanyaan Empiris | Bukti Penutup |
-|---|---|---|
-| **P0** | Apakah `jgrpp-0.74.0` langsung sukses kompilasi di `emsdk:6.0.1` tanpa error? | Log build Docker, daftar artefak, ukuran transfer, sesi solo di profil bersih |
-| **P0** | Apakah query & join JGRPP berjalan bersih lewat WSS-to-TCP tanpa patch protokol besar? | Log gateway berurutan, handshake sukses, 2 browser aktif 60 menit |
-| **P0** | Apakah WASM32 dan Linux x86_64 100% deterministik pada save JGRPP sibuk? | Hasil soak test, replay, dan log `-d desync=1` bila gagal |
-| **P0** | Seberapa cepat fallback `wss://bananas-server.openttd.org/` (`http_none.cpp`) dan apakah perlu `http_emscripten.cpp`? | Benchmark unduhan 1 paket kecil & 1 preset 20–50 MiB dari origin browser |
-| **P0** | Seberapa parah stutter single-thread (CargoDist/autosave) dan bagaimana kompatibilitas `zstd`/`lzma`? | Profil FPS/tick 512² & 1024² + uji round-trip save native ↔ WASM |
-| **P0** | Apakah save manual & autosave benar-benar konsisten masuk IndexedDB tanpa gagal diam-diam? | 20 siklus save/reload, uji offline cold-start, kuota penuh, dan 2 tab |
-| **P1** | Berapa menit tab background bertahan sebelum putus dari server (Page Visibility API)? | Uji nyata tab minimize/background 1, 5, dan 15 menit di Chrome & Firefox |
-| **P1** | Berapa kapasitas room & biaya bulanan realistis pada VPS target? | Kurva beban 1/2/4/8 room + pengukuran bandwidth aktual |
-| **P2** | Apakah audio SDL2 + OpenSFX stabil di browser, dan apakah self-host/mobile layak untuk v2? | Uji perangkat fisik, audit lisensi aset suara, dan uji konektor NAT |
-
-**Rencana Kerja Minggu Pertama:**
-- **Hari 1:** Pastikan `web-main` terkunci di `jgrpp-0.74.0`, siapkan dependensi native & Docker, verifikasi dedicated Linux bisa di-join klien native.
-- **Hari 2:** Build WASM bersih, ukur ukuran artefak, waktu boot, input, RAM, dan jalur save lokal.
-- **Hari 3:** Pasang relay WSS-to-TCP tujuan tetap, petakan `pre.js`, dan buktikan query server sampai.
-- **Hari 4:** Jalankan uji 2 browser (Chrome & Firefox) selama 60 menit + fitur JGRPP + tab background + reconnect.
-- **Hari 5:** Uji 1 paket NewGRF via BaNaNaS WSS, uji kompatibilitas save server ↔ browser, lalu tulis laporan hasil Spike #1 untuk memutuskan revisi estimasi sebelum masuk Fase C–E.
+**Minggu pertama:** hari 1 baseline + dependensi dan join native; hari 2 build WASM/ukur boot-input-RAM-save; hari 3 gateway tetap dan query; hari 4 dua browser 60 menit dengan fitur JGRPP/background/reconnect; hari 5 BaNaNaS WSS, round-trip save, laporan Spike #1 dan revisi estimasi C–E.
 
 ---
 
@@ -425,14 +403,16 @@ Riset baca kode sudah cukup; sisa pertanyaan berikut **hanya bisa ditutup lewat 
 | Basis `JGRennison/OpenTTD-patches` (bukan `embeddedt`) & 4 tujuan utama produk | **Ditetapkan** | Hanya jika ruang lingkup produk berubah |
 | Kunci baseline di tag `jgrpp-0.74.0` (`025f4755c0`) pada branch `web-main`; `jgrpp` tetap bersih | **Ditetapkan** | Saat upgrade terencana ke rilis JGRPP berikutnya |
 | Arsitektur v1: WASM lokal + Managed Linux Dedicated Server (Create Room) + Solo Offline | **Ditetapkan** | Jika Spike #1 membuktikan WASM–native tidak dapat disinkronkan |
-| Tunda *Host dari Tab Browser*, *External Public Proxy*, *Self-Host*, dan *Mobile Touch* ke v2+ | **Rekomendasi** | Setelah Beta v1 stabil dan terukur kapasitas/permintaannya |
+| Tunda *Host dari Tab Browser*, *External Public Proxy*, dan *Self-Host* ke v2+; mobile/touch berkembang pada K–L | **Rekomendasi** | Setelah Beta v1 stabil dan terukur kapasitas/permintaannya |
 | NewGRF 1 klik dijamin untuk preset terverifikasi; impor manual untuk file lokal/privat host | **Rekomendasi** | Jika muncul skema distribusi legal baru untuk paket non-BaNaNaS |
 | Uji fallback BaNaNaS WSS (`http_none.cpp`) dulu sebelum menulis `http_emscripten.cpp` | **Hipotesis Teknis** | Jika benchmark menunjukkan fallback WSS terlalu lambat / sering timeout |
 | Samakan codec save (`lzma` atau tambah port `zstd` ke Emscripten) | **Wajib Diputuskan di Fase C** | Setelah benchmark kecepatan save server & ukuran port `zstd` di WASM |
 | Kuota cloud solo (3 slot × 15–25 MiB × 2 revisi), target performa & kapasitas VPS | **Asumsi Awal** | Setelah data ukuran save nyata dan benchmark VPS tersedia |
 | Root `/` menyajikan Main Menu OpenTTD asli + tombol *Multiplayer* membuka overlay `/lobby?embed=1` (`X-Frame-Options: SAMEORIGIN`) | **Ditetapkan (Fase J)** | Jika perlu landing page pemasaran terpisah di atas game |
 | Musik browser memakai OpenMSX 0.4.2 (GPLv2) via `MusicDriver_Emscripten` + streaming MP3 on-demand hasil render FluidR3 GM (MIT) | **Ditetapkan (Fase J)** | Jika synth MIDI WebAudio native lebih ringan & setara lintas Safari/iOS |
-| Musik OpenMSX (loop/auto-next/shuffle) dan OpenSFX (efek klik & suara) aktif `On` by default dengan unlock sinkron fase capture | **Ditetapkan (Fase K)** | Jika bandwidth awal 13 MiB OpenSFX perlu di-lazy-load di jaringan lambat |
+| Musik OpenMSX (loop/auto-next/shuffle), OpenSFX `On`, dan unlock sinkron fase capture | **Ditetapkan (Fase K)** | Jika butuh tuning audio lintas browser |
+| Sejarah scope: dokumen awal menarget desktop v1 dan menunda touch; Fase K menetapkan kompatibilitas Android/iOS, Fase L menambah startup cepat, HUD ringkas, dan panduan landscape | **Ditetapkan (K–L)** | Berdasarkan hasil uji perangkat, startup, dan batas RAM |
+| Cache immutable, sidecar `.br`/`.gz`, SW single-flight + SHA-256/marker atomik, OpenSFX deferred, serta HUD/prompt Fase L | **Target Fase L** | Setelah pengukuran boot, cache edge, dan uji Android/iOS |
 | Dukungan mobile Android & iOS aktif (touch pan/pinch/mode Build, keyboard virtual C++↔JS, auto GUI-scale, HUD/modal responsif) | **Ditetapkan (Fase K)** | Saat riset ulang batas memori WebAssembly iOS Safari untuk peta besar |
 
 ---

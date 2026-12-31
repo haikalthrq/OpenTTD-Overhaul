@@ -7,6 +7,9 @@
     <meta name="theme-color" content="#25303b">
     <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" type="image/png" href="icons/openttd-128.png">
+    <link rel="preload" href="openttd.wasm" as="fetch" crossorigin fetchpriority="high">
+    <link rel="preload" href="openttd.data" as="fetch" crossorigin fetchpriority="high">
+    <link rel="preload" href="baseset/opengfx-7.1.tar" as="fetch" crossorigin>
     <title>OpenTTD</title>
     <style>
       :root { --hud-height: 30px; }
@@ -136,6 +139,12 @@
         padding: 4px 4px;
         white-space: pre-line;
       }
+
+      .boot-progress { appearance: none; border: 0 solid; overflow: clip; width: 100%; height: 12px; background: #26313b; box-shadow: inset 1px 1px #101010, inset -1px -1px #686c70; }
+      progress.boot-progress::-webkit-progress-bar { background: #26313b; }
+      progress.boot-progress::-webkit-progress-value { background: #5ca844; border: 1px solid #101010; box-shadow: inset 1px 1px #a1d46b, inset -1px -1px #315b27; }
+      progress.boot-progress::-moz-progress-bar { background: #5ca844; border: 1px solid #101010; box-shadow: inset 1px 1px #a1d46b, inset -1px -1px #315b27; }
+      .boot-progress-detail { color: #fcfcfc; font-size: 11px; margin-top: 4px; text-shadow: 1px 1px #101010; }
 
       canvas.emscripten {
         border: 0 none;
@@ -722,6 +731,19 @@
       .btn-small { font-size: 11px; padding: 4px 8px; }
       #save-hud button { font-size: 11px; padding: 2px 7px; }
       #web-hud { align-items: center; display: flex; gap: 4px; }
+      .mobile-only { display: none; }
+      #btn-mobile-menu { display: none; }
+      #mobile-menu-drawer { display: contents; }
+      .mobile-menu-backdrop[hidden], .landscape-prompt[hidden] { display: none; }
+      .mobile-menu-dot { display: inline-block; width: 7px; height: 7px; margin-right: 4px; background: #4cc38a; border: 1px solid #101010; }
+      .mobile-menu-dot.has-warning { background: #f5a623; }
+      .mobile-drawer-header, .mobile-drawer-storage-note { display: none; }
+      .landscape-prompt { position: fixed; left: 50%; bottom: max(12px, env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 70; width: min(390px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; color: #101010; background: #c8ccd0; border: 2px ridge #8e969d; box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70, 0 5px 18px #0008; }
+      .landscape-prompt h2 { margin: 0 0 6px; font-size: 14px; }
+      .landscape-prompt p { margin: 0 0 10px; font-size: 12px; }
+      #btn-landscape-enter, #btn-landscape-dismiss { border-radius: 0; border: 1px solid #101010; box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70; background: #c8ccd0; color: #101010; font-weight: 600; min-height: 36px; padding: 0 12px; }
+      #btn-landscape-enter { background: #4d8c3a; color: #fcfcfc; box-shadow: inset 1px 1px #fcfcfc, inset -1px -1px #285321; }
+      .landscape-prompt-actions { display: flex; gap: 8px; justify-content: flex-end; }
       #browser-topbar { box-sizing: border-box; height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
       #btn-touch-mode[hidden], #btn-mobile-kbd[hidden] { display: none; }
       .hud-btn {
@@ -1152,20 +1174,33 @@
       #lobby-overlay-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
       #lobby-overlay-dialog::backdrop { background: #0009; }
       @media (max-width: 720px), (pointer: coarse) {
-        :root { --hud-height: 40px; }
+        :root { --hud-height: 38px; }
         #browser-topbar { height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); }
         .browser-topbar-left { flex: 0 0 0; min-width: 0; gap: 0; margin: 0; padding: 0; overflow: visible; }
         #save-hud { flex: 1 1 auto; min-width: 0; width: 100%; padding: 0; }
-        #filesystem { position: fixed; top: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); right: env(safe-area-inset-right, 0px); z-index: 60; max-width: none; width: auto; justify-content: space-between; padding: 4px 8px; font-size: 11px; }
+        #filesystem { display: none !important; }
         #filesystem[hidden] { display: none; }
-        #web-hud { display: flex; flex-wrap: nowrap; gap: 4px; max-width: calc(100vw - 12px); min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
-        #web-hud::-webkit-scrollbar { display: none; }
-        #web-hud { flex: 1 1 auto; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; display: flex; align-items: center; gap: 4px; padding-right: 16px; mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent); }
-        #web-hud .hud-btn, #web-hud #saves-open-btn, #web-hud #lobby-return-link.hud-link { min-height: 32px; height: 32px; padding: 0 8px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+        #web-hud { flex: 1 1 auto; min-width: 0; overflow: visible; mask-image: none; justify-content: flex-end; gap: 4px; padding-right: 0; display: flex; align-items: center; }
+        #web-hud > #btn-mobile-menu, #web-hud > #btn-touch-mode, #web-hud > #btn-mobile-kbd, #web-hud > #btn-fullscreen { display: inline-flex; }
+        #web-hud > #btn-touch-mode[hidden], #web-hud > #btn-mobile-kbd[hidden], #web-hud > #btn-fullscreen[hidden] { display: none; }
+        #web-hud > #btn-mobile-menu { margin-right: auto; }
+        #mobile-menu-drawer { display: none; }
+        #mobile-menu-drawer.is-open { position: fixed; top: 0; bottom: 0; left: 0; width: min(280px, 84vw); z-index: 80; background: #384754; border-right: 3px ridge #8e969d; padding: calc(10px + env(safe-area-inset-top, 0px)) 10px calc(12px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); display: flex; flex-direction: column; gap: 8px; overflow-y: auto; box-sizing: border-box; }
+        #mobile-menu-drawer.is-open .mobile-only { display: flex; }
+        #mobile-menu-drawer.is-open .mobile-drawer-header { align-items: center; justify-content: space-between; color: #fcfcfc; font-weight: 700; padding-bottom: 6px; border-bottom: 1px ridge #8e969d; }
+        #mobile-menu-drawer.is-open #save-hud-dot, #mobile-menu-drawer.is-open #save-hud-label, #mobile-menu-drawer.is-open #room-conn-badge { display: none; }
+        #mobile-menu-drawer.is-open #saves-open-btn, #mobile-menu-drawer.is-open .hud-btn, #mobile-menu-drawer.is-open .hud-link { display: flex; width: 100%; height: 44px; min-height: 44px; box-sizing: border-box; justify-content: flex-start; padding: 0 12px; font-size: 13px; }
+        #mobile-menu-drawer.is-open #btn-close-mobile-menu { width: 36px; min-width: 36px; height: 36px; min-height: 36px; justify-content: center; padding: 0; font-size: 18px; flex: 0 0 auto; }
+        #mobile-menu-drawer.is-open #lobby-return-link[hidden] { display: none; }
+        #mobile-menu-drawer.is-open .mobile-drawer-storage-note:not([hidden]) { display: block; color: #fcf880; background: #8c2420; padding: 8px; font-size: 11px; }
+        .mobile-menu-backdrop:not([hidden]) { position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 75; }
+        #web-hud .hud-btn { min-height: 32px; height: 32px; padding: 0 6px; font-size: 11px; white-space: nowrap; flex-shrink: 0; }
+        #btn-fullscreen { padding: 0 7px; font-size: 11px; }
         .browser-topbar-title, #save-hud-label, #room-conn-badge { display: none; }
         #saves-dialog, #bookmarks-dialog, #newgrf-join-dialog { width: min(calc(100vw - 12px), 720px); max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); box-sizing: border-box; }
         #lobby-overlay-dialog { width: calc(100vw - 8px); height: calc(100dvh - 8px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); max-width: none; max-height: none; box-sizing: border-box; }
       }
+      @media (max-height: 500px) and (pointer: coarse) { :root { --hud-height: 34px; } #web-hud .hud-btn { min-height: 28px; height: 28px; } }
       @media (max-width: 519px) { .hud-brand { display: none; } }
       #lobby-overlay-titlebar { display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; padding:7px 10px; background:#384754; border-bottom:2px ridge #87919a; font-weight:bold; }
       #btn-close-lobby-overlay {
@@ -1223,12 +1258,16 @@
       <div class="browser-topbar-left">
         <span class="browser-topbar-title">OpenTTD Overhaul</span>
         <div id="filesystem" role="status">
-          <span id="filesystem-message">Warning: browser storage can be cleared without notice; export savegames regularly.</span>
+          <span id="filesystem-message">Browser storage can be cleared anytime; export saves regularly.</span>
           <button id="filesystem-dismiss-btn" type="button" aria-label="Dismiss storage warning">×</button>
         </div>
       </div>
       <div id="save-hud" data-state="loading">
         <div id="web-hud">
+          <button id="btn-mobile-menu" type="button" class="hud-btn mobile-only" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu-drawer"><span class="mobile-menu-dot" aria-hidden="true"></span>☰ Menu</button>
+          <div id="mobile-menu-backdrop" class="mobile-menu-backdrop" hidden></div>
+          <div id="mobile-menu-drawer" class="hud-secondary-group" aria-label="Game menu">
+            <div class="mobile-drawer-header mobile-only"><span class="mobile-drawer-title">OpenTTD Menu</span><button id="btn-close-mobile-menu" type="button" class="hud-btn" aria-label="Close menu">×</button></div>
           <span id="save-hud-dot" data-state="loading" aria-hidden="true"></span>
           <span id="save-hud-label">Loading&hellip;</span>
           <span id="offline-hud-badge" class="offline-hud-badge" data-state="unknown" hidden></span>
@@ -1238,12 +1277,15 @@
           <button id="btn-bookmarks" type="button" class="hud-btn" title="Open per-world bookmarks and stations">Bookmarks</button>
           <button id="btn-sound" type="button" class="hud-btn" aria-pressed="true" title="Toggle OpenSFX sound effects">Sound: On</button>
           <button id="btn-music" type="button" class="hud-btn" aria-pressed="false" title="Toggle OpenMSX music">Music: Off</button>
+            <div id="mobile-drawer-storage-note" class="mobile-drawer-storage-note mobile-only" hidden></div>
+          </div>
           <button id="btn-touch-mode" type="button" class="hud-btn" hidden title="Switch 1-finger touch between Pan map and Build/Drag">Pan</button>
           <button id="btn-mobile-kbd" type="button" class="hud-btn" hidden title="Open virtual keyboard for in-game text fields">Keys</button>
           <button id="btn-fullscreen" type="button" class="hud-btn" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
         </div>
       </div>
     </header>
+    <div id="landscape-prompt" class="landscape-prompt" role="dialog" aria-modal="false" aria-labelledby="landscape-prompt-title" hidden><h2 id="landscape-prompt-title">Rotate for Best Experience</h2><p>OpenTTD plays best in landscape mode with full toolbar and map view.</p><div class="landscape-prompt-actions"><button id="btn-landscape-enter" type="button" class="btn-primary">Enter Landscape &amp; Fullscreen</button><button id="btn-landscape-dismiss" type="button" class="btn-secondary">Continue in Portrait</button></div></div>
     <div class="background">
       <div id="box">
         <div id="title">
@@ -1251,6 +1293,8 @@
         </div>
         <div id="message">
         </div>
+        <progress id="boot-progress" class="boot-progress" max="100" value="0" aria-labelledby="title"></progress>
+        <div id="boot-progress-detail" class="boot-progress-detail" role="status" aria-live="polite">Starting download…</div>
       </div>
     </div>
     <div class="overlay" id="overlay">
@@ -1502,6 +1546,20 @@
       var progressElement = document.getElementById('progress');
       var spinnerElement = document.getElementById('spinner');
 
+      var bootProgressLastPct = 0;
+      window.openttdBootProgress = { update: function(info) {
+        info = info || {};
+        var bar = document.getElementById("boot-progress"), title = document.getElementById("title"), detail = document.getElementById("boot-progress-detail");
+        if (!bar || !title || !detail) return;
+        if (!info.stage && info.status && !info.loadedBytes && !info.loaded && !info.totalBytes && !info.total && info.done === undefined) return;
+        var stage = info.stage || "engine", loaded = Number(info.loadedBytes ?? info.loaded ?? 0), totalBytes = Number(info.totalBytes ?? info.total ?? 0), value = 0, text = "";
+        if (stage === "graphics") { var pct = totalBytes > 0 ? Math.round(loaded * 100 / totalBytes) : 0; value = 65 + 27 * Math.min(1, loaded / Math.max(1, totalBytes)); title.textContent = "Loading graphics…"; text = "OpenGFX " + (loaded / 1048576).toFixed(1) + " / " + (totalBytes / 1048576).toFixed(1) + " MB (" + pct + "%)"; }
+        else if (stage === "starting" || info.dependenciesLeft === 0) { value = 95 + Math.min(5, Number(info.starting) || 0); title.textContent = "Starting OpenTTD…"; text = "Initializing game…"; }
+        else if (totalBytes > 0) { var enginePct = Math.round(loaded * 100 / totalBytes); value = 65 * Math.min(1, loaded / totalBytes); title.textContent = "Loading engine…"; text = (loaded / 1048576).toFixed(1) + " / " + (totalBytes / 1048576).toFixed(1) + " MB (" + enginePct + "%)"; }
+        else { var total = Number(info.dependenciesTotal) || 1, done = Number(info.dependenciesDone) || Math.max(0, total - (Number(info.dependenciesLeft) || total)); value = Math.min(65, 65 * done / total); title.textContent = "Loading engine…"; text = "(" + done + " / " + total + ") Preparing engine…"; }
+        bootProgressLastPct = Math.max(bootProgressLastPct, Math.min(100, value)); bar.value = bootProgressLastPct; detail.textContent = text;
+      }};
+
       var Module = {
         preRun: [],
         postRun: [],
@@ -1532,6 +1590,8 @@
         })(),
 
         setStatus: function(text) {
+          var downloadMatch = typeof text === "string" && text.match(/Downloading data\.\.\.\s*\((\d+)\/(\d+)\)/);
+          if (window.openttdBootProgress && downloadMatch) window.openttdBootProgress.update({ stage: 'engine', loadedBytes: Number(downloadMatch[1]), totalBytes: Number(downloadMatch[2]) });
           if (document.getElementById("canvas").style.display == "none") return;
 
           var m = text.match(/^([^(]+)\((\d+(\.\d+)?)\/(\d+)\)$/);
@@ -1544,6 +1604,7 @@
         },
 
         monitorRunDependencies: function(left) {
+          if (window.openttdBootProgress) window.openttdBootProgress.update({ dependenciesLeft: left, dependenciesTotal: Module.totalDependencies, dependenciesDone: Module.doneDependencies });
           /* If it goes up, a new dependency was added; down means one is
            * removed. We only track the latter. */
           if (left < Module.lastDependencies) {

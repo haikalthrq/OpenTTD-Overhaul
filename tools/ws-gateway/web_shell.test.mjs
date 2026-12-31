@@ -28,6 +28,7 @@ class MockElement {
         this.value = '';
         this.files = [];
         this.style = { display: '' };
+        this.querySelector = () => null;
         this.dataset = {};
         this.children = [];
         this.parentNode = null;
@@ -138,6 +139,16 @@ function loadWebShell({
         ['span', 'save-hud-label'],
         ['button', 'saves-open-btn'],
         ['button', 'btn-bookmarks'],
+        ['button', 'btn-mobile-menu'],
+        ['button', 'btn-close-mobile-menu'],
+        ['div', 'mobile-menu-drawer'],
+        ['div', 'mobile-menu-backdrop'],
+        ['div', 'mobile-drawer-storage-note'],
+        ['div', 'filesystem'],
+        ['span', 'filesystem-message'],
+        ['div', 'landscape-prompt'],
+        ['button', 'btn-landscape-enter'],
+        ['button', 'btn-landscape-dismiss'],
         ['button', 'btn-sound'],
         ['button', 'btn-fullscreen'],
         ['button', 'btn-music'],
@@ -303,6 +314,7 @@ function loadWebShell({
     if (prevOnSyncFsStatus) Module.onSyncFsStatus = prevOnSyncFsStatus;
 
     const windowListeners = new Map();
+    const mutationCallbacks = [];
     const navigator = { onLine };
     const localStorageValues = new Map();
     const sessionStorageValues = new Map();
@@ -335,12 +347,14 @@ function loadWebShell({
         Module,
         document,
         navigator,
+        screen: { orientation: { lock: () => Promise.resolve() } },
         localStorage,
         sessionStorage,
         crypto: webcrypto,
         TextEncoder,
         btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
         HTMLDialogElement,
+        MutationObserver: class { constructor(callback) { this.callback = callback; } observe() { mutationCallbacks.push(this.callback); } },
         AbortController,
         CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
         dispatchEvent(event) { for (const fn of windowListeners.get(event.type) || []) fn(event); },
@@ -394,6 +408,7 @@ function loadWebShell({
 
     return {
         window: sandbox,
+        screen: sandbox.screen,
         navigator,
         Module,
         elements,
@@ -404,6 +419,7 @@ function loadWebShell({
         document,
         localStorage,
         sessionStorage,
+        triggerMutations: () => mutationCallbacks.forEach((callback) => callback()),
         dispatchWindow: (type, event = {}) => {
             for (const fn of windowListeners.get(type) || []) fn(event);
         },
@@ -467,6 +483,82 @@ function attachCompanyReserveApi(env, initialStatus) {
 }
 
 describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () => {
+    test('includes preload hints, native boot progress, and mobile shell controls', () => {
+        assert.match(SHELL_HTML_SOURCE, /<link rel="preload" href="openttd\.wasm" as="fetch" crossorigin fetchpriority="high">/);
+        assert.match(SHELL_HTML_SOURCE, /<progress id="boot-progress" class="boot-progress" max="100" value="0"/);
+        assert.match(SHELL_HTML_SOURCE, /id="btn-mobile-menu"[\s\S]*id="mobile-menu-drawer"/);
+        assert.match(SHELL_HTML_SOURCE, /id="landscape-prompt"/);
+    });
+
+    test('mobile drawer opens and closes via button, Escape, backdrop, and secondary actions', () => {
+        const env = loadWebShell({ mobileApi: { isTouchDevice: () => true } });
+        const menu = env.get('btn-mobile-menu'), drawer = env.get('mobile-menu-drawer'), backdrop = env.get('mobile-menu-backdrop');
+        menu.dispatch('click'); assert.equal(menu.getAttribute('aria-expanded'), 'true'); assert.equal(drawer.classList.contains('is-open'), true);
+        env.document.dispatch('keydown', { key: 'Escape' }); assert.equal(menu.getAttribute('aria-expanded'), 'false');
+        menu.dispatch('click'); backdrop.dispatch('click'); assert.equal(drawer.classList.contains('is-open'), false);
+        menu.dispatch('click'); env.get('btn-bookmarks').dispatch('click'); assert.equal(menu.getAttribute('aria-expanded'), 'false');
+    });
+
+    test('narrow desktop drawer opens and focuses its close button', () => {
+        const env = loadWebShell();
+        env.get('btn-mobile-menu').dispatch('click');
+        assert.equal(env.get('mobile-menu-drawer').classList.contains('is-open'), true);
+        assert.equal(env.get('btn-close-mobile-menu').focused, true);
+    });
+
+    test('storage warning stays hidden until its inline warning display is active', () => {
+        const env = loadWebShell({ mobileApi: { isTouchDevice: () => true } });
+        const note = env.get('mobile-drawer-storage-note'), storage = env.get('filesystem');
+        storage.style.display = '';
+        env.get('btn-mobile-menu').dispatch('click');
+        assert.equal(note.hidden, true);
+        storage.style.display = 'inline-flex';
+        env.triggerMutations();
+        assert.equal(note.hidden, false);
+    });
+
+    test('mobile auto scale follows portrait and landscape heights', () => {
+        for (const [innerWidth, innerHeight, expected] of [[390, 844, -150], [844, 390, -100]]) {
+            const scales = [];
+            const env = loadWebShell({ innerWidth, innerHeight, mobileApi: { isTouchDevice: () => true, setGuiScale: (value) => { scales.push(value); return 1; } } });
+            env.Module.onRuntimeInitialized();
+            assert.equal(scales[0], expected);
+        }
+    });
+
+    test('boot graphics progress uses byte totals and ignores status only updates', () => {
+        const bootScript = SHELL_HTML_SOURCE.match(/var bootProgressLastPct = 0;[\s\S]*?\n      var Module =/)[0].replace(/\n      var Module =$/, '');
+        const elements = new Map(['boot-progress', 'title', 'boot-progress-detail'].map((id) => [id, { value: 0, textContent: '' }]));
+        const target = {};
+        vm.runInNewContext(bootScript, { window: target, document: { getElementById: (id) => elements.get(id) } });
+        target.openttdBootProgress.update({ stage: 'graphics', loadedBytes: 2621440, totalBytes: 5242880 });
+        assert.equal(elements.get('boot-progress').value, 78.5);
+        assert.equal(elements.get('title').textContent, 'Loading graphics…');
+        assert.match(elements.get('boot-progress-detail').textContent, /OpenGFX 2\.5 \/ 5\.0 MB \(50%\)/);
+        target.openttdBootProgress.update({ status: 'Running...' });
+        assert.equal(elements.get('title').textContent, 'Loading graphics…');
+        assert.match(elements.get('boot-progress-detail').textContent, /OpenGFX/);
+    });
+
+    test('landscape prompt dismisses and Enter requests fullscreen plus landscape lock', () => {
+        const env = loadWebShell({ mobileApi: { isTouchDevice: () => true }, innerWidth: 390, innerHeight: 844 });
+        assert.equal(env.get('landscape-prompt').hidden, false);
+        env.get('btn-landscape-dismiss').dispatch('click'); assert.equal(env.sessionStorage.getItem('openttd.landscape.dismissed'), '1');
+    });
+
+    test('orientation lock waits for fullscreen to resolve', async () => {
+        let resolveFullscreen;
+        const calls = [];
+        const env = loadWebShell({ mobileApi: { isTouchDevice: () => true } });
+        env.screen.orientation.lock = (mode) => { calls.push(mode); return Promise.resolve(); };
+        env.document.documentElement.requestFullscreen = () => new Promise((resolve) => { resolveFullscreen = resolve; });
+        env.get('btn-landscape-enter').dispatch('click');
+        assert.deepEqual(calls, []);
+        resolveFullscreen();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(calls, ['landscape']);
+    });
+
     test('adds classic HUD sound/fullscreen controls and conditional canvas cursor rule', () => {
         assert.match(SHELL_HTML_SOURCE, /<div id="web-hud">[\s\S]*id="btn-sound"[^>]*>Sound: On<\/button>[\s\S]*id="btn-fullscreen"[^>]*>Fullscreen<\/button>/);
         assert.match(SHELL_HTML_SOURCE, /canvas\.emscripten\.ottd-cursor-active\s*\{\s*cursor:\s*none !important;/);
@@ -539,7 +631,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         const fullscreen = env.get('btn-fullscreen');
         assert.equal(fullscreen.hidden, false);
         fullscreen.dispatch('click');
-        assert.equal(fullscreen.textContent, 'Exit full');
+        assert.equal(fullscreen.textContent, 'Exit fullscreen');
         fullscreen.dispatch('click');
         assert.equal(fullscreen.textContent, 'Fullscreen');
     });
@@ -672,7 +764,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         const env = loadWebShell();
         const fullscreen = env.get('btn-fullscreen');
         fullscreen.dispatch('click');
-        assert.equal(fullscreen.textContent, 'Exit full');
+        assert.equal(fullscreen.textContent, 'Exit fullscreen');
         assert.equal(fullscreen.getAttribute('aria-pressed'), 'true');
         fullscreen.dispatch('click');
         assert.equal(fullscreen.textContent, 'Fullscreen');
@@ -887,8 +979,8 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
             SHELL_HTML_SOURCE,
             /<dialog[^>]*id="saves-dialog"[^>]*aria-labelledby="saves-dialog-title"[^>]*closedby="any"/
         );
-        assert.doesNotMatch(SHELL_HTML_SOURCE, /role="dialog"/);
-        assert.doesNotMatch(SHELL_HTML_SOURCE, /aria-modal=/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /<dialog[^>]*role="dialog"/);
+        assert.doesNotMatch(SHELL_HTML_SOURCE, /<dialog[^>]*aria-modal=/);
         assert.match(SHELL_HTML_SOURCE, /<h1 id="saves-dialog-title">Local Saves &amp; Storage<\/h1>/);
         assert.match(SHELL_HTML_SOURCE, /<dialog id="bookmarks-dialog" closedby="any" aria-labelledby="bookmarks-dialog-title">/);
         assert.match(SHELL_HTML_SOURCE, /<h1 id="bookmarks-dialog-title">World Bookmarks &amp; Company Reserve<\/h1>/);

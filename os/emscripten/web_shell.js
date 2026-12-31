@@ -149,7 +149,8 @@
         }
     }
 
-    function reflectAudioPreference() {
+    function reflectAudioPreference(options) {
+        options = options || {};
         var button = getEl('btn-sound');
         var api = typeof window !== 'undefined' && window ? window.openttdAudio : null;
         var pref = null;
@@ -192,7 +193,7 @@
         setSoundButton(button, 'loading');
         button.setAttribute('aria-busy', 'true');
         getBuildManifest().then(function(manifest) {
-            return api.enableOpenSFX({ manifest: manifest });
+            return api.enableOpenSFX({ manifest: manifest, priority: options.priority });
         }).then(function(result) {
             var stillEnabled = false;
             try { stillEnabled = localStorage.getItem('openttd.audio.enabled') !== '0'; } catch (_err) { stillEnabled = true; }
@@ -251,11 +252,55 @@
         return !hasOpenDialog() && !isEditableActiveElement();
     }
 
+    var deferredOpenSfxTimer = null;
+    function bindMobileDrawer() {
+        var menu = getEl('btn-mobile-menu'), close = getEl('btn-close-mobile-menu'), drawer = getEl('mobile-menu-drawer'), backdrop = getEl('mobile-menu-backdrop');
+        if (!menu || !drawer) return;
+        var touch = function() { return (window.openttdMobile && typeof window.openttdMobile.isTouchDevice === 'function' && window.openttdMobile.isTouchDevice()) || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches); };
+        var setOpen = function(open) {
+            open = Boolean(open);
+            drawer.classList.toggle('is-open', open); menu.setAttribute('aria-expanded', open ? 'true' : 'false');
+            if (open) { drawer.setAttribute('role', 'dialog'); drawer.setAttribute('aria-modal', 'true'); if (backdrop) backdrop.hidden = false; if (close && close.focus) close.focus({ preventScroll: true }); }
+            else { drawer.removeAttribute('role'); drawer.removeAttribute('aria-modal'); if (backdrop) backdrop.hidden = true; if (menu.focus) menu.focus(); }
+        };
+        menu.addEventListener('click', function() { setOpen(true); });
+        if (close) close.addEventListener('click', function() { setOpen(false); });
+        if (backdrop) backdrop.addEventListener('click', function() { setOpen(false); });
+        ['lobby-return-link', 'saves-open-btn', 'btn-bookmarks'].forEach(function(id) { var el = getEl(id); if (el) el.addEventListener('click', function() { setOpen(false); }); });
+        if (typeof document.addEventListener === 'function') document.addEventListener('keydown', function(event) {
+            if (!drawer.classList.contains('is-open')) return;
+            if (event.key === 'Escape') { setOpen(false); return; }
+            if (event.key === 'Tab' && close) {
+                var focusables = [close].concat(['lobby-return-link', 'saves-open-btn', 'btn-bookmarks', 'btn-sound', 'btn-music'].map(getEl).filter(function(el) { return el && !el.hidden && !el.disabled; }));
+                var first = focusables[0], last = focusables[focusables.length - 1];
+                if (event.shiftKey && (document.activeElement === first || event.target === first)) { if (event.preventDefault) event.preventDefault(); last.focus(); }
+                else if (!event.shiftKey && (document.activeElement === last || event.target === last)) { if (event.preventDefault) event.preventDefault(); first.focus({ preventScroll: true }); }
+            }
+        });
+        var storage = getEl('filesystem'), message = getEl('filesystem-message'), note = getEl('mobile-drawer-storage-note'), dot = menu.querySelector ? menu.querySelector('.mobile-menu-dot') : null;
+        var mirror = function() { if (!note || !message) return; var visible = storage && storage.style.display === 'inline-flex' && !storage.hidden; note.textContent = visible ? message.textContent : ''; note.hidden = !visible; if (dot) dot.classList.toggle('has-warning', visible); };
+        mirror(); if (typeof MutationObserver === 'function' && storage) new MutationObserver(mirror).observe(storage, { attributes: true, childList: true, subtree: true, characterData: true });
+    }
+
+    function bindLandscapePrompt() {
+        var prompt = getEl('landscape-prompt'), enter = getEl('btn-landscape-enter'), dismiss = getEl('btn-landscape-dismiss');
+        if (!prompt) return;
+        var touch = function() { return (window.openttdMobile && typeof window.openttdMobile.isTouchDevice === 'function' && window.openttdMobile.isTouchDevice()) || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches); };
+        var landscape = function() { return window.innerWidth >= window.innerHeight || (window.matchMedia && window.matchMedia('(orientation: landscape)').matches); };
+        var update = function() { var supported = document.fullscreenEnabled === true || document.webkitFullscreenEnabled === true; if (enter) enter.hidden = !supported; var dismissed = false; try { dismissed = sessionStorage.getItem('openttd.landscape.dismissed') === '1'; } catch (_err) {} prompt.hidden = !(touch() && !landscape() && !dismissed); };
+        if (dismiss) dismiss.addEventListener('click', function() { try { sessionStorage.setItem('openttd.landscape.dismissed', '1'); } catch (_err) {} prompt.hidden = true; });
+        if (enter) enter.addEventListener('click', function() { var target = document.documentElement || document.body; var result = target && typeof target.requestFullscreen === 'function' ? target.requestFullscreen() : (target && target.webkitRequestFullscreen ? target.webkitRequestFullscreen() : null); Promise.resolve(result).then(function() { if (screen.orientation && typeof screen.orientation.lock === 'function') return Promise.resolve(screen.orientation.lock('landscape')).catch(function() {}); }).catch(function() {}); prompt.hidden = true; });
+        window.addEventListener('resize', update); window.addEventListener('orientationchange', update);
+        if (window.matchMedia) { var media = window.matchMedia('(orientation: landscape)'); if (media.addEventListener) media.addEventListener('change', update); else if (media.addListener) media.addListener(update); }
+        update();
+    }
+
     function bindAudioAndFullscreenControls() {
         var soundButton = getEl('btn-sound');
         if (soundButton && typeof soundButton.addEventListener === 'function') {
             soundButton.addEventListener('click', function() {
                 if (soundButton.getAttribute('aria-busy') === 'true' && soundButton.textContent === 'Sound: Loading…') {
+                    if (deferredOpenSfxTimer !== null) { clearTimeout(deferredOpenSfxTimer); deferredOpenSfxTimer = null; }
                     saveAudioPreference(false);
                     var loadingApi = typeof window !== 'undefined' && window ? window.openttdAudio : null;
                     if (loadingApi && typeof loadingApi.setMuted === 'function') Promise.resolve(loadingApi.setMuted(true)).catch(function() {});
@@ -309,7 +354,9 @@
             } else {
                 var syncFullscreenButton = function() {
                     var active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-                    fullscreenButton.textContent = active ? 'Exit full' : 'Fullscreen';
+                    var compact = window.innerWidth <= 720 || (window.openttdMobile && typeof window.openttdMobile.isTouchDevice === 'function' && window.openttdMobile.isTouchDevice());
+                    fullscreenButton.textContent = compact ? (active ? 'Exit' : 'Full') : (active ? 'Exit fullscreen' : 'Fullscreen');
+                    fullscreenButton.setAttribute('aria-label', active ? 'Exit fullscreen' : 'Toggle fullscreen');
                     fullscreenButton.setAttribute('aria-pressed', active ? 'true' : 'false');
                 };
                 fullscreenButton.addEventListener('click', function() {
@@ -318,7 +365,7 @@
                         ? (typeof document.exitFullscreen === 'function' ? document.exitFullscreen() : (typeof document.webkitExitFullscreen === 'function' ? document.webkitExitFullscreen() : null))
                         : (document.documentElement && typeof document.documentElement.requestFullscreen === 'function'
                             ? document.documentElement.requestFullscreen() : (document.documentElement && typeof document.documentElement.webkitRequestFullscreen === 'function' ? document.documentElement.webkitRequestFullscreen() : null));
-                    Promise.resolve(work).catch(function() {});
+                    Promise.resolve(work).then(function() { if (!active && screen.orientation && typeof screen.orientation.lock === 'function') return Promise.resolve(screen.orientation.lock('landscape')).catch(function() {}); }).catch(function() {});
                 });
                 if (typeof document.addEventListener === 'function') document.addEventListener('fullscreenchange', syncFullscreenButton);
                 if (typeof document.addEventListener === 'function') document.addEventListener('webkitfullscreenchange', syncFullscreenButton);
@@ -2638,19 +2685,57 @@
         };
         Module.onRuntimeInitialized = function() {
             if (prevRuntimeHook) prevRuntimeHook.apply(this, arguments);
-            reflectAudioPreference();
+            var savedAudioOff = false; try { savedAudioOff = localStorage.getItem('openttd.audio.enabled') === '0'; } catch (_err) {}
+            var audioApi = typeof window !== 'undefined' && window ? window.openttdAudio : null;
+            if (savedAudioOff) reflectAudioPreference();
+            else if (!audioApi || typeof audioApi.isOpenSfxCached !== 'function') reflectAudioPreference();
+            else {
+                Promise.resolve(audioApi.isOpenSfxCached()).then(function(cached) {
+                    if (cached) reflectAudioPreference();
+                    else {
+                        var soundBtn = getEl('btn-sound');
+                        setSoundButton(soundBtn, 'loading', 'Loading OpenSFX in background…');
+                        if (soundBtn) soundBtn.setAttribute('aria-busy', 'true');
+                        deferredOpenSfxTimer = setTimeout(function() {
+                            deferredOpenSfxTimer = null;
+                            var currentBtn = getEl('btn-sound');
+                            if (currentBtn) currentBtn.removeAttribute('aria-busy');
+                            reflectAudioPreference({ priority: 'low' });
+                        }, 500);
+                    }
+                }).catch(function() { reflectAudioPreference(); });
+            }
+            if (typeof navigator !== 'undefined' && navigator && navigator.serviceWorker && navigator.serviceWorker.controller) {
+                setTimeout(function() {
+                    try {
+                        var sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+                        if (sw) sw.postMessage({ type: 'WARM_CACHE', background: true });
+                    } catch (_err) {}
+                }, 2500);
+            }
             activateOpenMSX();
             bindMobileControls();
             var mobile = typeof window !== 'undefined' && window ? window.openttdMobile : null;
             if (mobile && typeof mobile.isTouchDevice === 'function' && mobile.isTouchDevice() && !mobileGuiScaleApplied && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 640 && typeof mobile.setGuiScale === 'function') {
                 var scaleAttempts = 0;
+                var lastAutoScale = null;
+                var targetScale = function() { return (window.innerHeight || 0) > 480 ? -150 : -100; };
                 var applyMobileScale = function() {
                     if (mobileGuiScaleApplied || scaleAttempts >= 20) return;
                     scaleAttempts += 1;
-                    if (mobile.setGuiScale(-150) > 0) mobileGuiScaleApplied = true;
+                    var initialScale = targetScale();
+                    if (mobile.setGuiScale(initialScale) > 0) { mobileGuiScaleApplied = true; lastAutoScale = initialScale; }
                     else if (scaleAttempts < 20) setTimeout(applyMobileScale, 250);
                 };
                 setTimeout(applyMobileScale, 250);
+                var adjustMobileScale = function() {
+                    if (!mobileGuiScaleApplied || !mobile.isTouchDevice()) return;
+                    var target = targetScale();
+                    var current = typeof mobile.getGuiScale === 'function' ? mobile.getGuiScale() : lastAutoScale;
+                    if (current === lastAutoScale && target !== lastAutoScale && mobile.setGuiScale(target) > 0) lastAutoScale = target;
+                };
+                window.addEventListener('resize', adjustMobileScale);
+                window.addEventListener('orientationchange', adjustMobileScale);
             }
             syncCanvasCursorState(false);
         };
@@ -2946,6 +3031,8 @@
     function bindEvents() {
         bindJoinEvents();
         bindAudioAndFullscreenControls();
+        bindMobileDrawer();
+        bindLandscapePrompt();
         bindBrowserInputGuards();
         syncCanvasCursorState(false);
         if (typeof MutationObserver === 'function' && document.body) {

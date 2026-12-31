@@ -481,8 +481,14 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
         const baseUrl = `http://127.0.0.1:${address.port}`;
         const titleResponse = await fetch(`${baseUrl}/`);
         assert.equal(titleResponse.status, 200);
+        assert.equal(titleResponse.headers.get('cache-control'), 'no-cache');
         assert.equal(titleResponse.headers.get('x-frame-options'), 'SAMEORIGIN');
         assert.match(await titleResponse.text(), /<base href="\/builds\/phase-d-clean\/">/);
+        for (const asset of ['build-manifest.json', 'sw.js']) {
+            const response = await fetch(`${baseUrl}/builds/phase-d-clean/${asset}`);
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get('cache-control'), 'no-cache');
+        }
         const lobbyResponse = await fetch(`${baseUrl}/lobby`);
         assert.equal(lobbyResponse.status, 200);
         assert.match(await lobbyResponse.text(), /Multiplayer — OpenTTD Overhaul/);
@@ -636,6 +642,54 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
         assert.equal(compressedWasm.headers.get('content-type'), 'application/wasm');
         assert.equal(compressedWasm.headers.get('cross-origin-opener-policy'), null);
         assert.equal(compressedWasm.headers.get('cross-origin-embedder-policy'), null);
+        assert.match(compressedWasm.headers.get('cache-control'), /max-age=31536000, immutable/);
+        assert.ok(compressedWasm.headers.get('etag'));
+        const notModified = await fetch(`${baseUrl}/builds/phase-d-clean/openttd.wasm`, {
+            headers: { 'If-None-Match': wasmResponse.headers.get('etag') },
+        });
+        assert.equal(notModified.status, 304);
+        assert.equal(notModified.headers.get('etag'), wasmResponse.headers.get('etag'));
+        assert.equal(notModified.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        const hiddenSidecar = await fetch(`${baseUrl}/builds/phase-d-clean/openttd.wasm.br`);
+        assert.equal(hiddenSidecar.status, 404);
+
+        const wasmPath = path.join(stagedWeb, 'openttd.wasm');
+        const brotliPath = `${wasmPath}.br`;
+        const savedSidecarPath = `${brotliPath}.test-backup-${process.pid}`;
+        let savedSidecar = false;
+        try {
+            try {
+                fs.lstatSync(brotliPath);
+                fs.renameSync(brotliPath, savedSidecarPath);
+                savedSidecar = true;
+            } catch (error) {
+                if (error?.code !== 'ENOENT') throw error;
+            }
+            fs.symlinkSync('/etc/hostname', brotliPath);
+            const symlinkSidecarResponse = await fetch(`${baseUrl}/builds/phase-d-clean/openttd.wasm`, { headers: { 'Accept-Encoding': 'br' } });
+            assert.equal(symlinkSidecarResponse.status, 200);
+            assert.equal(symlinkSidecarResponse.headers.get('content-encoding'), 'br');
+            const symlinkSidecarBody = Buffer.from(await symlinkSidecarResponse.arrayBuffer());
+            const rawWasm = fs.readFileSync(wasmPath);
+            assert.equal(symlinkSidecarBody.equals(rawWasm), true);
+            assert.equal(symlinkSidecarBody.equals(fs.readFileSync('/etc/hostname')), false);
+        } finally {
+            fs.rmSync(brotliPath, { force: true });
+            if (savedSidecar) fs.renameSync(savedSidecarPath, brotliPath);
+        }
+
+        const graphicsPath = path.join(stagedWeb, 'baseset/opengfx-7.1.tar');
+        if (fs.existsSync(graphicsPath)) {
+            for (const encoding of ['br', 'gzip']) {
+                const graphicsResponse = await fetch(`${baseUrl}/builds/phase-d-clean/baseset/opengfx-7.1.tar`, {
+                    headers: { 'Accept-Encoding': encoding },
+                });
+                assert.equal(graphicsResponse.status, 200);
+                assert.equal(graphicsResponse.headers.get('content-encoding'), encoding);
+                assert.ok((graphicsResponse.headers.get('vary') ?? '').toLowerCase().includes('accept-encoding'));
+                assert.equal(graphicsResponse.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+            }
+        }
 
         const traversalResponse = await fetch(`${baseUrl}/builds/phase-d-clean/../../etc/passwd`);
         assert.ok([400, 403, 404].includes(traversalResponse.status));

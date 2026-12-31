@@ -2163,6 +2163,47 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
         assert.ok(statuses.length >= 2);
     });
 
+    test('reports OpenGFX boot progress while streaming and after arrayBuffer fallback', async () => {
+        const tarBytes = new TextEncoder().encode('valid-opengfx-tar-payload');
+        const tarSha = createHash('sha256').update(tarBytes).digest('hex');
+        for (const streaming of [true, false]) {
+            const progress = [];
+            const env = loadPreJs({
+                memFs: createMockMemFs(),
+                cryptoImpl: webcrypto,
+                fetchImpl: async (url) => {
+                    if (url === './build-manifest.json') return makeFetchResponse(JSON.stringify({
+                        schema: 1,
+                        baseset: { id: 'opengfx-7.1', path: 'baseset/opengfx-7.1.tar', size_bytes: tarBytes.byteLength, sha256: tarSha },
+                    }), { contentType: 'application/json' });
+                    const response = makeFetchResponse(tarBytes);
+                    if (streaming) {
+                        let sent = false;
+                        response.body = { getReader: () => ({ read: async () => {
+                            if (sent) return { done: true };
+                            sent = true;
+                            return { done: false, value: tarBytes.subarray(0, 8) };
+                        } }) };
+                        response.body.getReader = () => {
+                            let index = 0;
+                            return { read: async () => index++ === 0 ? { done: false, value: tarBytes.subarray(0, 8) }
+                                : index === 2 ? { done: false, value: tarBytes.subarray(8) } : { done: true } };
+                        };
+                    }
+                    return response;
+                },
+            });
+            env.window.openttdBootProgress = { update: (update) => progress.push({ ...update }) };
+            env.runPreRun();
+            env.syncfsCalls[0].finish(null);
+            await waitForRunDep(env, 'baseset-hydrate', 0);
+            assert.ok(progress.length >= 1);
+            assert.ok(progress.every((update) => update.stage === 'graphics'));
+            if (streaming) assert.ok(progress.some((update) => update.loadedBytes === 8));
+            else assert.deepEqual(progress.at(-1), { stage: 'graphics', loadedBytes: tarBytes.byteLength, totalBytes: tarBytes.byteLength });
+        }
+    });
+
     test('M5, M6, L6: fails closed on missing/rejecting SHA-256, aborts hung hydration on deadline, rejects unsafe paths and HTML fallback', async () => {
         // 1. SHA-256 mismatch refuses to write corrupt tar.
         const memMismatch = createMockMemFs();
@@ -3340,7 +3381,7 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         env.Module.SDL2 = { audioContext: context };
         env.window.openttd_fs_tab_locked = true;
 
-        const result = await env.window.openttdAudio.enableOpenSFX({ manifest });
+        const result = await env.window.openttdAudio.enableOpenSFX({ manifest, priority: 'low' });
         assert.equal(result.ok, true);
         assert.equal(result.status.sound_set, 'OpenSFX');
         assert.equal(result.status.contextState, 'running');
@@ -3348,6 +3389,7 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         assert.ok(calls[0].url.endsWith('/baseset/opensfx-1.0.3.tar'));
         assert.equal(calls[0].options.redirect, 'error');
         assert.equal(calls[0].options.cache, 'default');
+        assert.equal(calls[0].options.priority, 'low');
         assert.ok(calls.includes('activate'));
         assert.ok(calls.some((call) => Array.isArray(call) && call[0] === 'pause' && call[1] === 0));
 
@@ -3356,6 +3398,21 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         await env.window.openttdAudio.setMuted(false);
         assert.equal(context.state, 'running');
         assert.deepEqual(calls.filter((call) => Array.isArray(call) && call[0] === 'pause').map((call) => call[1]), [0, 1, 0]);
+    });
+
+    test('detects OpenSFX in Emscripten FS and Cache API, and reports a cold cache', async () => {
+        const memFs = createMockMemFs();
+        const env = loadPreJs({ memFs });
+        assert.equal(await env.window.openttdAudio.isOpenSfxCached(), false);
+        env.window.caches = { match: async () => null };
+        assert.equal(await env.window.openttdAudio.isOpenSfxCached(), false);
+        env.window.caches.match = async (path) => {
+            assert.equal(path, './baseset/opensfx-1.0.3.tar');
+            return { ok: true };
+        };
+        assert.equal(await env.window.openttdAudio.isOpenSfxCached(), true);
+        memFs.FS.writeFile('/baseset/opensfx-1.0.3.tar', new Uint8Array([1, 2, 3]));
+        assert.equal(await env.window.openttdAudio.isOpenSfxCached(), true);
     });
 
     test('bounds hanging AudioContext resume and suspend, and consumes late rejections', async () => {

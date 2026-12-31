@@ -1052,6 +1052,17 @@ Module.preRun.push(function() {
     var BASESET_DEFAULT_URL = './baseset/opengfx-7.1.tar';
     var BUILD_MANIFEST_URL = './build-manifest.json';
 
+    function reportBootProgress(stage, loadedBytes, totalBytes) {
+        try {
+            if (typeof window !== 'undefined' && window && window.openttdBootProgress &&
+                typeof window.openttdBootProgress.update === 'function') {
+                window.openttdBootProgress.update({ stage: stage, loadedBytes: loadedBytes, totalBytes: totalBytes });
+            }
+        } catch (_progressErr) {
+            /* Progress reporting must never interrupt boot. */
+        }
+    }
+
     function readFileRange(filePath, position, length) {
         if (length <= 0) return new Uint8Array(0);
         if (typeof FS.open === 'function' && typeof FS.read === 'function' && typeof FS.close === 'function') {
@@ -1458,6 +1469,7 @@ Module.preRun.push(function() {
         var manifestLoaded = false;
         var manifestBaseset = null;
         var buildIdUpdated = false;
+        var streamedBaseset = false;
         var timedOut = false;
         var timeoutMs = getHydrationTimeoutMs();
         var controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1541,13 +1553,40 @@ Module.preRun.push(function() {
 
             return fetch(targetUrl, fetchOpts).then(function(res) {
                 if (timedOut) return null;
-                if (!isTrustedHydrationResponse(res, targetUrl) || typeof res.arrayBuffer !== 'function') {
+                var canStream = res && res.body && typeof res.body.getReader === 'function';
+                if (!isTrustedHydrationResponse(res, targetUrl) || (!canStream && typeof res.arrayBuffer !== 'function')) {
                     return null;
+                }
+                if (canStream) {
+                    streamedBaseset = true;
+                    var reader = res.body.getReader();
+                    var chunks = [];
+                    var loaded = 0;
+                    function readNextChunk() {
+                        return reader.read().then(function(part) {
+                            if (part.done) {
+                                var combined = new Uint8Array(loaded);
+                                var offset = 0;
+                                chunks.forEach(function(chunk) { combined.set(chunk, offset); offset += chunk.byteLength; });
+                                return combined.buffer;
+                            }
+                            var chunk = toUint8Array(part.value);
+                            if (chunk && chunk.byteLength) {
+                                chunks.push(chunk);
+                                loaded += chunk.byteLength;
+                                reportBootProgress('graphics', loaded, Math.max(loaded, expectedSize || PINNED_OPENGFX_SIZE));
+                            }
+                            return readNextChunk();
+                        });
+                    }
+                    return readNextChunk();
                 }
                 return res.arrayBuffer();
             }).then(function(buf) {
                 if (timedOut || !buf) return null;
                 var bytes = new Uint8Array(buf);
+                if (!streamedBaseset) reportBootProgress('graphics', bytes.byteLength, bytes.byteLength);
+                else reportBootProgress('graphics', bytes.byteLength, Math.max(bytes.byteLength, expectedSize || PINNED_OPENGFX_SIZE));
                 if (bytes.byteLength === 0) return null;
                 if (bytes.byteLength !== expectedSize) {
                     errorBaseset('Baseset size mismatch (expected ' + expectedSize + ', got ' + bytes.byteLength + '); refusing to write.');
@@ -3454,6 +3493,25 @@ Module.preRun.push(function() {
         }
     }
 
+    async function isOpenSfxCached() {
+        var fsObj = getFs();
+        if (fsObj) {
+            var paths = [MEMFS_OPEN_SFX_PATH, PERSONAL_OPEN_SFX_PATH];
+            for (var i = 0; i < paths.length; i++) {
+                try {
+                    var stat = fsObj.stat(paths[i]);
+                    if (stat && (typeof stat.isFile !== 'function' || stat.isFile()) && Number(stat.size) > 0) return true;
+                } catch (_fsErr) {}
+            }
+        }
+        try {
+            if (typeof caches !== 'undefined' && caches && typeof caches.match === 'function') {
+                return Boolean(await caches.match('./' + OPEN_SFX_PATH));
+            }
+        } catch (_cacheErr) {}
+        return false;
+    }
+
     function ensureFsDirectory(FS, dirPath) {
         try {
             FS.stat(dirPath);
@@ -3514,7 +3572,9 @@ Module.preRun.push(function() {
             if (target.origin !== baseUrl.origin || target.protocol !== baseUrl.protocol) {
                 throw new Error('OpenSFX path is not same-origin.');
             }
-            var response = await fetch('./' + rawPath, { credentials: 'same-origin', redirect: 'error', cache: 'default' });
+            var fetchOptions = { credentials: 'same-origin', redirect: 'error', cache: 'default' };
+            if (options.priority) fetchOptions.priority = options.priority;
+            var response = await fetch('./' + rawPath, fetchOptions);
             if (!response || response.status !== 200 || response.redirected === true) throw new Error('OpenSFX download failed.');
             if (response.url) {
                 var responseUrl = new URL(response.url, target.href);
@@ -3563,6 +3623,7 @@ Module.preRun.push(function() {
             else await resumeContext();
             return getStatus();
         },
+        isOpenSfxCached: isOpenSfxCached,
         enableOpenSFX: enableOpenSFX,
     };
 

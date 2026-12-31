@@ -156,7 +156,7 @@ function tryRealFile(rootPath, relativePath) {
     }
 }
 
-const COMPRESSIBLE_EXTENSIONS = new Set(['.wasm', '.js', '.mjs', '.css', '.html', '.json', '.txt', '.data']);
+const COMPRESSIBLE_EXTENSIONS = new Set(['.wasm', '.js', '.mjs', '.css', '.html', '.json', '.txt', '.data', '.tar']);
 const brotliCompress = promisify(zlib.brotliCompress);
 const gzip = promisify(zlib.gzip);
 
@@ -170,7 +170,7 @@ function acceptedEncoding(header, encoding) {
     });
 }
 
-async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', compressionCache = null, compress = false } = {}) {
+async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', compressionCache = null, compress = false, containmentRoot = null } = {}) {
     const extension = path.extname(filePath).toLowerCase();
     const stat = fs.statSync(filePath);
     const isAudio = extension === '.mp3' || extension === '.ogg';
@@ -193,8 +193,37 @@ async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', 
         ? acceptedEncoding(req.headers['accept-encoding'], 'br') ? 'br'
             : acceptedEncoding(req.headers['accept-encoding'], 'gzip') ? 'gzip' : null
         : null;
-    let body = null;
+    let sidecarPath = null;
+    let representationStat = stat;
     if (encoding) {
+        const candidate = `${filePath}.${encoding === 'br' ? 'br' : 'gz'}`;
+        try {
+            const sidecarStat = fs.lstatSync(candidate);
+            const contained = !containmentRoot || isContainedPath(containmentRoot, fs.realpathSync(candidate));
+            if (!sidecarStat.isSymbolicLink() && sidecarStat.isFile() && contained && sidecarStat.size < stat.size && sidecarStat.mtimeMs >= stat.mtimeMs - 1000) {
+                sidecarPath = candidate;
+                representationStat = sidecarStat;
+            }
+        } catch {}
+    }
+    const etag = `W/"${representationStat.size.toString(16)}-${Math.trunc(representationStat.mtimeMs).toString(16)}${encoding ? `-${encoding}` : ''}"`;
+    const ifNoneMatch = req.headers['if-none-match'];
+    const etagMatches = typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').some((value) => value.trim() === '*' || value.trim() === etag);
+    if (['GET', 'HEAD'].includes(String(req.method).toUpperCase()) && etagMatches) {
+        const headers = {
+            ETag: etag,
+            'Cache-Control': cacheControl,
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'SAMEORIGIN',
+            'Referrer-Policy': 'no-referrer',
+        };
+        if (compressible) headers.Vary = 'Accept-Encoding';
+        res.writeHead(304, headers);
+        res.end();
+        return;
+    }
+    let body = null;
+    if (encoding && !sidecarPath) {
         const key = `${filePath}\0${stat.mtimeMs}\0${stat.size}\0${encoding}`;
         const cached = compressionCache?.get(key);
         if (cached) {
@@ -221,11 +250,12 @@ async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', 
     }
     const headers = {
         'Content-Type': MIME_TYPES[extension] ?? 'application/octet-stream',
-        'Content-Length': body ? body.length : stat.size,
+        'Content-Length': body ? body.length : sidecarPath ? representationStat.size : stat.size,
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'SAMEORIGIN',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': cacheControl,
+        ETag: etag,
     };
     if (isAudio) headers['Accept-Ranges'] = 'bytes';
     if (compressible) headers.Vary = 'Accept-Encoding';
@@ -239,7 +269,7 @@ async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', 
         res.end(body);
         return;
     }
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(sidecarPath || filePath);
     pipeline(stream, res, () => {});
 }
 
@@ -496,6 +526,10 @@ export function createUnifiedPlatformServer(options = {}) {
                 sendText(res, 403, 'Forbidden');
                 return;
             }
+            if (/\.(?:br|gz)$/i.test(path.basename(relativePath))) {
+                sendText(res, 404, 'Not Found');
+                return;
+            }
             let root;
             try { root = fs.realpathSync(buildsMap[buildId]); }
             catch { sendText(res, 404, 'Not Found'); return; }
@@ -513,9 +547,9 @@ export function createUnifiedPlatformServer(options = {}) {
             const extension = path.extname(file.file).toLowerCase();
             const cacheControl = extension === '.html' || base === 'sw.js' || base === 'build-manifest.json'
                 ? 'no-cache'
-                : 'public, max-age=3600';
+                : 'public, max-age=31536000, immutable';
             try {
-                await serveStaticFile(req, res, file.file, { cacheControl, compressionCache, compress: true });
+                await serveStaticFile(req, res, file.file, { cacheControl, compressionCache, compress: true, containmentRoot: root });
             } catch {
                 if (!res.headersSent) sendText(res, 500, 'Internal Server Error');
                 else res.destroy();

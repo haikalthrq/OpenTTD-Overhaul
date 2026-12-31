@@ -79,6 +79,11 @@ var lastPromotedEngineCacheName = null;
 var candidateNonceCounter = 0;
 var lastCompletedAtMs = 0;
 var cacheMutationQueue = Promise.resolve();
+var inFlightAssetLoads = Object.create(null);
+var cacheClearInFlight = false;
+var clearGeneration = 0;
+var inFlightPromotion = null;
+var SHELL_PRECACHE_PATHS = ['openttd.html', 'web_shell.js', 'manifest.webmanifest', 'icons/openttd-128.png', 'icons/openttd-256.png', 'icons/openttd-512.png', 'THIRD_PARTY_NOTICES.txt'];
 
 function isReservedBuildId(value) {
     return typeof value === 'string' && value.trim().toLowerCase() === '__dev__';
@@ -779,6 +784,9 @@ function parseAndValidateManifest(parsed, scopeId, requireStampedMatch) {
                 optionalAsset: 'opensfx',
             };
         }
+        if (parsed.optional_assets.openmsx && typeof parsed.optional_assets.openmsx === 'object' && !Array.isArray(parsed.optional_assets.openmsx)) {
+            optionalAssets.openmsx = parsed.optional_assets.openmsx;
+        }
     }
 
     return {
@@ -790,11 +798,15 @@ function parseAndValidateManifest(parsed, scopeId, requireStampedMatch) {
     };
 }
 
-function fetchStrict(expectedUrl) {
-    return fetch(expectedUrl, {
-        cache: 'no-store',
+function fetchStrict(expectedUrl, fetchOptions) {
+    var init = {
+        cache: fetchOptions && fetchOptions.allowHttpCache === true ? 'default' : 'no-store',
         redirect: 'error',
         credentials: 'same-origin',
+    };
+    if (fetchOptions && fetchOptions.priority === 'low') init.priority = 'low';
+    return fetch(expectedUrl, {
+        ...init,
     }).then(function(res) {
         if (res && res.redirected === true) {
             throw new Error('Rejected redirected response for ' + expectedUrl);
@@ -1229,6 +1241,47 @@ function fetchVerified(spec) {
     });
 }
 
+function fetchVerifyAndCacheSingleFlight(relPath, targetCacheName, expectedSpec, fetchOptions) {
+    var capturedGen = clearGeneration;
+    var existing = inFlightAssetLoads[relPath];
+    if (existing) return existing.then(function(result) {
+        return new Response(result.buffer.slice(0), { status: 200, headers: result.headers });
+    });
+    var task = fetchStrict(expectedSpec.url, fetchOptions).then(function(res) {
+        return verifyResponseIntegrity(expectedSpec, res).then(function() {
+            return res;
+        }, function(err) {
+            if (!(fetchOptions && fetchOptions.allowHttpCache === true)) throw err;
+            return fetchStrict(expectedSpec.url, { priority: fetchOptions.priority, allowHttpCache: false }).then(function(fresh) {
+                return verifyResponseIntegrity(expectedSpec, fresh).then(function() { return fresh; });
+            });
+        }).then(function(verifiedRes) {
+            res = verifiedRes;
+            return res.arrayBuffer().then(function(buffer) {
+                var headers = {};
+                if (res.headers && typeof res.headers.get === 'function') {
+                    ['content-type', 'cache-control', 'last-modified', 'etag'].forEach(function(name) {
+                        var value = res.headers.get(name);
+                        if (value) headers[name] = value;
+                    });
+                }
+                var clean = new Response(buffer.slice(0), { status: 200, headers: headers });
+                if (capturedGen !== clearGeneration || cacheClearInFlight) return { buffer: buffer, headers: headers };
+                return caches.open(targetCacheName).then(function(cache) {
+                    if (capturedGen !== clearGeneration || cacheClearInFlight) return undefined;
+                    return cache.put(expectedSpec.url, clean.clone());
+                }).catch(function() { return undefined; }).then(function() { return { buffer: buffer, headers: headers }; });
+            });
+        });
+    });
+    inFlightAssetLoads[relPath] = task;
+    return task.then(function(result) {
+        return new Response(result.buffer.slice(0), { status: 200, headers: result.headers });
+    }).finally(function() {
+        if (inFlightAssetLoads[relPath] === task) delete inFlightAssetLoads[relPath];
+    });
+}
+
 function makeIntegrityErrorResponse() {
     return new Response('Integrity verification failed', {
         status: 503,
@@ -1239,8 +1292,9 @@ function makeIntegrityErrorResponse() {
 
 /* Returns the cached response only if it verifies; otherwise a verified network copy;
  * otherwise an error response. Unverified bytes are never returned. */
-function serveVerified(spec, cacheNames) {
-    return cacheNames.reduce(function(chain, cacheName) {
+function serveVerified(spec, cacheNames, allowWarmWrite) {
+    return caches.keys().then(function(existingNames) {
+    return cacheNames.filter(function(name) { return existingNames.indexOf(name) !== -1; }).reduce(function(chain, cacheName) {
         return chain.then(function(found) {
             if (found) return found;
             return matchExisting(cacheName, spec.url).then(function(cached) {
@@ -1253,7 +1307,57 @@ function serveVerified(spec, cacheNames) {
             });
         });
     }, Promise.resolve(null)).then(function(verified) {
-        return verified || fetchVerified(spec).catch(makeIntegrityErrorResponse);
+        if (verified) return verified;
+        if (allowWarmWrite && !cacheNames.includes(getWarmCacheName()) && !cacheClearInFlight) {
+            return fetchVerified(spec).catch(makeIntegrityErrorResponse);
+        }
+        if (allowWarmWrite && !cacheClearInFlight) {
+            return caches.keys().then(function(names) {
+                if (names.indexOf(getWarmCacheName()) === -1) return fetchVerified(spec);
+                return fetchVerifyAndCacheSingleFlight(spec.path, getWarmCacheName(), spec);
+            }).catch(makeIntegrityErrorResponse);
+        }
+        return fetchVerified(spec).catch(makeIntegrityErrorResponse);
+    });
+    });
+}
+
+function getVerifiedCached(spec, cacheNames) {
+    return (cacheNames || []).reduce(function(chain, cacheName) {
+        return chain.then(function(found) {
+            if (found) return found;
+            return matchExisting(cacheName, spec.url).then(function(cached) {
+                if (!cached) return null;
+                return verifyResponseIntegrity(spec, cached).then(function() { return cached; }, function() { return null; });
+            }).catch(function() { return null; });
+        });
+    }, Promise.resolve(null));
+}
+
+function precacheShell() {
+    return withCacheMutationLock(function() {
+    var scopeId = getScopeId();
+    var manifestUrl = validateStaticAssetPath(MANIFEST_REL_PATH, 'manifest');
+    var shellCacheName = getWarmCacheName(scopeId);
+    return fetchStrict(manifestUrl).then(function(res) {
+        return verifyManifestResponse(res, scopeId, getStampedManifestDigest(), getStampedBuildId() !== null).then(function(manifest) {
+            return caches.open(shellCacheName).then(function(cache) {
+                return cache.put(manifestUrl, manifest.response.clone()).then(function() {
+                    return Promise.all(SHELL_PRECACHE_PATHS.map(function(relPath) {
+                        var url = new URL(relPath, getScopeInfo().baseUrl).href;
+                        var spec = findCoreSpec(manifest, relPath);
+                        return fetchStrict(url).then(function(asset) {
+                            if (spec) return verifyResponseIntegrity(spec, asset).then(function() { return asset; });
+                            return asset.clone().arrayBuffer().then(function(buf) {
+                                if (!isCacheableResponse(asset) || buf.byteLength === 0) throw new Error('Invalid shell response: ' + relPath);
+                                return asset;
+                            });
+                        }).then(function(asset) { return cache.put(url, asset); });
+                    }));
+                });
+            });
+        });
+    });
     });
 }
 
@@ -1286,7 +1390,9 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
         return nextGenerationId(scopeId, prior.engine);
     }).then(function(nextId) {
         generationId = nextId;
-        return fetchStrict(manifestUrl);
+        return matchExisting(getWarmCacheName(scopeId), manifestUrl).then(function(cached) {
+            return cached || fetchStrict(manifestUrl);
+        });
     }).then(function(res) {
         return verifyManifestResponse(res, scopeId, manifestDigest, true);
     }).then(function(manifest) {
@@ -1296,7 +1402,10 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
 
         // Fetch and integrity-verify ALL required core assets strictly before mutating caches.
         return Promise.all(parsedManifest.coreSpecs.map(function(spec) {
-            return fetchVerified(spec).then(function(res) {
+            return getVerifiedCached(spec, [getWarmCacheName(scopeId)].concat(prior.engine)).then(function(cached) {
+                if (cached) return cached;
+                return fetchVerifyAndCacheSingleFlight(spec.path, getWarmCacheName(scopeId), spec, { priority: 'low', allowHttpCache: true });
+            }).then(function(res) {
                 return { url: spec.url, res: res };
             });
         }));
@@ -1310,19 +1419,9 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
         candidateCreated = true;
         return caches.open(candidateCacheName).then(function() {
             if (!basesetSpec) return null;
-            return matchExisting(basesetSpec.cacheName, basesetSpec.url).then(function(cached) {
-                if (!cached) return false;
-                return verifyResponseIntegrity(basesetSpec, cached).then(function() {
-                    return true;
-                }, function(err) {
-                    if (err && err.code === 'CRYPTO_UNAVAILABLE') {
-                        throw err;
-                    }
-                    return false;
-                });
-            }).then(function(alreadyValid) {
-                if (alreadyValid) return null;
-                return fetchVerified(basesetSpec).then(function(bRes) {
+            return getVerifiedCached(basesetSpec, [getWarmCacheName(scopeId), basesetSpec.cacheName]).then(function(cached) {
+                if (cached) return { cacheName: basesetSpec.cacheName, url: basesetSpec.url, res: cached };
+                return fetchVerifyAndCacheSingleFlight(basesetSpec.path, getWarmCacheName(scopeId), basesetSpec, { priority: 'low', allowHttpCache: true }).then(function(bRes) {
                     return { cacheName: basesetSpec.cacheName, url: basesetSpec.url, res: bRes };
                 });
             });
@@ -1382,6 +1481,26 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
     return commit.then(function() {
         lastResolvedBuildId = parsedManifest.buildId;
         lastPromotedEngineCacheName = candidateCacheName;
+        var warmName = getWarmCacheName(scopeId);
+        var staged = parsedManifest.coreSpecs.slice();
+        staged.push({ url: manifestUrl });
+        if (parsedManifest.baseset) staged.push({ url: parsedManifest.baseset.url });
+        return caches.keys().then(function(names) {
+            if (names.indexOf(warmName) === -1) return undefined;
+            return caches.open(warmName).then(function(cache) {
+                return Promise.all(staged.map(function(spec) { return cache.delete(spec.url); }));
+            });
+        }).catch(noop).then(function() {
+        return caches.keys().then(function(names) {
+            if (names.indexOf(warmName) === -1) return undefined;
+            return caches.open(warmName).then(function(cache) {
+                return cache.keys().then(function(entries) {
+                    if (entries.length === 0) return caches.delete(warmName);
+                    return undefined;
+                });
+            });
+        }).catch(noop);
+        }).then(function() {
         if (!cleanupSuperseded) return { ok: true };
         return cleanupSupersededCaches(scopeId, prior, {
             buildId: parsedManifest.buildId,
@@ -1393,6 +1512,7 @@ function buildAndPromoteCandidate(cleanupSuperseded) {
             return { ok: true };
         }, function(err) {
             return { ok: true, cleanupWarning: err && err.message ? err.message : String(err) };
+        });
         });
     });
 }
@@ -1479,7 +1599,13 @@ function getOfflineStatus() {
 }
 
 function clearManagedCaches() {
-    return withCacheMutationLock(deleteManagedCaches);
+    cacheClearInFlight = true;
+    return withCacheMutationLock(function() {
+        clearGeneration += 1;
+        return deleteManagedCaches();
+    }).finally(function() {
+        cacheClearInFlight = false;
+    });
 }
 
 function deleteManagedCaches() {
@@ -1537,6 +1663,7 @@ function resolveTrustedState() {
     return resolveActiveState().then(function(active) {
         if (active.complete && active.engineCacheName) {
             return {
+                complete: true,
                 coreSpecs: active.coreSpecs,
                 baseset: active.baseset,
                 optionalAssets: active.optionalAssets,
@@ -1546,7 +1673,10 @@ function resolveTrustedState() {
         }
         var scopeId = getScopeId();
         var digest = getStampedManifestDigest();
-        return fetchStrict(validateStaticAssetPath(MANIFEST_REL_PATH, 'manifest')).then(function(res) {
+        var manifestUrl = validateStaticAssetPath(MANIFEST_REL_PATH, 'manifest');
+        return matchExisting(getWarmCacheName(scopeId), manifestUrl).then(function(cached) {
+            return cached || fetchStrict(manifestUrl);
+        }).then(function(res) {
             return verifyManifestResponse(res, scopeId, digest, true);
         }).then(function(manifest) {
             return listScopeCaches(scopeId).then(function(current) {
@@ -1555,11 +1685,12 @@ function resolveTrustedState() {
                 return [];
             }).then(function(engineCacheNames) {
                 return {
+                    complete: false,
                     coreSpecs: manifest.coreSpecs,
                     baseset: manifest.baseset,
                     optionalAssets: manifest.optionalAssets,
                     response: manifest.response,
-                    engineCacheNames: engineCacheNames,
+                engineCacheNames: [getWarmCacheName(scopeId)].concat(engineCacheNames),
                 };
             });
         });
@@ -1581,39 +1712,95 @@ function handleOptionalOpenSfxFetch(assetUrl) {
             });
         }).then(function(verified) {
             if (verified) return verified;
-            return fetchStrict(spec.url).then(function(res) {
-                return verifyResponseIntegrity(spec, res).then(function() {
-                    return withCacheMutationLock(function() {
-                        return caches.open(warmCacheName).then(function(cache) {
-                            return cache.put(spec.url, res.clone());
-                        });
-                    }).catch(function() {
-                        return undefined;
-                    }).then(function() {
-                        return res;
-                    });
-                });
-            });
+            return fetchVerifyAndCacheSingleFlight(spec.path, warmCacheName, spec);
         });
     }).catch(function() {
         return makeIntegrityErrorResponse();
     });
 }
 
+function handleStampedOpenMsxFetch(assetUrl) {
+    var relPath = 'baseset/openmsx-0.4.2.tar';
+    var capturedGen = clearGeneration;
+    return resolveTrustedState().then(function(trusted) {
+        if (!trusted.complete && !trusted.baseset && !trusted.coreSpecs) return makeIntegrityErrorResponse();
+        var warmName = getWarmCacheName();
+        return matchExisting(warmName, assetUrl).then(function(cached) {
+            if (cached) return cached;
+            var existing = inFlightAssetLoads[relPath];
+            if (existing) return existing.then(function(item) { return new Response(item.buffer.slice(0), { status: 200, headers: item.headers }); });
+            var optional = trusted.optionalAssets && trusted.optionalAssets.openmsx;
+            var task = fetchStrict(assetUrl).then(function(res) { return res.arrayBuffer().then(function(buffer) {
+                var bytes = new Uint8Array(buffer);
+                if (!bytes.length || !isValidUstarTar(bytes)) throw new Error('Rejected invalid OpenMSX tar structure.');
+                var digestPromise = optional && optional.sha256 ? computeSha256HexStrict(buffer) : Promise.resolve(null);
+                return digestPromise.then(function(digest) {
+                    var expectedSize = optional && (optional.bytes || optional.sizeBytes);
+                    if (expectedSize && expectedSize !== bytes.byteLength) throw new Error('OpenMSX size mismatch.');
+                    if (optional && optional.sha256 && digest !== String(optional.sha256).toLowerCase()) throw new Error('OpenMSX SHA-256 mismatch.');
+                    var headers = { 'content-type': res.headers && res.headers.get('content-type') || 'application/octet-stream' };
+                    if (capturedGen === clearGeneration && !cacheClearInFlight) {
+                        return caches.open(warmName).then(function(cache) {
+                            if (capturedGen !== clearGeneration || cacheClearInFlight) return undefined;
+                            return cache.put(assetUrl, new Response(buffer.slice(0), { status: 200, headers: headers })).catch(function(err) {
+                                if (err && err.name === 'QuotaExceededError') return undefined;
+                                throw err;
+                            });
+                        }).then(function() { return { buffer: buffer, headers: headers }; });
+                    }
+                    return { buffer: buffer, headers: headers };
+                });
+            }); });
+            inFlightAssetLoads[relPath] = task;
+            return task.then(function(item) { return new Response(item.buffer.slice(0), { status: 200, headers: item.headers }); })
+                .finally(function() { if (inFlightAssetLoads[relPath] === task) delete inFlightAssetLoads[relPath]; });
+        });
+    }).catch(function() { return makeIntegrityErrorResponse(); });
+}
+
 /* Stamped builds: verified bytes or an integrity error, never an unchecked passthrough. */
-function handleStampedFetch(relPath, assetUrl) {
+function handleStampedFetch(relPath, assetUrl, waitUntil) {
+    function promote(trusted) {
+        var promotion = maybePromoteWarmToComplete(trusted);
+        if (typeof waitUntil === 'function') waitUntil(promotion);
+    }
     return resolveTrustedState().then(function(trusted) {
         if (relPath === MANIFEST_REL_PATH) return trusted.response;
         if (/^baseset\//.test(relPath)) {
             if (!trusted.baseset || trusted.baseset.url !== assetUrl) return makeIntegrityErrorResponse();
-            return serveVerified(trusted.baseset, [trusted.baseset.cacheName]);
+            return serveVerified(trusted.baseset, trusted.complete ? [trusted.baseset.cacheName] : [getWarmCacheName(), trusted.baseset.cacheName], !trusted.complete).then(function(response) {
+                promote(trusted);
+                return response;
+            });
         }
         var spec = findCoreSpec(trusted, relPath);
         if (!spec) return makeIntegrityErrorResponse();
-        return serveVerified(spec, trusted.engineCacheNames);
+        return serveVerified(spec, trusted.complete ? trusted.engineCacheNames : [getWarmCacheName()].concat(trusted.engineCacheNames), !trusted.complete).then(function(response) {
+            promote(trusted);
+            return response;
+        });
     }).catch(function() {
         return makeIntegrityErrorResponse();
     });
+}
+
+function maybePromoteWarmToComplete(manifest) {
+    if (manifest.complete === true) return Promise.resolve(false);
+    if (inFlightPromotion) return inFlightPromotion;
+    var capturedGen = clearGeneration;
+    var warmName = getWarmCacheName();
+    var specs = manifest.coreSpecs.slice();
+    if (manifest.baseset) specs.push(manifest.baseset);
+    inFlightPromotion = Promise.all(specs.map(function(spec) { return getVerifiedCached(spec, [warmName]); })).then(function(found) {
+        if (capturedGen !== clearGeneration) return false;
+        if (found.some(function(item) { return !item; })) return false;
+        // Promotion reuses every verified warm copy and commits its marker last.
+        return withCacheMutationLock(function() {
+            if (capturedGen !== clearGeneration) return false;
+            return buildAndPromoteCandidate(true).then(function() { return true; });
+        });
+    }).catch(noop).finally(function() { inFlightPromotion = null; });
+    return inFlightPromotion;
 }
 
 /* Unstamped development worker: verify against the cached generation if there is one. */
@@ -1642,7 +1829,10 @@ function sendReply(event, payload) {
 }
 
 self.addEventListener('install', function(event) {
-    event.waitUntil(cacheEngineAndBaseset(false));
+    event.waitUntil(precacheShell().then(function() {
+        if (typeof self.skipWaiting === 'function') return self.skipWaiting();
+        return undefined;
+    }));
 });
 
 self.addEventListener('activate', function(event) {
@@ -1698,7 +1888,9 @@ self.addEventListener('fetch', function(event) {
     var assetUrl = validateStaticAssetPath(relPath, 'any');
     if (/^music\/openmsx-0\.4\.2\/.+\.mp3$/i.test(relPath)) return;
     if (relPath === 'baseset/openmsx-0.4.2.tar') {
-        event.respondWith(assetUrl ? fetchStrict(assetUrl).catch(function() { return makeIntegrityErrorResponse(); }) : Promise.resolve(makeIntegrityErrorResponse()));
+        event.respondWith(assetUrl
+            ? (stamped ? handleStampedOpenMsxFetch(assetUrl) : fetchStrict(assetUrl).catch(function() { return makeIntegrityErrorResponse(); }))
+            : Promise.resolve(makeIntegrityErrorResponse()));
         return;
     }
     if (stamped && relPath === 'baseset/opensfx-1.0.3.tar') {
@@ -1710,7 +1902,7 @@ self.addEventListener('fetch', function(event) {
     if (stamped && /^baseset\/.*\.tar$/i.test(relPath)) {
         // Undeclared or oddly named archives are rejected, not passed through.
         event.respondWith(assetUrl
-            ? handleStampedFetch(relPath, assetUrl)
+            ? handleStampedFetch(relPath, assetUrl, event.waitUntil && event.waitUntil.bind(event))
             : Promise.resolve(makeIntegrityErrorResponse()));
         return;
     }
@@ -1718,7 +1910,7 @@ self.addEventListener('fetch', function(event) {
         return;
     }
     event.respondWith(stamped
-        ? handleStampedFetch(relPath, assetUrl)
+        ? handleStampedFetch(relPath, assetUrl, event.waitUntil && event.waitUntil.bind(event))
         : handleDevFetch(event.request, relPath, assetUrl));
 });
 
@@ -1746,7 +1938,16 @@ self.addEventListener('message', function(event) {
             replyStatusError(err);
         }
     } else if (data.type === 'WARM_CACHE') {
-        task = cacheEngineAndBaseset(true).then(function(result) {
+        task = (data.background === true
+            ? getOfflineStatus().then(function(status) {
+                if (status.ok && status.engineReady && status.basesetReady && status.missingCoreAssets.length === 0 &&
+                    (!getStampedBuildId() || status.buildId === getStampedBuildId())) return { status: status, skipped: true };
+                return cacheEngineAndBaseset(true).then(function(result) { return { result: result }; });
+            })
+            : cacheEngineAndBaseset(true).then(function(result) { return { result: result }; })
+        ).then(function(warmResult) {
+            if (warmResult.skipped) return warmResult.status;
+            var result = warmResult.result;
             return getOfflineStatus().then(function(status) {
                 if (result.cleanupWarning) status.cleanupWarning = result.cleanupWarning;
                 return status;
