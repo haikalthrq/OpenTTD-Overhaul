@@ -105,6 +105,8 @@ function loadWebShell({
     serviceWorkerImpl = undefined,
     onLine = true,
     protocol = 'https:',
+    hash = '',
+    pathname = '/builds/test/openttd.html',
     fetchImpl = undefined,
     setTimeoutImpl = undefined,
 } = {}) {
@@ -129,6 +131,12 @@ function loadWebShell({
         ['button', 'btn-bookmarks'],
         ['button', 'btn-sound'],
         ['button', 'btn-fullscreen'],
+        ['button', 'btn-music'],
+        ['dialog', 'lobby-overlay-dialog'],
+        ['iframe', 'lobby-overlay-frame'],
+        ['button', 'btn-close-lobby-overlay'],
+        ['a', 'lobby-return-link'],
+        ['a', 'btn-room-back-lobby'],
         ['div', 'sr-status'],
         ['dialog', 'saves-dialog'],
         ['div', 'dialog-sr-status'],
@@ -213,6 +221,7 @@ function loadWebShell({
     elements.get('btn-sound').setAttribute('aria-pressed', 'false');
     elements.get('btn-fullscreen').textContent = 'Fullscreen';
     elements.get('btn-fullscreen').setAttribute('aria-pressed', 'false');
+    elements.get('lobby-overlay-frame').contentWindow = {};
 
     const joinBody = new MockElement('div');
     joinBody.scrollHeight = 0; joinBody.clientHeight = 0; joinBody.scrollTop = 0;
@@ -306,15 +315,21 @@ function loadWebShell({
         dispatchEvent(event) { for (const fn of windowListeners.get(event.type) || []) fn(event); },
         MessageChannel: MockMessageChannel,
         Blob,
-        URL: {
+        URL: Object.assign(URL, {
             createObjectURL: (blob) => {
                 const url = `blob:mock-${createdDownloads.length}-${blob.size}`;
                 return url;
             },
             revokeObjectURL: (url) => revokedUrls.push(url),
-        },
+        }),
         location: {
             protocol,
+            origin: `${protocol}//localhost`,
+            pathname,
+            hash,
+            search: '',
+            assigned: [],
+            assign(url) { this.assigned.push(url); },
             reload: () => {
                 if (onReload) onReload();
             },
@@ -693,6 +708,49 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.match(CMAKE_SOURCE, /os\/emscripten\/web_shell\.js/);
         assert.match(CMAKE_SOURCE, /add_custom_target\(openttd_web_shell/);
         assert.match(CMAKE_SOURCE, /add_dependencies\(openttd openttd_web_shell\)/);
+    });
+
+    test('exposes the music button and secure lobby overlay messaging', () => {
+        assert.match(SHELL_HTML_SOURCE, /<button id="btn-music"/);
+        assert.match(SHELL_HTML_SOURCE, /<dialog id="lobby-overlay-dialog"[\s\S]*?<iframe id="lobby-overlay-frame"[^>]*loading="lazy"/);
+
+        let reloadCount = 0;
+        const env = loadWebShell({ onReload: () => { reloadCount += 1; } });
+        const lobby = env.window.openttdLobby;
+        assert.ok(lobby);
+        assert.equal(lobby.open(), true);
+        assert.equal(env.get('lobby-overlay-frame').src, '/lobby?embed=1');
+        assert.equal(lobby.isOpen(), true);
+        lobby.close();
+        assert.equal(lobby.isOpen(), false);
+
+        const frame = env.get('lobby-overlay-frame');
+        const send = (origin, data) => env.dispatchWindow('message', { origin, source: frame.contentWindow, data });
+        send('https://foreign.example', { type: 'openttd:close-lobby' });
+        assert.equal(lobby.isOpen(), false);
+        lobby.open();
+        send('https://foreign.example', { type: 'openttd:join-room', url: '/builds/room-a' });
+        send('https://localhost', { type: 'openttd:join-room', url: '/lobby/admin' });
+        send('https://localhost', { type: 'openttd:join-room', url: '//foreign.example/builds/room-a' });
+        assert.deepEqual(env.window.location.assigned, []);
+        send('https://localhost', { type: 'openttd:close-lobby' });
+        assert.equal(lobby.isOpen(), false);
+        lobby.open();
+        send('https://localhost', { type: 'openttd:join-room', url: '/builds/test/openttd.html#room=room_a' });
+        assert.deepEqual(env.window.location.assigned, ['https://localhost/builds/test/openttd.html#room=room_a']);
+        assert.equal(reloadCount, 1);
+        for (const url of [
+            '/builds/room-a',
+            '/builds/test/openttd.html',
+            '/builds/test/openttd.html#room=bad.room',
+            '/builds/test/openttd.html?x=1#room=room_a',
+            '/builds/../test/openttd.html#room=room_a',
+        ]) send('https://localhost', { type: 'openttd:join-room', url });
+        assert.equal(env.window.location.assigned.length, 1);
+
+        const inviteEnv = loadWebShell({ hash: '#invite=abc123' });
+        assert.equal(inviteEnv.window.openttdLobby.isOpen(), true);
+        assert.equal(inviteEnv.get('lobby-overlay-frame').src, '/lobby?embed=1#invite=abc123');
     });
 
     test('follows native modal dialog and Modern Web accessibility/CSS requirements', () => {

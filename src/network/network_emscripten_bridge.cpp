@@ -25,6 +25,9 @@
 #include "../sound/sdl_s.h"
 #include "../sound_func.h"
 #include "../base_media_sounds.h"
+#include "../base_media_music.h"
+#include "../music/music_driver.hpp"
+#include "../settings_gui.h"
 #include "../base_media_func.h"
 #include "../window_func.h"
 #include "../window_gui.h"
@@ -37,6 +40,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdint>
+#include <emscripten.h>
 #include <string>
 #include <string_view>
 
@@ -180,6 +184,7 @@ std::string g_network_status_json;
 std::string g_content_download_json;
 std::string g_content_status_json;
 std::string g_audio_status_json;
+static std::string g_music_status_json;
 static std::string g_world_view_json;
 static std::string g_company_reserve_json;
 
@@ -299,6 +304,67 @@ int CDECL em_openttd_activate_opensfx()
 		}
 	}
 	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *CDECL em_openttd_get_music_status_json()
+{
+	MusicDriver *driver = MusicDriver::GetInstance();
+	const MusicSet *used_set = BaseMusic::GetUsedSet();
+	bool openmsx_available = false;
+	for (int i = 0; i < BaseMusic::GetNumSets(); i++) {
+		const MusicSet *set = BaseMusic::GetSet(i);
+		if (set != nullptr && set->name == "OpenMSX") {
+			openmsx_available = true;
+			break;
+		}
+	}
+
+	std::string music_set = used_set != nullptr ? used_set->name : "";
+	std::string music_set_short;
+	if (used_set != nullptr) {
+		uint32_t shortname = std::byteswap(used_set->shortname);
+		bool printable = true;
+		for (int shift = 24; shift >= 0; shift -= 8) {
+			char c = static_cast<char>((shortname >> shift) & 0xFF);
+			if (c < 0x20 || c > 0x7E) printable = false;
+			music_set_short.push_back(c);
+		}
+		if (!printable) music_set_short = fmt::format("{:08X}", shortname);
+	}
+
+	g_music_status_json = json{
+		{"driver", driver != nullptr ? driver->GetName() : std::string_view("none")},
+		{"music_set", music_set},
+		{"music_set_short", music_set_short},
+		{"is_no_music", used_set == nullptr || used_set->name == "NoMusic"},
+		{"openmsx_available", openmsx_available},
+		{"volume", _settings_client.music.music_vol},
+		{"playing", driver != nullptr && driver->IsSongPlaying()},
+	}.dump(-1, ' ', false, json::error_handler_t::replace);
+	return g_music_status_json.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_activate_openmsx()
+{
+	BaseMusic::FindSets();
+	for (int i = 0; i < BaseMusic::GetNumSets(); i++) {
+		const MusicSet *set = BaseMusic::GetSet(i);
+		if (set != nullptr && set->name == "OpenMSX") {
+			const MusicSet *used_set = BaseMusic::GetUsedSet();
+			if (used_set == nullptr || used_set->name == "NoMusic" || used_set->name == "OpenMSX") ChangeMusicSet(i);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int CDECL em_openttd_set_music_volume(int vol)
+{
+	int clamped = std::clamp(vol, 0, 127);
+	_settings_client.music.music_vol = static_cast<uint8_t>(clamped);
+	MusicDriver *driver = MusicDriver::GetInstance();
+	if (driver != nullptr) driver->SetVolume(static_cast<uint8_t>(clamped));
+	return 1;
 }
 
 int CDECL em_openttd_set_audio_paused(int paused)

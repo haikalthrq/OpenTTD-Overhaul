@@ -322,6 +322,7 @@ function loadPreJs({
     fetchImpl = undefined,
     memFs = null,
     bridgeExports = {},
+    documentBaseUri = undefined,
 } = {}) {
     const logs = { log: [], warn: [], error: [] };
     const addedServers = [];
@@ -414,6 +415,7 @@ function loadPreJs({
         SOCKFS,
         UTF8ToString: () => '',
         document: {
+            ...(documentBaseUri ? { baseURI: documentBaseUri } : {}),
             addEventListener() {},
             removeEventListener() {},
         },
@@ -443,6 +445,11 @@ function loadPreJs({
         URL,
         URLSearchParams,
         TextDecoder,
+        Audio: class {
+            constructor() { this.paused = true; this.ended = false; this.src = ''; this.volume = 1; this.currentTime = 0; }
+            play() { this.paused = false; return Promise.reject(new Error('autoplay blocked')); }
+            pause() { this.paused = true; }
+        },
         setTimeout: setTimeoutImpl || setTimeout,
         clearTimeout: clearTimeoutImpl || clearTimeout,
         open() {},
@@ -457,7 +464,7 @@ function loadPreJs({
     if (fetchImpl !== undefined) {
         sandbox.fetch = async (url, opts) => {
             const res = await fetchImpl(url, opts);
-            if (res && res.url === undefined) res.url = new URL(url, sandbox.location.href).href;
+            if (res && res.url === undefined) res.url = new URL(url, sandbox.document.baseURI || sandbox.location.href).href;
             return res;
         };
     }
@@ -2105,6 +2112,7 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
         const env = loadPreJs({
             memFs,
             cryptoImpl: webcrypto,
+            documentBaseUri: 'http://localhost/builds/test-build/',
             onSyncFsStatus: (st) => statuses.push({ ...st }),
             fetchImpl: async (url) => {
                 fetchedUrls.push(url);
@@ -3399,5 +3407,60 @@ describe('os/emscripten/pre.js OpenSFX browser audio controls (Phase F1)', () =>
         assert.equal(fetchCount, 1);
         assert.deepEqual(unlinked, ['/baseset/opensfx-1.0.3.tar']);
         assert.deepEqual(Array.from(memFs.files.get('/baseset/opensfx-1.0.3.tar').bytes), Array.from(opensfxBytes));
+    });
+
+    test('enables verified OpenMSX, rejects unsafe tar entries, and handles music controls after autoplay rejection', async () => {
+        const trackBytes = new TextEncoder().encode('audio-track');
+        const trackSha = createHash('sha256').update(trackBytes).digest('hex');
+        const archive = makeUstarTarBytes([{ name: 'openmsx-0.4.2/music/openmsx-0.4.2/tttheme2.mid', bytes: 'midi' }]);
+        const archiveSha = createHash('sha256').update(archive).digest('hex');
+        const manifestEntry = {
+            id: 'openmsx-0.4.2', path: 'baseset/openmsx-0.4.2.tar', bytes: archive.length, sha256: archiveSha,
+            tracks: { 'openmsx-0.4.2/tttheme2.mid': { path: 'music/openmsx-0.4.2/tttheme2.mp3', bytes: trackBytes.length, sha256: trackSha } },
+        };
+        const calls = [];
+        const env = loadPreJs({
+            memFs: createMockMemFs(), cryptoImpl: webcrypto,
+            fetchImpl: async (url) => {
+                calls.push(url);
+                return {
+                    ok: true,
+                    status: 200,
+                    redirected: false,
+                    url,
+                    headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? 'application/x-tar' : null; } },
+                    arrayBuffer: async () => archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength),
+                };
+            },
+            bridgeExports: { em_openttd_activate_openmsx: () => 1 },
+        });
+        const enabled = await env.window.openttdMusic.enableOpenMSX({ manifest: { optional_assets: { openmsx: manifestEntry } } });
+        assert.equal(enabled.ok, true, enabled.message);
+        assert.equal(enabled.trackCount, 1);
+        assert.equal(calls[0], './baseset/openmsx-0.4.2.tar');
+        assert.equal(env.memFs.files.has('/baseset/openmsx-0.4.2/music/openmsx-0.4.2/tttheme2.mid'), true);
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/tttheme2.mid', 'OpenTTD Theme'), true);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(env.window.openttdMusic.getStatus().autoplayPending, true);
+        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+        assert.equal(env.window.openttdMusic.setVolume(32), 32);
+        assert.equal(env.window.openttdMusic.setEnabled(false), false);
+        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+        env.window.openttdMusic.stopSong();
+        assert.equal(env.window.openttdMusic.isSongPlaying(), false);
+        assert.equal(env.window.openttdMusic.playSong('openmsx-0.4.2/not-staged.mid', 'Missing Track'), true);
+        assert.equal(env.window.openttdMusic.isSongPlaying(), true);
+
+        for (const badEntry of [
+            { name: 'openmsx-0.4.2/../escape', bytes: 'bad' },
+            { name: 'openmsx-0.4.2/link', bytes: '', typeFlag: 50 },
+        ]) {
+            const badArchive = makeUstarTarBytes([badEntry]);
+            const badEnv = loadPreJs({ cryptoImpl: webcrypto, fetchImpl: async () => ({ ok: true, status: 200, redirected: false, url: 'http://localhost/baseset/openmsx-0.4.2.tar', headers: { get: () => 'application/x-tar' }, arrayBuffer: async () => badArchive.buffer.slice(badArchive.byteOffset, badArchive.byteOffset + badArchive.byteLength) }) });
+            const badManifest = { ...manifestEntry, bytes: badArchive.length, sha256: createHash('sha256').update(badArchive).digest('hex') };
+            const result = await badEnv.window.openttdMusic.enableOpenMSX({ manifest: { optional_assets: { openmsx: badManifest } } });
+            assert.equal(result.ok, false);
+            assert.match(result.message, /Unsafe OpenMSX archive path|Unsupported OpenMSX archive entry type/);
+        }
     });
 });

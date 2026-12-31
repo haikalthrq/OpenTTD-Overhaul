@@ -155,7 +155,37 @@ the optional --opensfx input is supplied and is fetched into the service
 worker's warm cache only when the player enables sound.
 
 ----------------------------------------------------------------------
-9. Emscripten RMB viewport scrolling reference
+9. OpenMSX 0.4.2 — GPL-2.0-only music
+----------------------------------------------------------------------
+
+OpenMSX 0.4.2 contains 31 original OpenTTD MIDI compositions.
+Upstream release: https://www.openttd.org/downloads/openmsx-releases/0.4.2
+Source repository: https://github.com/OpenTTD/OpenMSX
+Optional staged archive: baseset/openmsx-0.4.2.tar
+SHA-256: d8c8062d1c1cc7df2a89e7ce3bdaceab58d966a86142b09c788aa38940223191
+License: GNU General Public License, version 2 (GPL-2.0-only).
+The staged on-demand audio files at music/openmsx-0.4.2/*.mp3 are GPL-2.0-only
+derivative renderings of the OpenMSX 0.4.2 MIDI compositions.
+
+----------------------------------------------------------------------
+10. FluidR3 GM SoundFont and FluidSynth — build-time rendering
+----------------------------------------------------------------------
+
+FluidR3 GM SoundFont (fluid-soundfont-gm)
+Author: Frank Wen
+Package: official Debian fluid-soundfont-gm package
+License: MIT.
+See the package's included MIT license notice for the SoundFont attribution
+and license terms.
+
+The SoundFont is used solely at build/staging time with FluidSynth to
+pre-render OpenMSX 0.4.2 MIDI compositions into on-demand browser MP3 tracks
+at music/openmsx-0.4.2/*.mp3 for cross-browser playback, including Safari/iOS
+WebKit. Neither the SoundFont nor FluidSynth is bundled. FluidSynth is
+licensed LGPL-2.1-or-later.
+
+----------------------------------------------------------------------
+11. Emscripten RMB viewport scrolling reference
 ----------------------------------------------------------------------
 
 Credit: embeddedt/OpenTTD-modded, commit 883e4ea32, for the Emscripten

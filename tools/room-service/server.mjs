@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
+import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -30,6 +31,8 @@ export const MIME_TYPES = Object.freeze({
     '.ico': 'image/x-icon',
     '.txt': 'text/plain; charset=utf-8',
     '.tar': 'application/x-tar',
+    '.mp3': 'audio/mpeg',
+    '.ogg': 'audio/ogg',
     '.data': 'application/octet-stream',
 });
 
@@ -127,6 +130,7 @@ function sendText(res, statusCode, statusText, body = `${statusCode} ${statusTex
         'Content-Type': 'text/plain; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'SAMEORIGIN',
         'Cache-Control': 'no-store',
         ...headers,
     });
@@ -169,6 +173,21 @@ function acceptedEncoding(header, encoding) {
 async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', compressionCache = null, compress = false } = {}) {
     const extension = path.extname(filePath).toLowerCase();
     const stat = fs.statSync(filePath);
+    const isAudio = extension === '.mp3' || extension === '.ogg';
+    const range = isAudio && String(req.method).toUpperCase() === 'GET' && typeof req.headers.range === 'string' ? /^bytes=(\d*)-(\d*)$/.exec(req.headers.range.trim()) : null;
+    const validRange = range && (range[1] !== '' || range[2] !== '') ? range : null;
+    if (validRange) {
+        const start = validRange[1] === '' ? Math.max(0, stat.size - Number(validRange[2])) : Number(validRange[1]);
+        const end = validRange[1] === '' ? stat.size - 1 : Math.min(stat.size - 1, validRange[2] === '' ? stat.size - 1 : Number(validRange[2]));
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= stat.size || end < start) {
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, 'Accept-Ranges': 'bytes', 'X-Frame-Options': 'SAMEORIGIN' });
+            res.end();
+            return;
+        }
+        res.writeHead(206, { 'Content-Type': MIME_TYPES[extension], 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'no-referrer', 'Cache-Control': cacheControl });
+        pipeline(fs.createReadStream(filePath, { start, end }), res, () => {});
+        return;
+    }
     const compressible = compress && COMPRESSIBLE_EXTENSIONS.has(extension);
     const encoding = compressible
         ? acceptedEncoding(req.headers['accept-encoding'], 'br') ? 'br'
@@ -204,9 +223,11 @@ async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', 
         'Content-Type': MIME_TYPES[extension] ?? 'application/octet-stream',
         'Content-Length': body ? body.length : stat.size,
         'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': cacheControl,
     };
+    if (isAudio) headers['Accept-Ranges'] = 'bytes';
     if (compressible) headers.Vary = 'Accept-Encoding';
     if (encoding) headers['Content-Encoding'] = encoding;
     res.writeHead(200, headers);
@@ -219,11 +240,7 @@ async function serveStaticFile(req, res, filePath, { cacheControl = 'no-cache', 
         return;
     }
     const stream = fs.createReadStream(filePath);
-    stream.on('error', () => {
-        if (!res.headersSent) sendText(res, 404, 'Not Found');
-        else res.destroy();
-    });
-    stream.pipe(res);
+    pipeline(stream, res, () => {});
 }
 
 function rawRequestPath(req) {
@@ -507,17 +524,36 @@ export function createUnifiedPlatformServer(options = {}) {
         }
 
         const lobbyFiles = new Map([
-            ['/', 'index.html'],
+            ['/lobby', 'index.html'],
+            ['/lobby/', 'index.html'],
             ['/index.html', 'index.html'],
             ['/lobby.css', 'lobby.css'],
             ['/lobby.js', 'lobby.js'],
         ]);
-        if (lobbyFiles.has(pathname)) {
+        if (pathname === '/') {
+            if (!['GET', 'HEAD'].includes(String(req.method).toUpperCase())) { sendText(res, 405, 'Method Not Allowed', undefined, { Allow: 'GET, HEAD' }); return; }
+            const buildRoot = defaultBuildId && Object.hasOwn(buildsMap, defaultBuildId) ? buildsMap[defaultBuildId] : null;
+            const title = typeof buildRoot === 'string' ? tryRealFile(buildRoot, 'openttd.html') : null;
+            if (title) {
+                try {
+                    let html = await fs.promises.readFile(title.file, 'utf8');
+                    if (!/<base\s/i.test(html)) html = html.replace(/<head\b[^>]*>/i, (head) => `${head}<base href="/builds/${encodeURIComponent(defaultBuildId)}/">`);
+                    const body = String(req.method).toUpperCase() === 'HEAD' ? undefined : html;
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html), 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'no-referrer' });
+                    res.end(body);
+                    return;
+                } catch {
+                    sendText(res, 500, 'Internal Server Error');
+                    return;
+                }
+            }
+        }
+        if (pathname === '/' || lobbyFiles.has(pathname)) {
             if (!['GET', 'HEAD'].includes(String(req.method).toUpperCase())) {
                 sendText(res, 405, 'Method Not Allowed', undefined, { Allow: 'GET, HEAD' });
                 return;
             }
-            const file = tryRealFile(lobbyDir, lobbyFiles.get(pathname));
+            const file = tryRealFile(lobbyDir, lobbyFiles.get(pathname) || 'index.html');
             if (!file) {
                 sendText(res, 404, 'Not Found');
                 return;

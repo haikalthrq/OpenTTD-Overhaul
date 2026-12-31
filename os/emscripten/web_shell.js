@@ -113,10 +113,12 @@
         return document.getElementById(id);
     }
 
+    function resolveBaseUrl() { return (typeof document !== 'undefined' && document && document.baseURI) ? document.baseURI : (typeof location !== 'undefined' && location && typeof location.href === 'string' ? location.href : 'http://localhost/'); }
+
     function getBuildManifest() {
         if (!buildManifestPromise) {
             buildManifestPromise = typeof fetch === 'function'
-                ? fetch('./build-manifest.json', { credentials: 'same-origin' }).then(function(res) {
+                ? fetch(new URL('./build-manifest.json', resolveBaseUrl()).href, { credentials: 'same-origin' }).then(function(res) {
                     if (!res || res.status !== 200 || typeof res.json !== 'function') throw new Error('Build manifest is unavailable.');
                     return res.json();
                 })
@@ -2109,7 +2111,8 @@
             });
         }
         try {
-            Promise.resolve(navigator.serviceWorker.register('./sw.js', { scope: './' })).then(function(reg) {
+            var base = new URL(resolveBaseUrl());
+            Promise.resolve(navigator.serviceWorker.register(new URL('./sw.js', base).href, { scope: new URL('./', base).pathname })).then(function(reg) {
                 swRegistration = reg || null;
                 if (reg && reg.active) {
                     refreshOfflineStatus();
@@ -2504,6 +2507,34 @@
         }
     }
 
+    var openmsxActivationStarted = false;
+    function activateOpenMSX() {
+        if (openmsxActivationStarted) return;
+        var button = getEl('btn-music');
+        var api = typeof window !== 'undefined' && window ? window.openttdMusic : null;
+        if (!api || typeof api.enableOpenMSX !== 'function') return;
+        openmsxActivationStarted = true;
+        getBuildManifest().then(function(manifest) {
+                return api.enableOpenMSX({ manifest: manifest });
+            }).then(function(result) {
+                if (result && result.ok) {
+                    var currentApi = typeof window !== 'undefined' && window ? window.openttdMusic : null;
+                    var on = Boolean(currentApi && typeof currentApi.getStatus === 'function' && currentApi.getStatus().enabled);
+                    if (button) {
+                        button.textContent = on ? 'Music: On' : 'Music: Off';
+                        button.setAttribute('aria-pressed', on ? 'true' : 'false');
+                    }
+                    return;
+                }
+                openmsxActivationStarted = false;
+                if (button) { button.textContent = 'Music: Off'; button.setAttribute('aria-pressed', 'false'); }
+            }).catch(function(err) {
+                if (button) { button.title = err && err.message || 'OpenMSX is unavailable.'; button.textContent = 'Music: Off'; button.setAttribute('aria-pressed', 'false'); }
+                openmsxActivationStarted = false;
+            });
+        if (button) button.textContent = 'Music: Loading…';
+    }
+
     function installModuleHooks() {
         if (typeof Module === 'undefined' || !Module) return;
 
@@ -2540,6 +2571,7 @@
         Module.onRuntimeInitialized = function() {
             if (prevRuntimeHook) prevRuntimeHook.apply(this, arguments);
             reflectAudioPreference();
+            activateOpenMSX();
             syncCanvasCursorState(false);
         };
     }
@@ -3060,8 +3092,45 @@
         });
     }
 
+    function bindLobbyOverlay() {
+        var dialog = getEl('lobby-overlay-dialog'), frame = getEl('lobby-overlay-frame');
+        function close() { if (dialog && dialog.open && typeof dialog.close === 'function') dialog.close(); var canvas = getEl('canvas'); if (canvas && canvas.focus) canvas.focus(); }
+        function open(options) { options = options || {}; if (!dialog || !frame) return false; var src = '/lobby?embed=1'; if (options.invite) src += '#invite=' + encodeURIComponent(options.invite); frame.src = src; if (dialog.showModal) dialog.showModal(); else dialog.open = true; return true; }
+        window.openttdLobby = { open: open, close: close, isOpen: function() { return Boolean(dialog && dialog.open); } };
+        var back = [getEl('lobby-return-link'), getEl('btn-room-back-lobby')]; back.forEach(function(link) { if (link && link.addEventListener) link.addEventListener('click', function(e) { if (e && e.preventDefault) e.preventDefault(); open(); }); });
+        var closeButton = getEl('btn-close-lobby-overlay'); if (closeButton && closeButton.addEventListener) closeButton.addEventListener('click', close);
+        if (typeof window.addEventListener === 'function') window.addEventListener('message', function(event) {
+            if (!frame || event.origin !== location.origin || event.source !== frame.contentWindow || !event.data || typeof event.data !== 'object') return;
+            if (event.data.type === 'openttd:close-lobby') close();
+            if (event.data.type === 'openttd:join-room' && typeof event.data.url === 'string' && /^\/builds\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/openttd\.html#room=[A-Za-z0-9_-]{4,64}$/.test(event.data.url)) {
+                var target = new URL(event.data.url, location.origin);
+                if (target.pathname === location.pathname && target.search === location.search) { location.assign(target.href); location.reload(); }
+                else location.assign(target.href);
+            }
+        });
+        var loc = typeof location !== 'undefined' ? location : null;
+        if (loc && !parseRoomLaunchHash(loc.hash)) { var invite = ''; var hm = /(?:^#|&)invite=([^&]*)/.exec(String(loc.hash || '')); try { if (hm) invite = decodeURIComponent(hm[1]); } catch (_e) {} if (!invite && loc.search && typeof URLSearchParams === 'function') invite = new URLSearchParams(loc.search).get('invite') || ''; if (invite) open({ invite: invite }); }
+    }
+    function bindMusicButton() {
+        var button = getEl('btn-music'); if (!button) return;
+        var savedMusicEnabled = function() { try { return typeof localStorage === 'undefined' || localStorage.getItem('openttd.music.enabled') !== '0'; } catch (_e) { return true; } };
+        var update = function() { var api = typeof window !== 'undefined' && window ? window.openttdMusic : null; var on = api && typeof api.getStatus === 'function' ? Boolean(api.getStatus().enabled) : savedMusicEnabled(); button.textContent = on ? 'Music: On' : 'Music: Off'; button.setAttribute('aria-pressed', on ? 'true' : 'false'); };
+        button.addEventListener('click', function() {
+            var api = typeof window !== 'undefined' && window ? window.openttdMusic : null;
+            if (api && typeof api.setEnabled === 'function') {
+                var isCurrentlyOn = Boolean(api.getStatus && api.getStatus().enabled);
+                api.setEnabled(!isCurrentlyOn);
+            }
+            if (!openmsxActivationStarted) activateOpenMSX();
+            update();
+        });
+        update();
+    }
+
     function init() {
         bindCorrespondingSource();
+        bindLobbyOverlay();
+        bindMusicButton();
         installModuleHooks();
         bindEvents();
         registerServiceWorker();
@@ -3069,7 +3138,7 @@
         var currentLocation = typeof location !== 'undefined' && location ? location : null;
         var launchRoomId = currentLocation ? parseRoomLaunchHash(currentLocation.hash) : null;
         var lobbyLink = getEl('lobby-return-link');
-        if (lobbyLink && currentLocation && (String(currentLocation.pathname || '').indexOf('/builds/') === 0 || launchRoomId)) {
+        if (lobbyLink && currentLocation && (String(currentLocation.pathname || '') === '/' || String(currentLocation.pathname || '').indexOf('/builds/') === 0 || launchRoomId)) {
             lobbyLink.hidden = false;
             lobbyLink.textContent = 'Servers';
         }

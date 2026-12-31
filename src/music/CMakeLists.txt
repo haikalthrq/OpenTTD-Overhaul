@@ -28,7 +28,13 @@ if(NOT OPTION_DEDICATED)
     add_files(
         extmidi.cpp
         extmidi.h
-        CONDITION UNIX
+        CONDITION UNIX AND NOT EMSCRIPTEN
+    )
+
+    add_files(
+        emscripten_m.cpp
+        emscripten_m.h
+        CONDITION EMSCRIPTEN
     )
 
     add_files(

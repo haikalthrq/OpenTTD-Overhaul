@@ -280,7 +280,7 @@ async function main() {
                 }).catch(() => {});
             } catch {}
         });
-        await pageA.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+        await pageA.goto(`${baseUrl}/lobby`, { waitUntil: 'domcontentloaded' });
         await pageA.locator('#btn-solo-offline').waitFor({ state: 'visible' });
 
         let publicRoomId = null;
@@ -407,7 +407,7 @@ async function main() {
             pageB = await contextB.newPage();
             pageB.setDefaultTimeout(20000);
             observePage(pageB);
-            await pageB.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+            await pageB.goto(`${baseUrl}/lobby`, { waitUntil: 'domcontentloaded' });
             await pageB.locator('#player-name-input').fill('Engineer Beta');
             await pageB.locator('#btn-save-session').click();
             await pageB.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('Engineer Beta'));

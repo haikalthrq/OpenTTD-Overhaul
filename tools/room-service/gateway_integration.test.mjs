@@ -13,9 +13,11 @@ import { createTicketTargetResolver, createUnifiedPlatformServer } from './serve
 import { decodeServerGameInfoPacket } from './game_query.mjs';
 
 const binaryPath = '/mnt/openttd-build/build-server/openttd';
-const expectedRevision = fs.existsSync(binaryPath)
-    ? (/OpenTTD\s+(\S+)/.exec(execFileSync(binaryPath, ['-h'], { encoding: 'utf8' }))?.[1] ?? 'jgrpp-0.74.0-15-g842467569')
-    : 'jgrpp-0.74.0-15-g842467569';
+let expectedRevision = 'jgrpp-0.74.0-15-g842467569';
+if (fs.existsSync(binaryPath)) {
+    try { expectedRevision = /OpenTTD\s+(\S+)/.exec(execFileSync(binaryPath, ['-h'], { encoding: 'utf8' }))?.[1] ?? expectedRevision; }
+    catch (error) { if (error?.code !== 'EPERM') throw error; }
+}
 
 function makeFixture({ status = 'ready', target = { host: '127.0.0.1', port: 3979, spectatorPort: 3980 } } = {}) {
     const store = createRoomStore();
@@ -477,6 +479,28 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
             throw error;
         }
         const baseUrl = `http://127.0.0.1:${address.port}`;
+        const titleResponse = await fetch(`${baseUrl}/`);
+        assert.equal(titleResponse.status, 200);
+        assert.equal(titleResponse.headers.get('x-frame-options'), 'SAMEORIGIN');
+        assert.match(await titleResponse.text(), /<base href="\/builds\/phase-d-clean\/">/);
+        const lobbyResponse = await fetch(`${baseUrl}/lobby`);
+        assert.equal(lobbyResponse.status, 200);
+        assert.match(await lobbyResponse.text(), /Multiplayer — OpenTTD Overhaul/);
+        const musicFile = path.join(stagedWeb, 'music/openmsx-0.4.2/theme.mp3');
+        if (fs.existsSync(musicFile)) {
+            const audioResponse = await fetch(`${baseUrl}/builds/phase-d-clean/music/openmsx-0.4.2/theme.mp3`, { headers: { Range: 'bytes=0-3' } });
+            assert.equal(audioResponse.status, 206);
+            assert.equal(audioResponse.headers.get('content-type'), 'audio/mpeg');
+            assert.equal(audioResponse.headers.get('accept-ranges'), 'bytes');
+            assert.equal(audioResponse.headers.get('content-range'), `bytes 0-3/${fs.statSync(musicFile).size}`);
+            assert.equal((await audioResponse.arrayBuffer()).byteLength, 4);
+            const emptyRangeResponse = await fetch(`${baseUrl}/builds/phase-d-clean/music/openmsx-0.4.2/theme.mp3`, { headers: { Range: 'bytes=-' } });
+            assert.equal(emptyRangeResponse.status, 200);
+            const headRangeResponse = await fetch(`${baseUrl}/builds/phase-d-clean/music/openmsx-0.4.2/theme.mp3`, { method: 'HEAD', headers: { Range: 'bytes=0-3' } });
+            assert.equal(headRangeResponse.status, 200);
+            assert.equal(headRangeResponse.headers.get('accept-ranges'), 'bytes');
+            assert.equal(Number(headRangeResponse.headers.get('content-length')), fs.statSync(musicFile).size);
+        }
         const configResponse = await fetch(`${baseUrl}/api/config`);
         assert.equal(configResponse.status, 200);
         assert.deepEqual(await configResponse.json(), {

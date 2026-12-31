@@ -35,6 +35,10 @@
 #include "vehicle_base.h"
 #include <regex>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #include "widgets/intro_widget.h"
 
 #include "table/strings.h"
@@ -340,13 +344,24 @@ struct SelectGameWindow : public Window {
 				StartScenarioEditor();
 				break;
 
-			case WID_SGI_PLAY_NETWORK:
+			case WID_SGI_PLAY_NETWORK: {
+#ifdef __EMSCRIPTEN__
+				int handled = EM_ASM_INT({
+					if (typeof window !== 'undefined' && window.openttdLobby && typeof window.openttdLobby.open === 'function') {
+						window.openttdLobby.open();
+						return 1;
+					}
+					return 0;
+				});
+				if (handled != 0) break;
+#endif
 				if (!_network_available) {
 					ShowErrorMessage(GetEncodedString(STR_NETWORK_ERROR_NOTAVAILABLE), {}, WarningLevel::Error);
 				} else {
 					ShowNetworkGameWindow();
 				}
 				break;
+			}
 
 			case WID_SGI_OPTIONS:         ShowGameOptions(); break;
 			case WID_SGI_HIGHSCORE:       ShowHighscoreTable(); break;

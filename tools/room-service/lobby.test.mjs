@@ -28,7 +28,7 @@ test('parseInviteHash rejects malformed, traversing, or empty invite values', ()
 
 test('invite share URL keeps the invite in the hash fragment', () => {
   const url = buildInviteShareUrl('https://lobby.example/', 'room_1234', 'token_123456');
-  assert.equal(url, 'https://lobby.example/#invite=room_1234.token_123456');
+  assert.equal(url, 'https://lobby.example/lobby#invite=room_1234.token_123456');
   assert.equal(new URL(url).search, '');
   assert.match(new URL(url).hash, /^#invite=/);
 });
@@ -125,4 +125,15 @@ test('CSS follows classic bevel, modal containment, and post-interaction validat
 
 test('Lobby source never writes untrusted markup through innerHTML', () => {
   assert.doesNotMatch(js, /innerHTML/i);
+});
+
+test('embedded lobby posts close and join handoffs while standalone keeps navigation', () => {
+  assert.match(js, /get\('embed'\) === '1'/);
+  assert.match(js, /postMessage\(\{ type: 'openttd:close-lobby' \}, location\.origin\)/);
+  assert.match(js, /postMessage\(\{ type: 'openttd:join-room', url \}, location\.origin\)/);
+  assert.match(js, /else location\.assign\(url\)/);
+  assert.match(js, /No multiplayer servers found\. Click Start server below to host a game, or Back to title screen\./);
+  assert.match(js, /querySelector\('\[data-open-create\]'\)\?\.classList\.remove\('ottd-btn-green'\)/);
+  assert.match(css, /\.embed-mode \.ottd-window\s*\{[^}]*width:\s*100%[^}]*height:\s*100%/);
+  assert.match(css, /\.embed-mode \.ottd-titlebar, \.embed-mode \.lobby-footer\s*\{\s*display:\s*none/);
 });

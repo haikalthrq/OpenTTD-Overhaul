@@ -19,6 +19,11 @@ export const PINNED_OPENSFX_ID = 'opensfx-1.0.3';
 export const PINNED_OPENSFX_PATH = 'baseset/opensfx-1.0.3.tar';
 export const PINNED_OPENSFX_SHA256 = '531a243c5f0742e34d53704263302bbb847a3dc1e618831097ee940088b7b879';
 export const PINNED_OPENSFX_SOURCE_URL = 'https://www.openttd.org/downloads/opensfx-releases/1.0.3';
+export const PINNED_OPENMSX_ID = 'openmsx-0.4.2';
+export const PINNED_OPENMSX_PATH = 'baseset/openmsx-0.4.2.tar';
+export const PINNED_OPENMSX_SHA256 = 'd8c8062d1c1cc7df2a89e7ce3bdaceab58d966a86142b09c788aa38940223191';
+export const PINNED_OPENMSX_SOURCE_URL = 'https://www.openttd.org/downloads/openmsx-releases/0.4.2';
+export const PINNED_OPENMSX_TRACKS_DIR = 'music/openmsx-0.4.2';
 
 export const MANIFEST_CORE_ASSET_FILES = [
     'THIRD_PARTY_NOTICES.txt',
@@ -57,12 +62,15 @@ function usage() {
         '  --out-dir <dir>          Separate output directory (required; must not overlap --build-dir)',
         '  --opengfx <tarPath>      Path to OpenGFX 7.1 tar to verify and stage into baseset/',
         '  --opensfx <tarPath>      Optional OpenSFX 1.0.3 tar to verify and stage into baseset/',
+        '  --openmsx <tarPath>      Optional OpenMSX 0.4.2 tar to verify and stage into baseset/',
+        '  --openmsx-tracks <dir>   Pre-rendered OpenMSX .mp3 tracks (requires --openmsx)',
         '  --build-id <id>          Explicit build identifier (^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, not __DEV__)',
         '  --source-commit <sha>    40-hex commit of the corresponding source (default: git HEAD)',
         '  --source-url <url>       Immutable https source archive URL (default: GitHub archive of the commit)',
         '  --allow-dirty            Allow a dirty tree or unverified build artifacts (local previews only)',
         '  --allow-custom-opengfx   Skip pinned OpenGFX 7.1 SHA-256 check (testing only)',
         '  --allow-custom-opensfx   Skip pinned OpenSFX 1.0.3 SHA-256 check (testing only)',
+        '  --allow-custom-openmsx   Skip pinned OpenMSX 0.4.2 SHA-256 check (testing only)',
         '  --help, -h               Show this help message',
     ].join('\n');
 }
@@ -73,11 +81,14 @@ export function parseArgs(argv) {
         outDir: null,
         opengfx: null,
         opensfx: null,
+        openmsx: null,
+        openmsxTracks: null,
         buildId: null,
         sourceCommit: null,
         sourceUrl: null,
         allowCustomOpengfx: false,
         allowCustomOpensfx: false,
+        allowCustomOpenmsx: false,
         allowDirty: false,
         help: false,
     };
@@ -98,6 +109,10 @@ export function parseArgs(argv) {
         }
         if (arg === '--allow-custom-opensfx') {
             opts.allowCustomOpensfx = true;
+            continue;
+        }
+        if (arg === '--allow-custom-openmsx') {
+            opts.allowCustomOpenmsx = true;
             continue;
         }
 
@@ -126,6 +141,10 @@ export function parseArgs(argv) {
             opts.opengfx = takeValue();
         } else if (flag === '--opensfx') {
             opts.opensfx = takeValue();
+        } else if (flag === '--openmsx') {
+            opts.openmsx = takeValue();
+        } else if (flag === '--openmsx-tracks') {
+            opts.openmsxTracks = takeValue();
         } else if (flag === '--build-id') {
             opts.buildId = takeValue();
         } else if (flag === '--source-commit') {
@@ -138,6 +157,8 @@ export function parseArgs(argv) {
     }
 
     if (!opts.help) {
+        if (opts.openmsxTracks && !opts.openmsx) throw new Error('--openmsx-tracks requires --openmsx');
+        if (opts.openmsx && !opts.openmsxTracks) throw new Error('--openmsx requires --openmsx-tracks');
         if (!opts.buildDir) {
             throw new Error('--build-dir is required.');
         }
@@ -248,6 +269,64 @@ function isValidUstarTar(buffer) {
     if (!sawEnd) return false;
     for (let i = offset; i < buffer.byteLength; i++) if (buffer[i] !== 0) return false;
     return true;
+}
+
+function ustarEntryNames(buffer) {
+    const names = new Set();
+    let offset = 0;
+    while (offset + 512 <= buffer.byteLength) {
+        const header = buffer.subarray(offset, offset + 512);
+        if (header.every((byte) => byte === 0)) break;
+        const field = (start, end) => buffer.subarray(offset + start, offset + end).toString('utf8').replace(/\0.*$/s, '').trim();
+        const name = field(0, 100);
+        const prefix = field(345, 500);
+        if (name) names.add(`${prefix ? `${prefix}/` : ''}${name}`);
+        const sizeField = field(124, 136);
+        const size = sizeField ? parseInt(sizeField, 8) : 0;
+        offset += 512 + Math.ceil(size / 512) * 512;
+    }
+    return names;
+}
+
+function readOpenmsxTracks(dirPath, tarBuffer) {
+    const rootStat = assertNoSymlinksInPath(dirPath, '--openmsx-tracks', { mustExist: true });
+    if (!rootStat.isDirectory()) throw new Error(`Expected directory for --openmsx-tracks: ${dirPath}`);
+    const root = path.resolve(dirPath);
+    const realRoot = fs.realpathSync(root);
+    if (realRoot !== root) throw new Error(`Refusing symlinked --openmsx-tracks: ${root}`);
+    const midiStems = [...ustarEntryNames(tarBuffer)]
+        .map((name) => path.posix.basename(name))
+        .filter((name) => name.endsWith('.mid'))
+        .map((name) => name.slice(0, -4));
+    const files = [];
+    const visit = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            const st = fs.lstatSync(full);
+            if (st.isSymbolicLink()) throw new Error(`Refusing symlink (--openmsx-tracks): ${full}`);
+            if (st.isDirectory()) { visit(full); continue; }
+            if (!st.isFile()) continue;
+            if (!entry.name.toLowerCase().endsWith('.mp3')) continue;
+            if (!/^[a-z0-9_.-]+\.mp3$/.test(entry.name)) throw new Error(`Invalid OpenMSX track filename: ${entry.name}`);
+            const info = readRegularFileNoSymlink(full, '--openmsx-tracks', realRoot);
+            const stem = entry.name.slice(0, -4).toLowerCase();
+            if (!midiStems.includes(stem)) {
+                throw new Error(`OpenMSX track has no matching MIDI composition in tar: ${stem}.mid`);
+            }
+            if (files.some((item) => item.filename.toLowerCase() === entry.name.toLowerCase())) {
+                throw new Error(`Duplicate OpenMSX track filename: ${entry.name}`);
+            }
+            files.push({ filename: entry.name, key: `${stem}.mid`, info });
+        }
+    };
+    visit(root);
+    if (files.length === 0) throw new Error('--openmsx-tracks must contain at least one .mp3 file');
+    const coveredStems = new Set(files.map((file) => file.key.slice(0, -4)));
+    const missingTracks = midiStems.filter((stem) => !coveredStems.has(stem));
+    if (missingTracks.length > 0) {
+        throw new Error(`Missing OpenMSX MP3 tracks for MIDI compositions: ${missingTracks.map((stem) => `${stem}.mp3`).join(', ')}`);
+    }
+    return files.sort((a, b) => a.filename.localeCompare(b.filename));
 }
 
 function ensureDirNoSymlink(outDir, relDir) {
@@ -729,6 +808,22 @@ export async function stageWebBundle(rawOpts) {
         }
     }
 
+    if (rawOpts.openmsxTracks && !rawOpts.openmsx) throw new Error('--openmsx-tracks requires --openmsx');
+    if (rawOpts.openmsx && !rawOpts.openmsxTracks) throw new Error('--openmsx requires --openmsx-tracks');
+    let openmsxData = null;
+    let openmsxTracks = [];
+    if (rawOpts.openmsx) {
+        openmsxData = readRegularFileNoSymlink(path.resolve(rawOpts.openmsx), '--openmsx');
+        if (!isValidUstarTar(openmsxData.buffer)) throw new Error('OpenMSX 0.4.2 archive is not a valid USTAR tar file.');
+        if (!rawOpts.allowCustomOpenmsx && openmsxData.sha256 !== PINNED_OPENMSX_SHA256) {
+            throw new Error(
+                `OpenMSX 0.4.2 SHA-256 mismatch: expected ${PINNED_OPENMSX_SHA256}, got ${openmsxData.sha256}. ` +
+                'Refusing to stage unverified music assets (pass --allow-custom-openmsx only for testing).'
+            );
+        }
+        openmsxTracks = readOpenmsxTracks(rawOpts.openmsxTracks, openmsxData.buffer);
+    }
+
     let buildId;
     if (rawOpts.buildId !== null && rawOpts.buildId !== undefined && rawOpts.buildId !== '') {
         if (rawOpts.buildId.trim().toLowerCase() === '__dev__') {
@@ -749,6 +844,10 @@ export async function stageWebBundle(rawOpts) {
         combined.update(opensfxData
             ? `optional:${PINNED_OPENSFX_ID}\0${opensfxData.size_bytes}\0${opensfxData.sha256}\n`
             : 'optional:opensfx:none\n');
+        combined.update(openmsxData
+            ? `optional:${PINNED_OPENMSX_ID}\0${openmsxData.size_bytes}\0${openmsxData.sha256}\n`
+            : 'optional:openmsx:none\n');
+        for (const track of openmsxTracks) combined.update(`track:${track.key}\0${track.info.size_bytes}\0${track.info.sha256}\n`);
         combined.update(`source:${source.commit || source.url}\n`);
         const shortBundle = combined.digest('hex').slice(0, 12);
         buildId = source.commit ? `bundle-${shortBundle}-${source.commit.slice(0, 9)}` : `bundle-${shortBundle}`;
@@ -787,6 +886,26 @@ export async function stageWebBundle(rawOpts) {
                 license: 'CC-BY-SA-3.0 / GPL-2.0-or-later / CDDL-1.1',
                 source_url: PINNED_OPENSFX_SOURCE_URL,
             },
+        };
+    }
+    if (openmsxData) {
+        writeBufferNoSymlink(outDir, PINNED_OPENMSX_PATH, openmsxData.buffer, openmsxData.size_bytes, openmsxData.sha256);
+        const tracks = {};
+        for (const track of openmsxTracks) {
+            const relPath = `${PINNED_OPENMSX_TRACKS_DIR}/${track.filename}`;
+            writeBufferNoSymlink(outDir, relPath, track.info.buffer, track.info.size_bytes, track.info.sha256);
+            tracks[track.key] = { path: relPath, bytes: track.info.size_bytes, sha256: track.info.sha256 };
+        }
+        optionalAssets ??= {};
+        optionalAssets.openmsx = {
+            id: PINNED_OPENMSX_ID,
+            path: PINNED_OPENMSX_PATH,
+            sha256: openmsxData.sha256,
+            bytes: openmsxData.size_bytes,
+            license: 'GPL-2.0-only',
+            source_url: PINNED_OPENMSX_SOURCE_URL,
+            soundfont_license: 'MIT (FluidR3 GM SoundFont via FluidSynth LGPL-2.1)',
+            tracks,
         };
     }
 
@@ -855,6 +974,7 @@ async function main() {
             core_asset_count: result.manifest.core_assets.length,
             baseset: result.manifest.baseset ? result.manifest.baseset.path : null,
             corresponding_source: result.manifest.corresponding_source.url,
+            ...(result.manifest.optional_assets?.openmsx ? { openmsx: result.manifest.optional_assets.openmsx } : {}),
         }, null, 2));
     } catch (err) {
         console.error(`Error: ${err.message}`);

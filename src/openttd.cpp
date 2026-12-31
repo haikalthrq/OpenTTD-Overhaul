@@ -1003,8 +1003,14 @@ int openttd_main(std::span<char * const> arguments)
 		if (music_set.empty() || !BaseMusic::SetSet({})) {
 			UserError("Failed to find a music set. Please acquire a music set for OpenTTD. See section 1.4 of README.md.");
 		} else {
+#ifdef __EMSCRIPTEN__
+			if (BaseMusic::ini_set != "OpenMSX") {
+#endif
 			ErrorMessageData msg(GetEncodedString(STR_CONFIG_ERROR), GetEncodedString(STR_CONFIG_ERROR_INVALID_BASE_MUSIC_NOT_FOUND, music_set));
 			ScheduleErrorMessage(msg);
+#ifdef __EMSCRIPTEN__
+			}
+#endif
 		}
 	}
 
@@ -1013,7 +1019,11 @@ int openttd_main(std::span<char * const> arguments)
 	if (musicdriver.empty() && !_ini_musicdriver.empty()) musicdriver = _ini_musicdriver;
 	_music_driver_params = std::move(musicdriver);
 
+#ifdef __EMSCRIPTEN__
+	if (_sound_driver_params.empty() && BaseSounds::GetUsedSet()->name == "NoSound") {
+#else
 	if (_sound_driver_params.empty() && BaseSounds::GetUsedSet()->name == "NoSound" && _music_driver_params.empty() && BaseMusic::GetUsedSet()->name == "NoMusic") {
+#endif
 		Debug(driver, 1, "Deferring loading of sound driver until a sound or music set is loaded");
 		DriverFactoryBase::SelectDriver("null", Driver::Type::Sound);
 	} else {

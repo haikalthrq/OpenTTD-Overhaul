@@ -1,5 +1,13 @@
 Module.arguments.push('-vsdl');
 
+function resolveAssetBaseUrl() {
+    return (typeof document !== 'undefined' && document && document.baseURI) ? document.baseURI : (typeof location !== 'undefined' && location ? location.href : 'http://localhost/');
+}
+if (typeof Module !== 'undefined' && Module) {
+    var priorLocateFile = Module.locateFile;
+    Module.locateFile = function(path, prefix) { return typeof priorLocateFile === 'function' ? priorLocateFile(path, resolveAssetBaseUrl()) : new URL(path, resolveAssetBaseUrl() || prefix).href; };
+}
+
 var openttdGatewayConfig = (function() {
     var DEFAULT_SERVER = '127.0.0.1:3979';
     var JOIN_REGEX = /^[0-9A-Za-z.:#_@\[\]-]{1,128}$/;
@@ -1397,7 +1405,7 @@ Module.preRun.push(function() {
             return false;
         }
         try {
-            return res.url === new URL(requestUrl, location.href).href;
+            return res.url === new URL(requestUrl, resolveAssetBaseUrl()).href;
         } catch (_err) {
             return false;
         }
@@ -3501,12 +3509,12 @@ Module.preRun.push(function() {
             if (rawPath.charAt(0) === '/' || rawPath.slice(0, 2) === '//' || /[?#\\\s]/.test(rawPath) || rawPath.indexOf('://') !== -1) {
                 throw new Error('OpenSFX path is not a safe same-origin path.');
             }
-            var baseUrl = new URL(location.href);
+            var baseUrl = new URL(resolveAssetBaseUrl());
             var target = new URL('./' + rawPath, baseUrl);
             if (target.origin !== baseUrl.origin || target.protocol !== baseUrl.protocol) {
                 throw new Error('OpenSFX path is not same-origin.');
             }
-            var response = await fetch(target.href, { credentials: 'same-origin', redirect: 'error', cache: 'default' });
+            var response = await fetch('./' + rawPath, { credentials: 'same-origin', redirect: 'error', cache: 'default' });
             if (!response || response.status !== 200 || response.redirected === true) throw new Error('OpenSFX download failed.');
             if (response.url) {
                 var responseUrl = new URL(response.url, target.href);
@@ -3557,6 +3565,53 @@ Module.preRun.push(function() {
         },
         enableOpenSFX: enableOpenSFX,
     };
+
+    var openmsx = { enabled: true, volume: 64, currentFilename: '', currentSongName: '', trackMap: Object.create(null), missingCurrentTrack: false, audioEl: typeof Audio === 'function' ? new Audio() : null, autoplayPending: false, openmsxActivated: false };
+    try { openmsx.enabled = localStorage.getItem('openttd.music.enabled') !== '0'; var savedVolume = Number(localStorage.getItem('openttd.music.volume')); if (Number.isFinite(savedVolume)) openmsx.volume = Math.max(0, Math.min(127, savedVolume)); } catch (_e) {}
+    function extractUstarToFs(fsObj, bytes, targetRoot) {
+        var data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), off = 0, count = 0, total = 0;
+        function str(pos, len) { var end = pos; while (end < pos + len && data[end]) end++; return new TextDecoder().decode(data.subarray(pos, end)); }
+        function mkdir(path) { if (!path || path === '/') return; try { fsObj.stat(path); } catch (_e) { if (fsObj.mkdirTree) fsObj.mkdirTree(path); else fsObj.mkdir(path); } }
+        mkdir(targetRoot);
+        while (off + 512 <= data.length) {
+            var h = data.subarray(off, off + 512); if (h.every(function(b) { return b === 0; })) break;
+            if (str(off + 257, 6).slice(0, 5) !== 'ustar') throw new Error('OpenMSX archive is not USTAR.');
+            if (++count > 64) throw new Error('OpenMSX archive has too many entries.');
+            var name = str(off, 100), prefix = str(off + 345, 155), type = String.fromCharCode(data[off + 156] || 48), sizeText = str(off + 124, 12).trim(), size = sizeText ? parseInt(sizeText, 8) : 0;
+            if (prefix) name = prefix + '/' + name;
+            if (name[0] === '/' || name.indexOf('\\') >= 0 || name.split('/').some(function(part) { return part === '..'; })) throw new Error('Unsafe OpenMSX archive path.');
+            if (type !== '0' && type !== '\0' && type !== '5') throw new Error('Unsupported OpenMSX archive entry type.');
+            if (!Number.isSafeInteger(size) || size < 0 || off + 512 + size > data.length) throw new Error('Invalid OpenMSX archive entry size.');
+            total += size; if (total > 2 * 1024 * 1024) throw new Error('OpenMSX archive exceeds extraction limit.');
+            var rel = name.replace(/^openmsx-0\.4\.2\//, '').replace(/\/$/, ''), dest = targetRoot + (rel ? '/' + rel : '');
+            if (type === '5') mkdir(dest); else { mkdir(dest.slice(0, dest.lastIndexOf('/'))); fsObj.writeFile(dest, data.slice(off + 512, off + 512 + size)); }
+            off += 512 + Math.ceil(size / 512) * 512;
+        }
+        return count;
+    }
+    function musicPlaying() { return Boolean(openmsx.currentFilename) && (!openmsx.enabled || openmsx.autoplayPending || openmsx.missingCurrentTrack || Boolean(openmsx.audioEl && !openmsx.audioEl.paused && !openmsx.audioEl.ended && openmsx.audioEl.src)); }
+    function syncMusicVolume() { if (typeof Module !== 'undefined' && Module && typeof Module._em_openttd_set_music_volume === 'function') { try { Module._em_openttd_set_music_volume(openmsx.volume); } catch (_e) {} } }
+    function musicStatus() { var raw = callBridge('em_openttd_get_music_status_json', 'string', [], []), cpp = {}; try { if (typeof raw === 'string') cpp = JSON.parse(raw); } catch (_e) {} return Object.assign({}, cpp, { enabled: openmsx.enabled, playing: musicPlaying(), autoplayPending: openmsx.autoplayPending, currentFilename: openmsx.currentFilename, currentSongName: openmsx.currentSongName, volume: openmsx.volume, openmsxActivated: openmsx.openmsxActivated }); }
+    async function enableOpenMSX(options) {
+        try {
+            var entry = options && options.manifest && options.manifest.optional_assets && options.manifest.optional_assets.openmsx;
+            if (!entry || entry.id !== 'openmsx-0.4.2' || entry.path !== 'baseset/openmsx-0.4.2.tar' || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !/^[a-f0-9]{64}$/i.test(String(entry.sha256 || '')) || !entry.tracks || typeof entry.tracks !== 'object') throw new Error('OpenMSX manifest entry is invalid.');
+            var tracks = Object.create(null); Object.keys(entry.tracks).forEach(function(key) { var t = entry.tracks[key]; if (!t || !/^music\/openmsx-0\.4\.2\/[A-Za-z0-9_.-]+\.mp3$/.test(t.path || '') || !Number.isSafeInteger(t.bytes) || t.bytes <= 0 || !/^[a-f0-9]{64}$/i.test(String(t.sha256 || ''))) throw new Error('OpenMSX track entry is invalid.'); tracks[key.toLowerCase().split('/').pop()] = t; });
+            var base = new URL(resolveAssetBaseUrl()), target = new URL('./' + entry.path, base); if (base.origin !== target.origin || base.protocol !== target.protocol) throw new Error('OpenMSX path is not same-origin.');
+            var res = await fetch('./' + entry.path, { credentials: 'same-origin', redirect: 'error' }); if (!res || res.status !== 200 || res.redirected) throw new Error('OpenMSX download failed.');
+            var bytes = new Uint8Array(await res.arrayBuffer()); if (bytes.length !== entry.bytes || bytes.length < 512 || String.fromCharCode.apply(null, bytes.subarray(257, 262)) !== 'ustar') throw new Error('OpenMSX archive size or USTAR check failed.');
+            if (!globalThis.crypto || !crypto.subtle || typeof crypto.subtle.digest !== 'function') throw new Error('OpenMSX SHA-256 verification is unavailable.');
+            var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), sha = Array.from(digest, function(v) { return v.toString(16).padStart(2, '0'); }).join(''); if (sha !== entry.sha256.toLowerCase()) throw new Error('OpenMSX SHA-256 mismatch.');
+            var fsObj = getFs(); if (!fsObj) throw new Error('OpenMSX storage is unavailable.'); extractUstarToFs(fsObj, bytes, '/baseset/openmsx-0.4.2'); openmsx.trackMap = tracks;
+            openmsx.openmsxActivated = callBridge('em_openttd_activate_openmsx', 'number', [], []) === 1; if (!openmsx.openmsxActivated) throw new Error('OpenMSX could not be activated.');
+            return { ok: true, status: musicStatus(), trackCount: Object.keys(tracks).length };
+        } catch (err) { return { ok: false, message: err && err.message || 'OpenMSX could not be enabled.' }; }
+    }
+    function playSong(filename, songName) { var base = String(filename || '').toLowerCase().split(/[\\/]/).pop(), track = openmsx.trackMap[base]; if (!filename) return false; openmsx.currentFilename = filename; openmsx.currentSongName = songName || base; openmsx.missingCurrentTrack = !track; if (!track || !openmsx.enabled || !openmsx.audioEl) return true; openmsx.audioEl.src = new URL('./' + track.path, resolveAssetBaseUrl()).href; openmsx.audioEl.volume = openmsx.volume / 127; Promise.resolve().then(function() { return openmsx.audioEl.play(); }).then(function() { openmsx.autoplayPending = false; }, function() { openmsx.autoplayPending = true; }); return true; }
+    function setMusicEnabled(flag) { openmsx.enabled = Boolean(flag); try { localStorage.setItem('openttd.music.enabled', openmsx.enabled ? '1' : '0'); } catch (_e) {} if (!openmsx.enabled) { if (openmsx.audioEl) openmsx.audioEl.pause(); } else if (openmsx.currentFilename) playSong(openmsx.currentFilename, openmsx.currentSongName); return openmsx.enabled; }
+    syncMusicVolume();
+    window.openttdMusic = { enableOpenMSX: enableOpenMSX, playSong: playSong, stopSong: function() { if (openmsx.audioEl) { openmsx.audioEl.pause(); openmsx.audioEl.currentTime = 0; } openmsx.currentFilename = ''; openmsx.currentSongName = ''; openmsx.missingCurrentTrack = false; openmsx.autoplayPending = false; }, isSongPlaying: musicPlaying, setVolume: function(vol) { openmsx.volume = Math.max(0, Math.min(127, Number(vol) || 0)); if (openmsx.audioEl) openmsx.audioEl.volume = openmsx.volume / 127; syncMusicVolume(); try { localStorage.setItem('openttd.music.volume', String(openmsx.volume)); } catch (_e) {} return openmsx.volume; }, setEnabled: setMusicEnabled, getStatus: musicStatus };
+    if (typeof window.addEventListener === 'function') ['pointerdown', 'keydown'].forEach(function(type) { window.addEventListener(type, function() { if (openmsx.autoplayPending && openmsx.enabled && openmsx.audioEl) Promise.resolve(openmsx.audioEl.play()).then(function() { openmsx.autoplayPending = false; }, function() {}); }); });
 
     function resumeForSavedPreference() {
         try {

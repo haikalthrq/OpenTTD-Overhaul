@@ -47,6 +47,7 @@ var DENY_PATH_PREFIXES = [
     '/sessions',
     '/cloud',
     '/saves',
+    '/lobby',
 ];
 
 var BUILD_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -1695,6 +1696,11 @@ self.addEventListener('fetch', function(event) {
         return;
     }
     var assetUrl = validateStaticAssetPath(relPath, 'any');
+    if (/^music\/openmsx-0\.4\.2\/.+\.mp3$/i.test(relPath)) return;
+    if (relPath === 'baseset/openmsx-0.4.2.tar') {
+        event.respondWith(assetUrl ? fetchStrict(assetUrl).catch(function() { return makeIntegrityErrorResponse(); }) : Promise.resolve(makeIntegrityErrorResponse()));
+        return;
+    }
     if (stamped && relPath === 'baseset/opensfx-1.0.3.tar') {
         event.respondWith(assetUrl
             ? handleOptionalOpenSfxFetch(assetUrl)

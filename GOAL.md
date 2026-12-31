@@ -360,9 +360,16 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 | **G. Soak Test & Rilis Beta** | Soak test 8 jam, observabilitas, backup luar-host, arsip source GPLv2, beta tertutup | 5–12 |
 | **Total Beta Managed Desktop** | **Inti v1 (tanpa cloud solo & self-host)** | **31–72** |
 | **H. Cloud Save Terbatas** | 3 slot/akun, deteksi konflik revisi, kuota & pembersihan objek yatim | +4–10 |
+| **J. Title Screen Asli & Musik OpenMSX** | Root `/` langsung memuat Main Menu OpenTTD asli (`opntitle.dat`) dengan tombol *Multiplayer* membuka overlay Server List, plus driver musik Emscripten + OpenMSX 0.4.2 (GPLv2) on-demand streaming | +2–4 |
 | **I. Jalur v2 (Opsional)** | Paket Self-Host (Docker + konektor keluar) / Dual-client eksternal | +8–20 |
 
 > **Gerbang Keputusan Utama:** Fase **A–B (7–17 hari kerja)** menentukan kelayakan seluruh investasi proyek. Jangan melompat ke Fase E atau H sebelum Fase B terverifikasi hijau.
+
+### 9.2.1 Spesifikasi Fase J: Main Menu OpenTTD Original & Musik OpenMSX
+
+- **Title Screen Original di `/` + Overlay Multiplayer:** Root `/` menyajikan klien WASM OpenTTD dengan `<base href="/builds/<defaultBuildId>/">` sehingga pengunjung langsung melihat Main Menu OpenTTD asli (`opntitle.dat` hidup dengan kereta/kendaraan berjalan). Klik **Multiplayer** di menu C++ OpenTTD (`WID_SGI_PLAY_NETWORK`) membuka overlay jendela **Multiplayer Server List** (`/lobby?embed=1` via same-origin `<dialog>` + `X-Frame-Options: SAMEORIGIN`); tautan `/lobby` standalone dan `#invite=` tetap didukung penuh, sementara scope Service Worker tetap terisolasi di `/builds/<buildId>/`.
+- **Musik OpenMSX 0.4.2 (GPLv2) & Emscripten Music Driver:** Karena musik TTD 1995 berhak cipta dan OpenTTD/JGRPP tidak memiliki driver MIDI bawaan untuk Emscripten (`null_m` / `NoMusic`, dan `BaseMusic::search_in_tars = false`), ditambahkan `MusicDriver_Emscripten` (`src/music/emscripten_m.{cpp,h}`) yang terhubung ke Jukebox/Soundtrack OpenTTD (`PlaySong`, `StopSong`, `IsSongPlaying`, `SetVolume`). Paket `openmsx-0.4.2.tar` (GPLv2, ~137 KB) diekstrak ke MEMFS `/baseset/openmsx-0.4.2/` agar 31 judul lagu & playlist muncul di Jukebox, sementara audio hasil pra-render dari MIDI OpenMSX 0.4.2 menggunakan FluidSynth + SoundFont bebas lisensi (`fluid-soundfont-gm`, MIT) di-stream per lagu on-demand (`music/openmsx-0.4.2/*.mp3`) untuk kompatibilitas lintas browser (Chrome, Firefox, Safari/iOS) tanpa membebani unduhan awal.
+- **Kepatuhan Lisensi & Uji:** Atribusi OpenMSX 0.4.2 (GPL-2.0-only) dan FluidR3 GM SoundFont (MIT) dicatat di `docs/THIRD_PARTY_ASSETS.md`, `os/emscripten/THIRD_PARTY_NOTICES.txt`, dan `build-manifest.json`; diverifikasi lewat unit test, TRIAD Visual + Binary Audit, build bersih berpasangan (tanpa `-m`), dan E2E live lintas browser sebelum deploy ke produksi.
 
 ### 9.3 Mengukur Kapasitas VPS & Biaya Secara Empiris
 
@@ -412,6 +419,8 @@ Riset baca kode sudah cukup; sisa pertanyaan berikut **hanya bisa ditutup lewat 
 | Uji fallback BaNaNaS WSS (`http_none.cpp`) dulu sebelum menulis `http_emscripten.cpp` | **Hipotesis Teknis** | Jika benchmark menunjukkan fallback WSS terlalu lambat / sering timeout |
 | Samakan codec save (`lzma` atau tambah port `zstd` ke Emscripten) | **Wajib Diputuskan di Fase C** | Setelah benchmark kecepatan save server & ukuran port `zstd` di WASM |
 | Kuota cloud solo (3 slot × 15–25 MiB × 2 revisi), target performa & kapasitas VPS | **Asumsi Awal** | Setelah data ukuran save nyata dan benchmark VPS tersedia |
+| Root `/` menyajikan Main Menu OpenTTD asli + tombol *Multiplayer* membuka overlay `/lobby?embed=1` (`X-Frame-Options: SAMEORIGIN`) | **Ditetapkan (Fase J)** | Jika perlu landing page pemasaran terpisah di atas game |
+| Musik browser memakai OpenMSX 0.4.2 (GPLv2) via `MusicDriver_Emscripten` + streaming MP3 on-demand hasil render FluidR3 GM (MIT) | **Ditetapkan (Fase J)** | Jika synth MIDI WebAudio native lebih ringan & setara lintas Safari/iOS |
 
 ---
 

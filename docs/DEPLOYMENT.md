@@ -14,10 +14,25 @@ node tools/stage-web-bundle.mjs \
   --out-dir /srv/openttd/builds/BUILD_ID \
   --build-id BUILD_ID \
   --opengfx /path/to/opengfx-7.1.tar \
-  --opensfx /path/to/opensfx-1.0.3.tar
+  --opensfx /path/to/opensfx-1.0.3.tar \
+  --openmsx /path/to/openmsx-0.4.2.tar \
+  --openmsx-tracks /path/to/openmsx-mp3-dir
 ```
 
-Omit `--opensfx` when not staging optional sound assets. Do not use `--allow-dirty` for production. Confirm the staged `build-manifest.json` identifies the expected commit and source archive. Place the full matching Linux dedicated server directory at `/srv/openttd/server` (or the configured `OPENTTD_SERVER_DIR`). After building the platform image, smoke-test its binary, linked shared libraries, and revision before going live:
+Omit `--opensfx` when not staging optional sound assets. Do not use `--allow-dirty` for production. Confirm the staged `build-manifest.json` identifies the expected commit and source archive. The OpenMSX archive and track directory are optional. The site root `/` serves the original OpenTTD Title Screen, while `/lobby` opens the standalone Multiplayer Server List and can also be embedded by the game shell. Place the full matching Linux dedicated server directory at `/srv/openttd/server` (or the configured `OPENTTD_SERVER_DIR`).
+
+The root `/` is outside the `/builds/<id>/` Service Worker scope. Online visitors therefore enter the original Title Screen at `/`; full offline PWA launch and caching operate under `/builds/<id>/openttd.html`.
+
+To render an OpenMSX 0.4.2 MIDI track to MP3 with FluidSynth and FFmpeg, using the matching `FluidR3_GM.sf2` soundfont:
+
+```sh
+fluidsynth -ni /path/to/FluidR3_GM.sf2 /path/to/openmsx-0.4.2/track.mid -F /tmp/track.wav -r 44100
+ffmpeg -i /tmp/track.wav -codec:a libmp3lame -q:a 2 /path/to/openmsx-mp3-dir/track.mp3
+```
+
+Use each track's MIDI filename as the MP3 basename expected by the staged OpenMSX assets.
+
+After building the platform image, smoke-test its binary, linked shared libraries, and revision before going live:
 
 ```sh
 docker compose --env-file /etc/openttd/openttd.env -f deploy/docker-compose.prod.yml run --rm --no-deps --entrypoint /opt/openttd-overhaul/server/openttd platform -h
@@ -44,7 +59,7 @@ docker compose --env-file /etc/openttd/openttd.env -f deploy/docker-compose.prod
 docker compose --env-file /etc/openttd/openttd.env -f deploy/docker-compose.prod.yml ps
 ```
 
-The platform listens only on the internal Docker network. Caddy terminates HTTPS and proxies HTTP and WebSocket traffic to it. Check `https://${OPENTTD_DOMAIN}/api/health` after startup.
+The platform listens only on the internal Docker network. Caddy terminates HTTPS and proxies HTTP and WebSocket traffic to it. The Caddy example sets `X-Frame-Options: SAMEORIGIN` so the same-origin embedded lobby works while cross-origin framing remains blocked. Check `https://${OPENTTD_DOMAIN}/api/health` after startup.
 
 ## 4. Observability and alerting
 

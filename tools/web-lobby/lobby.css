@@ -64,6 +64,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   box-shadow: 2px 3px 0 rgba(0, 0, 0, .55);
 }
 .ottd-window-lightblue { background: var(--lightblue-face); }
+html.embed-mode, body.embed-mode { width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; overflow: hidden; background: transparent; }
+.embed-mode .lobby-shell, .embed-mode .lobby-window,
+.embed-mode .ottd-window { width: 100%; height: 100%; min-height: 100%; max-height: 100%; display: flex; flex-direction: column; margin: 0; border: 0; box-shadow: none; }
+.embed-mode .mp-split { flex: 1 1 auto; min-height: 0; }
+.embed-mode .mp-left, .embed-mode .mp-right { min-height: 0; }
+.embed-mode .table-wrapper, .embed-mode .game-info-panel { min-height: 0; }
+.embed-mode .ottd-titlebar, .embed-mode .lobby-footer { display: none; }
 .ottd-titlebar {
   display: flex;
   min-height: 42px;
@@ -261,7 +268,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .ottd-btn:hover:not(:disabled) { background: #dadde0; }
 .ottd-btn:active:not(:disabled) { border-color: #eef0f2 #686c70 #686c70 #eef0f2; background: #b0b4b8; }
-.ottd-btn:disabled { border-color: #848b92; background: #9ca4ac; color: #4a5056; cursor: not-allowed; }
+.ottd-btn:disabled { text-shadow: none; color: #475569; background: #9aa7b4; border-color: #b8c3ce #5d6b79 #5d6b79 #b8c3ce; opacity: 0.9; cursor: not-allowed; }
 .ottd-btn-green { border-color: #2c4c08; border-top-color: #8cc048; border-left-color: #8cc048; background: #3c6e18; color: #fcfcfc; text-shadow: 1px 1px 0 #101010; }
 .ottd-btn-green:hover:not(:disabled) { background: #4d8420; }
 .ottd-btn-amber { border-color: #7e4c08; border-top-color: #f0bc58; border-left-color: #f0bc58; background: #c88414; color: #101010; }

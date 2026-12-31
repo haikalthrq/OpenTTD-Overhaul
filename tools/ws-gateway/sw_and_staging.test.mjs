@@ -2616,3 +2616,100 @@ describe('Phase F1 OpenSFX staging and service-worker caching', () => {
         assert.equal(sw.cacheEnv.store.has(`openttd-warm-${scopeId}`), false);
     });
 });
+
+describe('Phase J OpenMSX bundle staging', () => {
+    const openmsxPath = 'baseset/openmsx-0.4.2.tar';
+    function fixture() {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ottd-openmsx-stage-'));
+        const buildDir = path.join(tmp, 'build');
+        fs.mkdirSync(path.join(buildDir, 'icons'), { recursive: true });
+        for (const rel of REQUIRED_CORE_FILES) {
+            const content = rel === 'sw.js' ? SW_SOURCE : rel === 'THIRD_PARTY_NOTICES.txt'
+                ? '\n__CORRESPONDING_SOURCE_COMMIT__\n__CORRESPONDING_SOURCE_URL__\n' : `asset ${rel}\n`;
+            fs.writeFileSync(path.join(buildDir, rel), content);
+        }
+        const openmsxTar = makeUstarTar([['openmsx/theme.mid', 'midi-theme']]);
+        const openmsxFile = path.join(tmp, 'openmsx.tar');
+        fs.writeFileSync(openmsxFile, openmsxTar);
+        const tracks = path.join(tmp, 'tracks');
+        fs.mkdirSync(tracks);
+        const mp3 = Buffer.from('pre-rendered theme');
+        fs.writeFileSync(path.join(tracks, 'theme.mp3'), mp3);
+        return { tmp, buildDir, openmsxFile, openmsxTar, tracks, mp3, cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+    }
+    const cli = (f, outDir, extra = []) => execFileSync(process.execPath, [
+        STAGE_CLI_PATH, '--build-dir', f.buildDir, '--out-dir', outDir,
+        '--allow-dirty', '--build-id', 'j-openmsx', ...extra,
+    ], { encoding: 'utf8', stdio: 'pipe' });
+
+    test('stages OpenMSX tracks and coexists with OpenSFX', () => {
+        const f = fixture();
+        const opensfxTar = makeUstarTar([['opensfx/sound.dat', 'sound-data']]);
+        const opensfxFile = path.join(f.tmp, 'opensfx.tar');
+        fs.writeFileSync(opensfxFile, opensfxTar);
+        const outDir = path.join(f.tmp, 'out');
+        try {
+            const result = JSON.parse(cli(f, outDir, [
+                '--openmsx', f.openmsxFile, '--openmsx-tracks', f.tracks, '--allow-custom-openmsx',
+                '--opensfx', opensfxFile, '--allow-custom-opensfx',
+            ]));
+            const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'build-manifest.json'), 'utf8'));
+            const trackPath = 'music/openmsx-0.4.2/theme.mp3';
+            assert.deepEqual(fs.readFileSync(path.join(outDir, openmsxPath)), Buffer.from(f.openmsxTar));
+            assert.deepEqual(fs.readFileSync(path.join(outDir, trackPath)), Buffer.from(f.mp3));
+            assert.deepEqual(manifest.optional_assets.openmsx.tracks, {
+                'theme.mid': { path: trackPath, bytes: f.mp3.byteLength, sha256: sha256Hex(f.mp3) },
+            });
+            assert.equal(manifest.optional_assets.openmsx.id, 'openmsx-0.4.2');
+            assert.equal(manifest.optional_assets.opensfx.path, 'baseset/opensfx-1.0.3.tar');
+            assert.equal(result.openmsx.id, 'openmsx-0.4.2');
+        } finally { f.cleanup(); }
+    });
+
+    test('requires OpenMSX tar and tracks together', () => {
+        const f = fixture();
+        try {
+            for (const extra of [['--openmsx', f.openmsxFile], ['--openmsx-tracks', f.tracks]]) {
+                assert.throws(() => cli(f, path.join(f.tmp, `out-${extra[0]}`), extra), (err) =>
+                    /--openmsx(?:-tracks)? requires --openmsx(?:-tracks)?/.test(String(err.stderr)));
+            }
+        } finally { f.cleanup(); }
+    });
+
+    test('rejects uppercase MP3 filenames', () => {
+        const f = fixture();
+        try {
+            fs.renameSync(path.join(f.tracks, 'theme.mp3'), path.join(f.tracks, 'theme.MP3'));
+            assert.throws(() => cli(f, path.join(f.tmp, 'out-uppercase'), [
+                '--openmsx', f.openmsxFile, '--openmsx-tracks', f.tracks, '--allow-custom-openmsx',
+            ]), (err) => /Invalid OpenMSX track filename: theme\.MP3/.test(String(err.stderr)));
+        } finally { f.cleanup(); }
+    });
+
+    test('rejects tracks directories missing an OpenMSX MIDI composition', () => {
+        const f = fixture();
+        try {
+            fs.writeFileSync(f.openmsxFile, makeUstarTar([
+                ['openmsx/theme.mid', 'midi-theme'],
+                ['openmsx/intro.mid', 'midi-intro'],
+            ]));
+            assert.throws(() => cli(f, path.join(f.tmp, 'out-missing-track'), [
+                '--openmsx', f.openmsxFile, '--openmsx-tracks', f.tracks, '--allow-custom-openmsx',
+            ]), (err) => /Missing OpenMSX MP3 tracks for MIDI compositions: intro\.mp3/.test(String(err.stderr)));
+        } finally { f.cleanup(); }
+    });
+
+    test('rejects track symlinks and an unpinned OpenMSX hash', () => {
+        const f = fixture();
+        try {
+            fs.symlinkSync(path.join(f.tracks, 'theme.mp3'), path.join(f.tracks, 'other.mp3'));
+            assert.throws(() => cli(f, path.join(f.tmp, 'out-link'), [
+                '--openmsx', f.openmsxFile, '--openmsx-tracks', f.tracks, '--allow-custom-openmsx',
+            ]), (err) => /symlink/.test(String(err.stderr)));
+            fs.unlinkSync(path.join(f.tracks, 'other.mp3'));
+            assert.throws(() => cli(f, path.join(f.tmp, 'out-hash'), [
+                '--openmsx', f.openmsxFile, '--openmsx-tracks', f.tracks,
+            ]), (err) => /OpenMSX 0\.4\.2 SHA-256 mismatch/.test(String(err.stderr)));
+        } finally { f.cleanup(); }
+    });
+});

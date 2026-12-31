@@ -160,7 +160,9 @@ void MusicSystem::ChangePlaylist(PlaylistChoice pl)
 void MusicSystem::ChangeMusicSet(const std::string &set_name)
 {
 	if (set_name != "NoMusic") {
+	#ifndef __EMSCRIPTEN__
 		InitSoundDriver();
+	#endif
 		InitMusicDriver(true);
 	}
 	BaseMusic::SetSetByName(set_name);

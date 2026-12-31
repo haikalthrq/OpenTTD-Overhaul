@@ -1,6 +1,11 @@
 const SESSION_STORAGE_KEY = 'openttd.lobby.session';
 const INVITE_STORAGE_KEY = 'openttd.lobby.invite';
 const HANDOFF_STORAGE_KEY = 'openttd.lobby.handoff';
+const isEmbedded = typeof window !== 'undefined' && typeof location !== 'undefined' && new URLSearchParams(location.search).get('embed') === '1' && window.parent && window.parent !== window;
+if (isEmbedded && typeof document !== 'undefined') {
+  document.documentElement.classList.add('embed-mode');
+  document.addEventListener('DOMContentLoaded', () => document.body.classList.add('embed-mode'), { once: true });
+}
 
 export function parseInviteHash(hashStr) {
   if (typeof hashStr !== 'string') return null;
@@ -19,7 +24,7 @@ export function parseInviteHash(hashStr) {
 }
 
 export function buildInviteShareUrl(origin, roomId, inviteToken) {
-  return `${String(origin).replace(/\/$/, '')}/#invite=${encodeURIComponent(roomId)}.${encodeURIComponent(inviteToken)}`;
+  return `${String(origin).replace(/\/$/, '')}/lobby#invite=${encodeURIComponent(roomId)}.${encodeURIComponent(inviteToken)}`;
 }
 
 export function buildClientLaunchUrl(buildId, roomId) {
@@ -108,6 +113,18 @@ function initLobby() {
   const createdInviteCallout = byId('created-invite-callout');
   const presetSelect = byId('room-preset-select');
   const presetPreview = byId('preset-preview-box');
+  if (isEmbedded) {
+    document.body.classList.add('embed-mode');
+    const emptyMessage = roomsEmpty.querySelector('p');
+    if (emptyMessage) emptyMessage.textContent = 'No multiplayer servers found. Click Start server below to host a game, or Back to title screen.';
+    roomsEmpty.querySelector('[data-open-create]')?.classList.remove('ottd-btn-green');
+    const soloButton = byId('btn-solo-offline');
+    soloButton.textContent = 'Back to title screen';
+    soloButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.parent.postMessage({ type: 'openttd:close-lobby' }, location.origin);
+    });
+  }
   let submittingCreate = false;
 
   let currentUser = null;
@@ -690,7 +707,11 @@ function initLobby() {
       createdAt: Date.now(),
     };
     sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(handoff));
-    location.assign(buildClientLaunchUrl(room.build_id, room.room_id));
+    const url = buildClientLaunchUrl(room.build_id, room.room_id);
+    if (isEmbedded) {
+      try { window.parent.postMessage({ type: 'openttd:join-room', url }, location.origin); }
+      catch { window.top.location.assign(url); }
+    } else location.assign(url);
   }
   async function performRoomAction(action, roomId) {
     const room = roomById(roomId);
