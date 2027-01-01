@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createRoomOrchestrator } from './orchestrator.mjs';
 import {
     ALLOWED_MAP_SIZES, PRESET_CATALOG, buildRoomManifestForRoom,
     getPresetById, validateRoomCreateOptions,
@@ -13,7 +20,7 @@ import { validateRoomManifest } from '../room-manifest/manifest.mjs';
 async function setup({ storeOptions = {}, apiOptions = {} } = {}) {
     const store = createRoomStore(storeOptions);
     const logs = [];
-    const server = createRoomApiServer({ store, log: (entry) => logs.push(entry), ...apiOptions });
+    const server = createRoomApiServer({ store, allowGuestSessions: true, log: (entry) => logs.push(entry), ...apiOptions });
     await server.ready;
     const address = server.address();
     const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -46,6 +53,171 @@ async function createRoom(baseUrl, token, idempotencyKey, options = {}) {
         'Idempotency-Key': idempotencyKey,
     });
 }
+
+function snapshotFixture(store, room, worldDir, { id = `snapshot-${Date.now()}-${Math.random()}`, trigger = 'manual', bytes = Buffer.from('save data'), created_at = Date.now(), rel_path = `${id}.sav` } = {}) {
+    const filePath = path.join(worldDir, rel_path);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, bytes);
+    const snapshot = store.recordSnapshot({
+        snapshot_id: id, room_id: room.room_id, world_id: room.world_id, world_generation: room.world_generation,
+        filename: path.basename(rel_path), rel_path, sha256: createHashForTest(bytes), size_bytes: bytes.length,
+        trigger, verified: true, manifest_json: '{}', created_at,
+    });
+    return { snapshot, filePath, bytes };
+}
+
+function createHashForTest(bytes) {
+    return createHash('sha256').update(bytes).digest('hex');
+}
+
+test('account sessions use secure 30-day cookies and cookie mutations require same-origin headers', async (t) => {
+    const ctx = await setup({ apiOptions: { allowGuestSessions: false, trustProxy: true } });
+    t.after(() => ctx.close());
+    const config = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
+    assert.equal(config.auth.require_account, true);
+    const guest = await postJson(ctx.baseUrl, '/api/auth/session', { display_name: 'Guest Blocked' });
+    assert.equal(guest.status, 403);
+    assert.equal((await guest.json()).code, 'GUEST_SESSIONS_DISABLED');
+
+    const mismatch = await postJson(ctx.baseUrl, '/api/auth/register', {
+        username: 'cookie-user', password: 'password-one', password_confirm: 'password-two', display_name: 'Cookie User',
+    });
+    assert.equal(mismatch.status, 400);
+    assert.equal((await mismatch.json()).code, 'PASSWORD_MISMATCH');
+    const registered = await postJson(ctx.baseUrl, '/api/auth/register', {
+        username: 'cookie-user', password: 'password-one', password_confirm: 'password-one', display_name: 'Cookie User',
+    }, { 'X-Forwarded-Proto': 'https' });
+    assert.equal(registered.status, 201);
+    const cookie = registered.headers.get('set-cookie');
+    assert.match(cookie, /HttpOnly; SameSite=Lax; Path=\/; Max-Age=2592000; Secure/);
+    const account = await registered.json();
+    const me = await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: cookie.split(';')[0] } });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).user.user_id, account.user.user_id);
+
+    const missingOrigin = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: { Cookie: cookie.split(';')[0] } });
+    assert.equal(missingOrigin.status, 403);
+    assert.equal((await missingOrigin.json()).code, 'CSRF_ORIGIN_REQUIRED');
+    const crossSite = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: {
+        Cookie: cookie.split(';')[0], Origin: ctx.baseUrl, 'Sec-Fetch-Site': 'cross-site',
+    } });
+    assert.equal(crossSite.status, 403);
+    assert.equal((await crossSite.json()).code, 'CSRF_REJECTED');
+    const logout = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: {
+        Cookie: cookie.split(';')[0], Origin: ctx.baseUrl, 'X-Forwarded-Proto': 'https',
+    } });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get('set-cookie'), /Max-Age=0; Secure/);
+    assert.equal(ctx.store.authenticateToken(account.token), null);
+});
+
+test('login returns a session cookie and Turnstile rejects missing verification tokens', async (t) => {
+    const ctx = await setup({ apiOptions: {
+        turnstileSecret: 'secret-test', turnstileSiteKey: 'site-test', turnstileHostnames: ['localhost'],
+        turnstileVerifyUrl: 'http://127.0.0.1:1/siteverify',
+    } });
+    t.after(() => ctx.close());
+    const blocked = await postJson(ctx.baseUrl, '/api/auth/register', {
+        username: 'turnstile-user', password: 'password-one', password_confirm: 'password-one', display_name: 'Turnstile User',
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal((await blocked.json()).code, 'TURNSTILE_FAILED');
+});
+
+
+test('registration requires password_confirm before account creation', async (t) => {
+    const ctx = await setup({ apiOptions: { allowGuestSessions: false } });
+    t.after(() => ctx.close());
+    const response = await postJson(ctx.baseUrl, '/api/auth/register', { username: 'no-confirm', password: 'password-one' });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { code: 'PASSWORD_MISMATCH', error: 'Passwords do not match.' });
+});
+
+test('partial Turnstile configuration fails during API startup', () => {
+    const store = createRoomStore();
+    try {
+        assert.throws(() => createRoomApiServer({ store, turnstileSecret: 'secret', turnstileSiteKey: 'site', turnstileHostnames: [] }), {
+            name: 'TypeError',
+            message: 'Turnstile configuration requires turnstileSiteKey, turnstileSecret, and at least one hostname in turnstileHostnames.',
+        });
+    } finally { store.close(); }
+});
+
+test('Turnstile siteverify accepts only successful matching register and login responses', async (t) => {
+    const responses = new Map();
+    const verifier = http.createServer(async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const token = new URLSearchParams(body).get('response');
+        const result = responses.get(token) ?? { status: 200, body: { success: true, action: 'register', hostname: 'openttd.example' } };
+        res.writeHead(result.status, { 'Content-Type': result.json === false ? 'text/html' : 'application/json' });
+        res.end(result.json === false ? '<html>bad gateway</html>' : JSON.stringify(result.body));
+    });
+    await new Promise((resolve) => verifier.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve, reject) => verifier.close((error) => error ? reject(error) : resolve())));
+    const verifyUrl = `http://127.0.0.1:${verifier.address().port}/siteverify`;
+    const ctx = await setup({ apiOptions: {
+        turnstileSecret: 'secret-test', turnstileSiteKey: 'site-test', turnstileHostnames: ['openttd.example'], turnstileVerifyUrl: verifyUrl,
+    } });
+    t.after(() => ctx.close());
+    const registration = (name, token) => postJson(ctx.baseUrl, '/api/auth/register', {
+        username: name, password: 'password-one', password_confirm: 'password-one', display_name: name, turnstile_token: token,
+    });
+    responses.set('valid-register', { status: 200, body: { success: true, action: 'register', hostname: 'openttd.example' } });
+    const registered = await registration('verified-user', 'valid-register');
+    assert.equal(registered.status, 201);
+    responses.set('valid-login', { status: 200, body: { success: true, action: 'login', hostname: 'openttd.example' } });
+    const login = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'verified-user', password: 'password-one', turnstile_token: 'valid-login' });
+    assert.equal(login.status, 200);
+
+    const rejected = [
+        ['string-false', { status: 200, body: { success: 'false', action: 'register', hostname: 'openttd.example' } }],
+        ['wrong-action', { status: 200, body: { success: true, action: 'login', hostname: 'openttd.example' } }],
+        ['wrong-hostname', { status: 200, body: { success: true, action: 'register', hostname: 'evil.example' } }],
+        ['http-error', { status: 502, body: { success: true, action: 'register', hostname: 'openttd.example' } }],
+        ['html-error', { status: 200, json: false }],
+    ];
+    for (const [token, result] of rejected) {
+        responses.set(token, result);
+        const response = await registration(`rejected-${token}`, token);
+        assert.equal(response.status, 403, token);
+        assert.equal((await response.json()).code, 'TURNSTILE_FAILED', token);
+    }
+});
+
+test('partial Turnstile configurations without site key or hostnames fail at startup', () => {
+    const store = createRoomStore();
+    try {
+        assert.throws(() => createRoomApiServer({ store, turnstileSecret: 'secret', turnstileHostnames: ['openttd.example'] }), TypeError);
+        assert.throws(() => createRoomApiServer({ store, turnstileSecret: 'secret', turnstileSiteKey: 'site', turnstileHostnames: [] }), TypeError);
+    } finally { store.close(); }
+});
+
+test('cookie CSRF accepts same-origin Referer and enforces null and forwarded-host origins', async (t) => {
+    const ctx = await setup({ apiOptions: { allowGuestSessions: false, trustProxy: true } });
+    t.after(() => ctx.close());
+    const registered = await postJson(ctx.baseUrl, '/api/auth/register', {
+        username: 'csrf-edge-user', password: 'password-one', password_confirm: 'password-one', display_name: 'CSRF Edge User',
+    });
+    assert.equal(registered.status, 201);
+    const cookie = registered.headers.get('set-cookie').split(';')[0];
+    const referer = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: { Cookie: cookie, Referer: `${ctx.baseUrl}/account` } });
+    assert.equal(referer.status, 200);
+    const login = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'csrf-edge-user', password: 'password-one' });
+    assert.equal(login.status, 200);
+    const cookie2 = login.headers.get('set-cookie').split(';')[0];
+    const nullOrigin = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: { Cookie: cookie2, Origin: 'null' } });
+    assert.equal(nullOrigin.status, 403);
+
+    const matching = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: {
+        Cookie: cookie2, Origin: 'https://front.example', 'X-Forwarded-Host': 'front.example',
+    } });
+    assert.equal(matching.status, 200);
+    const mismatched = await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: {
+        Cookie: cookie2, Origin: 'https://evil.example', 'X-Forwarded-Host': 'front.example',
+    } });
+    assert.equal(mismatched.status, 403);
+});
 
 function makeMaskedBinaryFrame(payload) {
     const mask = Buffer.from([0x13, 0x37, 0x42, 0x99]);
@@ -613,6 +785,140 @@ test('snapshot storage supports verified lookup and owner/admin source checks', 
         const cloned = store.createRoomIdempotent({ ownerId: admin.user.user_id, idempotencyKey: 'source-admin', options: { name: 'Admin Copy', source_snapshot_id: 'snapshot_0001' } });
         assert.ok(cloned.room.room_id);
     } finally { store.close(); }
+});
+
+test('upgrades an old snapshots CHECK constraint and preserves existing rows', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-snapshot-migration-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, 'rooms.sqlite');
+    const initial = createRoomStore({ dbPath });
+    const owner = initial.createUserSession({ displayName: 'Migration Owner' });
+    const room = initial.createRoomIdempotent({ ownerId: owner.user.user_id, idempotencyKey: 'migration-room', options: { name: 'Migration Room' } }).room;
+    initial.close();
+    const oldDb = new DatabaseSync(dbPath);
+    oldDb.exec(`
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE snapshots;
+        CREATE TABLE snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+            world_id TEXT NOT NULL,
+            world_generation INTEGER NOT NULL,
+            filename TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            trigger TEXT NOT NULL CHECK(trigger IN ('autosave', 'pre_sleep', 'manual', 'pre_migration')),
+            verified INTEGER NOT NULL DEFAULT 0,
+            manifest_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        INSERT INTO snapshots VALUES ('legacy-manual', '${room.room_id}', '${room.world_id}', 1, 'manual.sav', 'save/manual.sav', '${'a'.repeat(64)}', 7, 'manual', 1, '{}', 123);
+    `);
+    oldDb.close();
+    const upgraded = createRoomStore({ dbPath });
+    try {
+        const rows = upgraded.listSnapshots(room.room_id);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].snapshot_id, 'legacy-manual');
+        assert.equal(rows[0].trigger, 'manual');
+        assert.doesNotThrow(() => upgraded.recordSnapshot({
+            snapshot_id: 'new-download', room_id: room.room_id, world_id: room.world_id, world_generation: 1,
+            filename: 'download.sav', rel_path: 'save/download.sav', sha256: 'b'.repeat(64), size_bytes: 12,
+            trigger: 'download', verified: true, manifest_json: '{}',
+        }));
+    } finally { upgraded.close(); }
+});
+
+test('room save downloads capture once, reuse verified fallbacks, and enforce room access', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-save-api-'));
+    const worldDir = path.join(root, 'world');
+    let captureCalls = 0;
+    let captureDelay = 20;
+    let captureFails = false;
+    let ctx;
+    const orchestrator = {
+        resolveSnapshotPath(_room, snapshot) {
+            const filePath = path.resolve(worldDir, snapshot.rel_path);
+            if (!filePath.startsWith(`${worldDir}${path.sep}`) || !fs.existsSync(filePath) || fs.lstatSync(filePath).isSymbolicLink()) return null;
+            return { filePath, size: fs.statSync(filePath).size };
+        },
+        async saveSnapshot(roomId, trigger) {
+            captureCalls++;
+            assert.equal(trigger, 'download');
+            await new Promise((resolve) => setTimeout(resolve, captureDelay));
+            if (captureFails) throw new Error('transient save failure');
+            const room = ctx.store.getRoomInternal(roomId);
+            snapshotFixture(ctx.store, room, worldDir, { id: `captured-${captureCalls}`, trigger: 'download', created_at: Date.now(), bytes: Buffer.from('fresh download') });
+        },
+    };
+    ctx = await setup({ apiOptions: { orchestrator, roomSaveReuseWindowMs: 30000 } });
+    t.after(async () => { await ctx.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const owner = await createSession(ctx.baseUrl, 'Save Owner');
+    const publicRoom = (await (await createRoom(ctx.baseUrl, owner.token, 'download-public', { name: 'Public Save' })).json()).room;
+    ctx.store.updateRoomState(publicRoom.room_id, { status: 'ready' });
+
+    const [download1, download2] = await Promise.all([
+        fetch(`${ctx.baseUrl}/api/rooms/${publicRoom.room_id}/save`, { headers: { Authorization: `Bearer ${owner.token}` } }),
+        fetch(`${ctx.baseUrl}/api/rooms/${publicRoom.room_id}/save`, { headers: { Authorization: `Bearer ${owner.token}` } }),
+    ]);
+    assert.equal(download1.status, 200);
+    assert.equal(download2.status, 200);
+    assert.equal(captureCalls, 1);
+    assert.match(download1.headers.get('content-disposition'), /^attachment;/);
+    assert.equal(download1.headers.get('x-snapshot-sha256'), createHashForTest(Buffer.from('fresh download')));
+    assert.deepEqual(Buffer.from(await download1.arrayBuffer()), Buffer.from('fresh download'));
+
+    captureFails = true;
+    const oldBytes = Buffer.from('verified fallback');
+    const fallbackRoom = (await (await createRoom(ctx.baseUrl, owner.token, 'download-fallback', { name: 'Fallback Save' })).json()).room;
+    ctx.store.updateRoomState(fallbackRoom.room_id, { status: 'ready' });
+    const fallback = snapshotFixture(ctx.store, fallbackRoom, worldDir, { id: 'fallback', trigger: 'manual', bytes: oldBytes, created_at: Date.now() - 60000 });
+    const fallbackResponse = await fetch(`${ctx.baseUrl}/api/rooms/${fallbackRoom.room_id}/save`, { headers: { Authorization: `Bearer ${owner.token}` } });
+    assert.equal(fallbackResponse.status, 200);
+    assert.deepEqual(Buffer.from(await fallbackResponse.arrayBuffer()), fallback.bytes);
+
+    const player = await createSession(ctx.baseUrl, 'Save Player');
+    const playerDownload = await fetch(`${ctx.baseUrl}/api/rooms/${publicRoom.room_id}/save`, { headers: { Authorization: `Bearer ${player.token}` } });
+    assert.equal(playerDownload.status, 200);
+
+    const privateBody = await (await createRoom(ctx.baseUrl, owner.token, 'download-private', { name: 'Private Save', visibility: 'private' })).json();
+    const privateRoom = privateBody.room;
+    ctx.store.updateRoomState(privateRoom.room_id, { status: 'ready' });
+    snapshotFixture(ctx.store, privateRoom, worldDir, { id: 'private-snapshot', bytes: Buffer.from('private') });
+    const invited = await fetch(`${ctx.baseUrl}/api/rooms/${privateRoom.room_id}/save`, { headers: { Authorization: `Bearer ${player.token}`, 'X-Room-Invite': privateBody.invite_token } });
+    assert.equal(invited.status, 200);
+    const outsider = await createSession(ctx.baseUrl, 'Save Outsider');
+    const denied = await fetch(`${ctx.baseUrl}/api/rooms/${privateRoom.room_id}/save`, { headers: { Authorization: `Bearer ${outsider.token}` } });
+    assert.equal(denied.status, 404);
+
+    const crossRoom = (await (await createRoom(ctx.baseUrl, owner.token, 'download-cross-site', { name: 'Cross Site Save' })).json()).room;
+    ctx.store.updateRoomState(crossRoom.room_id, { status: 'ready' });
+    snapshotFixture(ctx.store, crossRoom, worldDir, { id: 'cross-site-old', created_at: Date.now() - 60000 });
+    const beforeCrossSite = captureCalls;
+    const crossSite = await fetch(`${ctx.baseUrl}/api/rooms/${crossRoom.room_id}/save`, { headers: { Authorization: `Bearer ${owner.token}`, 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(crossSite.status, 200);
+    assert.equal(captureCalls, beforeCrossSite);
+});
+
+test('room save download rejects a symlink snapshot resolved by the real orchestrator', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-save-symlink-'));
+    const ctx = await setup();
+    t.after(async () => { await ctx.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const owner = await createSession(ctx.baseUrl, 'Symlink Owner');
+    const room = (await (await createRoom(ctx.baseUrl, owner.token, 'symlink-save', { name: 'Symlink Room' })).json()).room;
+    const worldDir = path.join(root, 'worlds', room.world_id);
+    fs.mkdirSync(path.join(worldDir, 'save'), { recursive: true });
+    const outside = path.join(root, 'outside.sav');
+    fs.writeFileSync(outside, 'outside');
+    fs.symlinkSync(outside, path.join(worldDir, 'save', 'linked.sav'));
+    snapshotFixture(ctx.store, room, worldDir, { id: 'symlink-snapshot', rel_path: 'save/linked.sav' });
+    const orchestrator = createRoomOrchestrator({ store: ctx.store, dataRoot: root });
+    const server = createRoomApiServer({ store: ctx.store, allowGuestSessions: true, orchestrator });
+    await server.ready;
+    t.after(() => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/rooms/${room.room_id}/save`, { headers: { Authorization: `Bearer ${owner.token}` } });
+    assert.equal(response.status, 404);
 });
 
 test('API security headers, origin enforcement, invalid JSON, and body limits are applied', async (t) => {

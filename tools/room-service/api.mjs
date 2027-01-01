@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
+import { pipeline } from 'node:stream';
 import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { sanitizePublicError } from './store.mjs';
 import {
     ALLOWED_LANDSCAPES, ALLOWED_MAP_SIZES, MAX_PLAYERS, MAX_STARTING_YEAR,
@@ -50,6 +52,22 @@ function bearerToken(req) {
     if (typeof header !== 'string') return null;
     const match = /^Bearer ([^\s]+)$/i.exec(header);
     return match?.[1] ?? null;
+}
+
+function cookieSessionToken(req) {
+    const header = req.headers.cookie;
+        if (typeof header !== 'string') return null;
+    for (const pair of header.split(';')) {
+        const equalsAt = pair.indexOf('=');
+        if (equalsAt < 0 || pair.slice(0, equalsAt).trim() !== 'openttd_session') continue;
+        const raw = pair.slice(equalsAt + 1).trim();
+        if (raw.length > 512) return null;
+        try {
+            const token = decodeURIComponent(raw);
+            return token.length <= 512 ? token || null : null;
+        } catch { continue; }
+    }
+    return null;
 }
 
 async function readJsonBody(req) {
@@ -109,17 +127,37 @@ export function createRoomApiServer(options = {}) {
         cloudSaves = null,
         healthDetailsProvider = null,
         onResponse = null,
+        allowGuestSessions = false,
+        turnstileSiteKey = null,
+        turnstileSecret = null,
+        turnstileHostnames = [],
+        turnstileVerifyUrl = 'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+        cookieSecure = null,
+        roomSaveReuseWindowMs = 30000,
+        roomSaveCaptureRateLimitPerMin = 2,
     } = options;
     if (!store) throw new TypeError('createRoomApiServer requires a room store.');
     if (isPresetAvailable !== null && typeof isPresetAvailable !== 'function') throw new TypeError('isPresetAvailable must be a function or null.');
     if (!Number.isInteger(authRateLimitPerMin) || authRateLimitPerMin < 0) throw new TypeError('authRateLimitPerMin must be a non-negative integer.');
     if (!Number.isInteger(loginUsernameRateLimitPerMin) || loginUsernameRateLimitPerMin < 0) throw new TypeError('loginUsernameRateLimitPerMin must be a non-negative integer.');
     if (typeof trustProxy !== 'boolean') throw new TypeError('trustProxy must be a boolean.');
+    if (!Number.isInteger(roomSaveReuseWindowMs) || roomSaveReuseWindowMs < 0) throw new TypeError('roomSaveReuseWindowMs must be a non-negative integer.');
+    if (!Number.isInteger(roomSaveCaptureRateLimitPerMin) || roomSaveCaptureRateLimitPerMin < 0) throw new TypeError('roomSaveCaptureRateLimitPerMin must be a non-negative integer.');
+
+    const expectedTurnstileHostnames = new Set((Array.isArray(turnstileHostnames) ? turnstileHostnames : String(turnstileHostnames || '').split(','))
+        .map((hostname) => String(hostname).trim().toLowerCase()).filter(Boolean));
+    const hasTurnstileSecret = typeof turnstileSecret === 'string' && turnstileSecret.trim().length > 0;
+    const hasTurnstileSiteKey = typeof turnstileSiteKey === 'string' && turnstileSiteKey.trim().length > 0;
+    if ((hasTurnstileSecret !== hasTurnstileSiteKey) || (hasTurnstileSecret && expectedTurnstileHostnames.size === 0)) throw new TypeError('Turnstile configuration requires turnstileSiteKey, turnstileSecret, and at least one hostname in turnstileHostnames.');
+    const turnstileEnabled = typeof turnstileSecret === 'string' && turnstileSecret.trim().length > 0
+        && typeof turnstileSiteKey === 'string' && turnstileSiteKey.trim().length > 0;
 
     const originAllowlist = new Set(allowedOrigins);
     const authRequestTimesByBucket = new Map();
     const loginRequestTimesByUsername = new Map();
     let activeCloudSaves = cloudSaves;
+    const roomSaveCaptureInFlight = new Map();
+    const roomSaveCaptureTimes = new Map();
     const writeLog = (fields) => {
         try { log(sanitizeLogFields(fields)); } catch {}
     };
@@ -184,6 +222,41 @@ export function createRoomApiServer(options = {}) {
         json(res, 503, { code: 'CLOUD_SAVES_UNAVAILABLE', error: 'Cloud saves are unavailable.' }, extraHeaders);
     }
 
+    function isSecureRequest(req) {
+        if (typeof cookieSecure === 'boolean') return cookieSecure;
+        const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+        return Boolean(req.socket?.encrypted) || (trustProxy && forwarded === 'https');
+    }
+
+    function buildSessionCookie(req, token, maxAgeSec) {
+        return `openttd_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${isSecureRequest(req) ? '; Secure' : ''}`;
+    }
+
+    function buildClearSessionCookie(req) {
+        return `openttd_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isSecureRequest(req) ? '; Secure' : ''}`;
+    }
+
+    async function verifyTurnstile(req, body, expectedAction) {
+        if (typeof turnstileSecret !== 'string' || turnstileSecret.trim().length === 0) return true;
+        const token = typeof body.turnstile_token === 'string' ? body.turnstile_token : body['cf-turnstile-response'];
+        if (typeof token !== 'string' || token.length === 0 || token.length > 2048 || expectedTurnstileHostnames.size === 0) return false;
+        const form = new URLSearchParams({ secret: turnstileSecret, response: token });
+        const clientIp = getClientIp(req);
+        if (isIP(clientIp)) form.set('remoteip', clientIp);
+        try {
+            const response = await fetch(turnstileVerifyUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: form,
+                signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok) return false;
+            const result = await response.json();
+            return result?.success === true && result.action === expectedAction
+                && typeof result.hostname === 'string' && expectedTurnstileHostnames.has(result.hostname.toLowerCase());
+        } catch { return false; }
+    }
+
     async function handleApiRequest(req, res) {
         const method = String(req.method || 'GET').toUpperCase();
         let url;
@@ -196,14 +269,15 @@ export function createRoomApiServer(options = {}) {
         }
         const origin = req.headers.origin;
         const stateChanging = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+        const cookieAuthHint = !bearerToken(req) && Boolean(cookieSessionToken(req));
         const extraHeaders = {};
         if (origin && originAllowlist.has(origin)) {
             extraHeaders['Access-Control-Allow-Origin'] = origin;
             extraHeaders.Vary = 'Origin';
         }
         if (origin && stateChanging && originAllowlist.size > 0 && !originAllowlist.has(origin)) {
-            json(res, 403, { error: 'Origin not allowed.' });
-            writeLog({ event: 'request_rejected', method, path: pathname, status: 403 });
+            json(res, 403, cookieAuthHint ? { code: 'CSRF_REJECTED', error: 'Origin not allowed.' } : { error: 'Origin not allowed.' });
+            writeLog({ event: 'request_rejected', method, path: pathname, status: 403, code: cookieAuthHint ? 'CSRF_REJECTED' : undefined });
             return;
         }
         if (origin !== undefined && stateChanging && originAllowlist.size === 0) {
@@ -211,9 +285,9 @@ export function createRoomApiServer(options = {}) {
             if (typeof origin === 'string' && origin !== 'null') {
                 try { originHost = new URL(origin).host.toLowerCase(); } catch {}
             }
-            const requestHost = String(req.headers.host || '').toLowerCase();
+            const requestHost = String(trustProxy && req.headers['x-forwarded-host'] ? String(req.headers['x-forwarded-host']).split(',')[0].trim() : req.headers.host || '').toLowerCase();
             if (!originHost || !requestHost || originHost !== requestHost) {
-                json(res, 403, { error: 'Origin not allowed.' });
+                json(res, 403, cookieAuthHint ? { code: 'CSRF_REJECTED', error: 'Origin not allowed.' } : { error: 'Origin not allowed.' });
                 writeLog({ event: 'request_rejected', method, path: pathname, status: 403 });
                 return;
             }
@@ -224,11 +298,44 @@ export function createRoomApiServer(options = {}) {
             return;
         }
 
-        const authRaw = bearerToken(req);
+        const bearer = bearerToken(req);
+        const cookieTok = cookieSessionToken(req);
+        const authRaw = bearer ?? cookieTok;
+        const usedCookieAuth = !bearer && Boolean(cookieTok);
         const user = authRaw ? store.authenticateToken(authRaw) : null;
+        if (stateChanging && usedCookieAuth) {
+            if (String(req.headers['sec-fetch-site'] || '').trim().toLowerCase() === 'cross-site') {
+                json(res, 403, { code: 'CSRF_REJECTED', error: 'Cross-site request rejected.' }, extraHeaders);
+                writeLog({ event: 'request_rejected', method, path: pathname, status: 403, code: 'CSRF_REJECTED' });
+                return;
+            }
+            let candidateOrigin = null;
+            try {
+                if (typeof origin === 'string') candidateOrigin = new URL(origin).origin;
+                else if (typeof req.headers.referer === 'string') candidateOrigin = new URL(req.headers.referer).origin;
+            } catch {}
+            if (!candidateOrigin || candidateOrigin === 'null') {
+                json(res, 403, { code: 'CSRF_ORIGIN_REQUIRED', error: 'Same-origin Origin or Referer header is required for cookie-authenticated requests.' }, extraHeaders);
+                writeLog({ event: 'request_rejected', method, path: pathname, status: 403, code: 'CSRF_ORIGIN_REQUIRED' });
+                return;
+            }
+            let candidate;
+            try { candidate = new URL(candidateOrigin); } catch {}
+            const forwardedHost = trustProxy && req.headers['x-forwarded-host']
+                ? String(req.headers['x-forwarded-host']).split(',')[0].trim()
+                : String(req.headers.host || '');
+            const allowed = candidate && (originAllowlist.size > 0
+                ? originAllowlist.has(candidateOrigin)
+                : candidate.host.toLowerCase() === forwardedHost.toLowerCase());
+            if (!allowed) {
+                json(res, 403, { code: 'CSRF_REJECTED', error: 'Origin not allowed.' }, extraHeaders);
+                writeLog({ event: 'request_rejected', method, path: pathname, status: 403, code: 'CSRF_REJECTED' });
+                return;
+            }
+        }
         const needUser = () => {
             if (!user) {
-                json(res, 401, { error: 'Authentication required.' }, extraHeaders);
+                json(res, 401, { error: 'Authentication required.' }, usedCookieAuth ? { ...extraHeaders, 'Set-Cookie': buildClearSessionCookie(req) } : extraHeaders);
                 return false;
             }
             return true;
@@ -245,7 +352,7 @@ export function createRoomApiServer(options = {}) {
             return true;
         };
         const inviteToken = typeof req.headers['x-room-invite'] === 'string' ? req.headers['x-room-invite'] : null;
-        const roomMatch = pathname.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)(?:\/(manifest|invite\/rotate|invite\/revoke|members(?:\/([a-zA-Z0-9_-]+))?|sessions|sleep|wake|snapshots))?$/);
+        const roomMatch = pathname.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)(?:\/(manifest|invite\/rotate|invite\/revoke|members(?:\/([a-zA-Z0-9_-]+))?|sessions|sleep|wake|snapshots|save))?$/);
         const roomId = roomMatch?.[1] ?? null;
         const subpath = roomMatch?.[2] ?? null;
         const memberUserId = roomMatch?.[3] ?? null;
@@ -257,6 +364,7 @@ export function createRoomApiServer(options = {}) {
                     build_launch_path: buildLaunchPath || `/builds/${defaultBuildId}/openttd.html`,
                     ws_path_prefix: wsPathPrefix,
                     cloud_saves: activeCloudSaves ? activeCloudSaves.getQuotaConfig() : { enabled: false },
+                    auth: { require_account: !allowGuestSessions, turnstile_enabled: Boolean(turnstileEnabled), turnstile_site_key: turnstileEnabled ? turnstileSiteKey : null },
                 }, extraHeaders);
             } else if (method === 'GET' && pathname === '/api/health') {
                 json(res, 200, { ok: true, service: 'openttd-room-api', ...(healthDetailsProvider ? healthDetailsProvider(req) : {}) }, extraHeaders);
@@ -272,6 +380,14 @@ export function createRoomApiServer(options = {}) {
             } else if (method === 'POST' && pathname === '/api/auth/register') {
                 if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:register')) return;
                 const body = await readJsonBody(req);
+                if (typeof body.password_confirm !== 'string' || body.password_confirm !== body.password) {
+                    json(res, 400, { code: 'PASSWORD_MISMATCH', error: 'Passwords do not match.' }, extraHeaders);
+                    return;
+                }
+                if (!await verifyTurnstile(req, body, 'register')) {
+                    json(res, 403, { code: 'TURNSTILE_FAILED', error: 'Security verification failed. Please complete the challenge and try again.' }, extraHeaders);
+                    return;
+                }
                 const isServerAdmin = Boolean(allowServerAdminBootstrap && adminBootstrapSecret && adminSecretMatches(body.admin_secret, adminBootstrapSecret));
                 const account = await store.registerAccount({
                     username: body.username,
@@ -279,21 +395,31 @@ export function createRoomApiServer(options = {}) {
                     displayName: body.display_name,
                     isServerAdmin,
                 });
-                json(res, 201, account, extraHeaders);
+                const maxAgeSec = Math.max(1, Math.floor((store.getSessionTtlMs?.() ?? 2592000000) / 1000));
+                json(res, 201, account, { ...extraHeaders, 'Set-Cookie': buildSessionCookie(req, account.token, maxAgeSec) });
                 writeLog({ event: 'account_registered', user_id: account.user.user_id, is_server_admin: isServerAdmin, status: 201 });
             } else if (method === 'POST' && pathname === '/api/auth/login') {
                 if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:login')) return;
                 const body = await readJsonBody(req);
+                if (!await verifyTurnstile(req, body, 'login')) {
+                    json(res, 403, { code: 'TURNSTILE_FAILED', error: 'Security verification failed. Please complete the challenge and try again.' }, extraHeaders);
+                    return;
+                }
                 if (!rateLimitLoginUsername(body.username, res, pathname, extraHeaders)) return;
                 const account = await store.authenticateAccount({ username: body.username, password: body.password });
-                json(res, 200, account, extraHeaders);
+                const maxAgeSec = Math.max(1, Math.floor((store.getSessionTtlMs?.() ?? 2592000000) / 1000));
+                json(res, 200, account, { ...extraHeaders, 'Set-Cookie': buildSessionCookie(req, account.token, maxAgeSec) });
                 writeLog({ event: 'account_authenticated', user_id: account.user.user_id, status: 200 });
             } else if (method === 'POST' && pathname === '/api/auth/logout') {
                 if (!needUser()) return;
                 store.revokeSessionToken(authRaw);
-                json(res, 200, { ok: true }, extraHeaders);
+                json(res, 200, { ok: true }, { ...extraHeaders, 'Set-Cookie': buildClearSessionCookie(req) });
                 writeLog({ event: 'session_revoked', user_id: user.user_id, status: 200 });
             } else if (method === 'POST' && pathname === '/api/auth/session') {
+                if (!allowGuestSessions) {
+                    json(res, 403, { code: 'GUEST_SESSIONS_DISABLED', error: 'Guest sessions are disabled. Please sign in or register an account.' }, extraHeaders);
+                    return;
+                }
                 if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:session')) return;
                 const body = await readJsonBody(req);
                 if (typeof body.display_name !== 'string' || body.display_name.trim().length < 2 || body.display_name.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(body.display_name)) {
@@ -375,9 +501,7 @@ export function createRoomApiServer(options = {}) {
                     'X-Save-Codec': revision.codec,
                     ...extraHeaders,
                 });
-                const stream = fs.createReadStream(filePath);
-                stream.on('error', () => res.destroy());
-                stream.pipe(res);
+                pipeline(fs.createReadStream(filePath), res, (err) => { if (err && !res.writableEnded) res.destroy(); });
                 writeLog({ event: 'cloud_save_downloaded', user_id: user.user_id, slot: revision.slot, revision_id: revision.revision_id, status: 200 });
                 return;
             } else if (method === 'POST' && /^\/api\/cloud-saves\/slots\/[^/]+\/conflicts\/[^/]+\/resolve$/.test(pathname)) {
@@ -574,6 +698,78 @@ export function createRoomApiServer(options = {}) {
                 else if (orchestrator?.sleepRoom) await orchestrator.sleepRoom(roomId);
                 store.deleteRoom(roomId, user);
                 json(res, 200, { ok: true, room_id: roomId, status: 'stopped' }, extraHeaders);
+            } else if (roomId && method === 'GET' && subpath === 'save') {
+                if (!needUser()) return;
+                const access = store.resolveRoomAccess(roomId, user, { inviteToken });
+                if (!access.allowed || !access.room || access.room.deleted_at !== null) {
+                    json(res, 404, { error: 'Room not found.' }, extraHeaders);
+                    return;
+                }
+                if (!orchestrator || typeof orchestrator.resolveSnapshotPath !== 'function') {
+                    json(res, 501, { error: 'Room save download is unavailable.' }, extraHeaders);
+                    return;
+                }
+                let snapshot = store.getLatestVerifiedSnapshot(roomId);
+                const ageMs = snapshot ? Date.now() - Number(snapshot.created_at || 0) : Infinity;
+                const crossSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase() === 'cross-site';
+                const wantsCapture = access.room.status === 'ready' && typeof orchestrator.saveSnapshot === 'function'
+                    && (!snapshot || !Number.isFinite(ageMs) || ageMs > roomSaveReuseWindowMs);
+                const captureKey = `${user.user_id}:${roomId}`;
+                const priorCaptures = (roomSaveCaptureTimes.get(captureKey) || []).filter((timestamp) => timestamp > Date.now() - 60000);
+                const captureLimited = roomSaveCaptureRateLimitPerMin > 0 && priorCaptures.length >= roomSaveCaptureRateLimitPerMin;
+                if (wantsCapture && !crossSite && captureLimited && !snapshot) {
+                    json(res, 429, { code: 'RATE_LIMITED', error: 'Room save capture rate limit exceeded.' }, { ...extraHeaders, 'Retry-After': '60' });
+                    return;
+                }
+                if (wantsCapture && !crossSite && !captureLimited) {
+                    let capture = roomSaveCaptureInFlight.get(roomId);
+                    if (!capture) {
+                        priorCaptures.push(Date.now());
+                        roomSaveCaptureTimes.set(captureKey, priorCaptures);
+                        capture = Promise.resolve().then(() => orchestrator.saveSnapshot(roomId, 'download'))
+                            .finally(() => { if (roomSaveCaptureInFlight.get(roomId) === capture) roomSaveCaptureInFlight.delete(roomId); });
+                        roomSaveCaptureInFlight.set(roomId, capture);
+                    }
+                    try {
+                        await capture;
+                        snapshot = store.getLatestVerifiedSnapshot(roomId);
+                    } catch {
+                        if (!snapshot) {
+                            json(res, 503, { code: 'SNAPSHOT_UNAVAILABLE', error: 'No verified room save is available yet. Try again shortly.' }, extraHeaders);
+                            return;
+                        }
+                    }
+                }
+                if (!snapshot) {
+                    if (crossSite) {
+                        json(res, 403, { code: 'CSRF_REJECTED', error: 'Cross-site save downloads are not allowed.' }, extraHeaders);
+                        writeLog({ event: 'request_rejected', method, path: pathname, status: 403, code: 'CSRF_REJECTED' });
+                        return;
+                    }
+                    json(res, 404, { code: 'SNAPSHOT_NOT_FOUND', error: 'No verified room save exists for this server yet.' }, extraHeaders);
+                    return;
+                }
+                const resolved = orchestrator.resolveSnapshotPath(access.room, snapshot);
+                if (!resolved) {
+                    json(res, 404, { code: 'SNAPSHOT_FILE_MISSING', error: 'Snapshot file is unavailable.' }, extraHeaders);
+                    return;
+                }
+                const roomName = String(access.room.name || '').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || `room-${roomId}`;
+                const headers = {
+                    ...extraHeaders,
+                    'Content-Type': 'application/octet-stream',
+                    'Content-Length': String(resolved.size),
+                    'Content-Disposition': `attachment; filename="${roomName}.sav"`,
+                    'X-Content-Type-Options': 'nosniff',
+                    'Referrer-Policy': 'no-referrer',
+                    'Cache-Control': 'no-store',
+                    'X-Snapshot-Id': snapshot.snapshot_id,
+                    'X-Snapshot-Sha256': snapshot.sha256,
+                };
+                res.writeHead(200, headers);
+                pipeline(fs.createReadStream(resolved.filePath), res, (err) => { if (err && !res.writableEnded) res.destroy(); });
+                writeLog({ event: 'room_save_downloaded', room_id: roomId, user_id: user.user_id, snapshot_id: snapshot.snapshot_id, status: 200 });
+                return;
             } else if (roomId && method === 'GET' && subpath === 'snapshots') {
                 if (!needUser()) return;
                 const access = store.resolveRoomAccess(roomId, user);

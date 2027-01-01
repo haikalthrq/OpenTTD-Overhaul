@@ -94,6 +94,7 @@
     var roomDisconnectTimer = null;
     var roomEverConnected = false;
     var roomRejoinRunning = false;
+    var currentAuthUser = null;
     var currentBookmarkView = { in_game: false, world_key: '', stations: [] };
     var companyReserveEnabled = false;
     var lastOfflineStatus = {
@@ -113,6 +114,25 @@
         }
         return document.getElementById(id);
     }
+
+    var authConfig = { require_account: false, turnstile_enabled: false, turnstile_site_key: '' }, authGateLocked = false, offlineSolo = false, authGateMode = 'login', turnstileToken = '', turnstileWidgetId = null, turnstileWidgetTarget = null, turnstileWidgetMode = null, activeRoomContext = null;
+    var refreshLandscapePrompt = function() {};
+    function saveAuthProfile(user) {
+        if (!user || user.account_type !== 'registered') return;
+        var existing = readAuthProfile();
+        if (existing && existing.user_id === user.user_id && existing.username === user.username && existing.display_name === user.display_name && existing.account_type === user.account_type) return;
+        try { window.localStorage.setItem('openttd.auth.profile', JSON.stringify({ user_id: user.user_id, username: user.username, display_name: user.display_name, account_type: user.account_type, cached_at: Date.now() })); } catch (_err) {}
+    }
+    function readAuthProfile() { try { var p = JSON.parse(window.localStorage.getItem('openttd.auth.profile') || 'null'); return p && p.account_type === 'registered' && p.username ? p : null; } catch (_err) { return null; } }
+    function updateAuthHud(user, offline) { var b=getEl('hud-account-badge'),s=getEl('btn-hud-signout'); if(b){b.textContent=user?(offline?'Offline: ':'')+(user.display_name||user.username||'Account'):'';b.hidden=!user;} if(s)s.hidden=!user||offline; }
+    function openAuthGate(message, offlineMessage) { authGateLocked=Boolean(authConfig.require_account);var d=getEl('auth-gate-dialog'),closeButton=getEl('btn-auth-gate-close');if(closeButton)closeButton.hidden=authGateLocked;if(d)d.setAttribute('closedby',authGateLocked?'none':'any');if(typeof document!=='undefined'&&document&&document.body&&document.body.classList)document.body.classList.toggle('auth-gate-active',true);var bar=getEl('auth-gate-offline-bar'),offlineButton=getEl('btn-auth-offline-solo'),cached=readAuthProfile();if(bar)bar.hidden=!offlineMessage;if(offlineButton)offlineButton.hidden=!(navigator.onLine===false&&cached);if(getEl('auth-gate-offline-text'))getEl('auth-gate-offline-text').textContent=offlineMessage||'';if(message)setFeedback('auth-gate-feedback',message,'error');if(d&&!d.open){if(d.showModal)d.showModal();else d.open=true;}if(authConfig.turnstile_enabled)renderAuthTurnstile(); }
+    function closeAuthGate() { authGateLocked=false;if(typeof document!=='undefined'&&document&&document.body&&document.body.classList)document.body.classList.toggle('auth-gate-active',false);var d=getEl('auth-gate-dialog');if(d&&d.open&&d.close)d.close();refreshLandscapePrompt(); }
+    function setAuthGateMode(mode) { authGateMode=mode==='register'?'register':'login';var r=authGateMode==='register';if(getEl('auth-gate-title'))getEl('auth-gate-title').textContent=r?'OpenTTD Overhaul — Register':'OpenTTD Overhaul — Sign In';if(getEl('btn-auth-tab-login'))getEl('btn-auth-tab-login').setAttribute('aria-selected',r?'false':'true');if(getEl('btn-auth-tab-register'))getEl('btn-auth-tab-register').setAttribute('aria-selected',r?'true':'false');if(getEl('auth-gate-confirm-group'))getEl('auth-gate-confirm-group').hidden=!r;if(getEl('auth-gate-username-hint'))getEl('auth-gate-username-hint').hidden=!r;if(getEl('btn-auth-gate-submit'))getEl('btn-auth-gate-submit').textContent=r?'Create Account':'Sign In';if(getEl('auth-gate-password'))getEl('auth-gate-password').autocomplete=r?'new-password':'current-password';if(turnstileWidgetId!==null&&window.turnstile&&window.turnstile.remove)window.turnstile.remove(turnstileWidgetId);turnstileWidgetId=null;turnstileWidgetTarget=null;turnstileWidgetMode=null;turnstileToken='';if(authConfig.turnstile_enabled)renderAuthTurnstile(); }
+    async function renderAuthTurnstile() { if(!authConfig.turnstile_enabled||!authConfig.turnstile_site_key)return;if(getEl('auth-gate-turnstile-wrap'))getEl('auth-gate-turnstile-wrap').hidden=false;if(!window.turnstile){if(!window._openttdTsPromise)window._openttdTsPromise=new Promise(function(resolve){var s=document.createElement('script');s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';s.async=true;s.defer=true;s.onload=resolve;s.onerror=function(){window._openttdTsPromise=null;setFeedback('auth-gate-feedback','Could not load Cloudflare security verification. Check your connection and retry.','error');resolve();};(document.head||document.body).appendChild(s);});await window._openttdTsPromise;}if(!window.turnstile||!window.turnstile.render)return;var target=getEl('auth-gate-turnstile-widget'),mode=authGateMode==='register'?'register':'login';if(turnstileWidgetId!==null){if(turnstileWidgetTarget===target&&turnstileWidgetMode===mode)return;if(window.turnstile.remove)window.turnstile.remove(turnstileWidgetId);turnstileWidgetId=null;}turnstileWidgetTarget=target;turnstileWidgetMode=mode;turnstileWidgetId=window.turnstile.render(target,{sitekey:authConfig.turnstile_site_key,action:mode,theme:'dark',callback:function(t){turnstileToken=t||'';},'expired-callback':function(){turnstileToken='';},'error-callback':function(){turnstileToken='';}}); }
+    function getAuthState(){return {user:currentAuthUser,config:Object.assign({},authConfig),locked:authGateLocked,offlineSolo:offlineSolo};}
+    async function initAuthGate(){try{if(navigator.onLine===false)throw new Error('offline');var c=await fetch('/api/config',{credentials:'same-origin',cache:'no-store'});var cd=c&&c.ok?await c.json():null;if(!cd||!cd.auth)return getAuthState();var a=cd.auth;authConfig={require_account:!!(a&&a.require_account===true),turnstile_enabled:!!(a&&a.turnstile_enabled),turnstile_site_key:a&&a.turnstile_site_key||''};var m=await fetch('/api/auth/me',{credentials:'same-origin',cache:'no-store'});if(m.status===401){currentAuthUser=null;updateAuthHud(null);if(authConfig.require_account)openAuthGate();return getAuthState();}if(!m.ok){if(!authConfig.require_account)return getAuthState();throw new Error('offline');}var md=await m.json();currentAuthUser=md&&md.user||null;if(!currentAuthUser){if(authConfig.require_account)openAuthGate();return getAuthState();}saveAuthProfile(currentAuthUser);offlineSolo=false;updateAuthHud(currentAuthUser);closeAuthGate();return getAuthState();}catch(_e){var p=readAuthProfile();if(p){currentAuthUser=p;offlineSolo=true;updateAuthHud(p,true);closeAuthGate();}else if(navigator.onLine===false)openAuthGate('You are offline. Sign in once while online to enable offline solo play.','You are offline. Sign in once while online to enable offline solo play.');return getAuthState();}}
+    async function handleAuthGateSubmit(e){if(e&&e.preventDefault)e.preventDefault();var username=String(getEl('auth-gate-username').value||'').trim(),password=String(getEl('auth-gate-password').value||''),confirm=String(getEl('auth-gate-password-confirm').value||'');if(authGateMode==='register'&&password!==confirm){setFeedback('auth-gate-feedback','Passwords do not match.','error');return null;}if(authConfig.turnstile_enabled&&!turnstileToken){setFeedback('auth-gate-feedback','Please complete the Cloudflare verification challenge.','error');return null;}try{var payload=authGateMode==='register'?{username:username,password:password,password_confirm:confirm,display_name:username}:{username:username,password:password};if(authConfig.turnstile_enabled)payload.turnstile_token=turnstileToken;var r=await fetch(authGateMode==='register'?'/api/auth/register':'/api/auth/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),d=await cloudReadJson(r);if(!r||!r.ok||!d||!d.user)throw new Error(cloudErrorText(d,r,'Sign in failed.'));currentAuthUser=d.user;saveAuthProfile(d.user);offlineSolo=false;updateAuthHud(d.user);closeAuthGate();getEl('auth-gate-password').value='';getEl('auth-gate-password-confirm').value='';if(getEl('saves-dialog').open)await refreshCloudSaves({silent:true});return d;}catch(err){setFeedback('auth-gate-feedback',err.message||'Sign in failed.','error');return null;}finally{turnstileToken='';if(turnstileWidgetId!==null&&window.turnstile&&window.turnstile.reset)window.turnstile.reset(turnstileWidgetId);}}
+    async function handleGlobalSignOut(){var s=readLobbySession(),cookieAuth=!s||!s.token||authConfig.require_account,options={method:'POST',credentials:'same-origin'};if(!cookieAuth&&s&&s.token)options.headers={Authorization:'Bearer '+s.token};try{var response=await fetch('/api/auth/logout',options);if(!response||(!response.ok&&response.status!==401))throw new Error('logout failed');}catch(_e){setFeedback('cloud-auth-feedback','Could not sign out right now; check your connection and try again.','error');setFeedback('auth-gate-feedback','Could not sign out right now; check your connection and try again.','error');return false;}currentAuthUser=null;offlineSolo=false;try{localStorage.removeItem('openttd.auth.profile');}catch(_e2){}clearLobbySession();resetCloudState();updateAuthHud(null);setCloudPanels('signed-out');if(authConfig.require_account)openAuthGate();return true;}
 
     function resolveBaseUrl() { return (typeof document !== 'undefined' && document && document.baseURI) ? document.baseURI : (typeof location !== 'undefined' && location && typeof location.href === 'string' ? location.href : 'http://localhost/'); }
 
@@ -290,6 +310,7 @@
         var touch = function() { return (window.openttdMobile && typeof window.openttdMobile.isTouchDevice === 'function' && window.openttdMobile.isTouchDevice()) || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches); };
         var landscape = function() { return window.innerWidth >= window.innerHeight || (window.matchMedia && window.matchMedia('(orientation: landscape)').matches); };
         var update = function() { var supported = document.fullscreenEnabled === true || document.webkitFullscreenEnabled === true; if (enter) enter.hidden = !supported; var dismissed = false; try { dismissed = sessionStorage.getItem('openttd.landscape.dismissed') === '1'; } catch (_err) {} prompt.hidden = !(touch() && !landscape() && !dismissed); };
+        refreshLandscapePrompt = update;
         if (dismiss) dismiss.addEventListener('click', function() { try { sessionStorage.setItem('openttd.landscape.dismissed', '1'); } catch (_err) {} prompt.hidden = true; });
         if (enter) enter.addEventListener('click', function() { var target = document.documentElement || document.body; var result = target && typeof target.requestFullscreen === 'function' ? target.requestFullscreen() : (target && target.webkitRequestFullscreen ? target.webkitRequestFullscreen() : null); Promise.resolve(result).then(function() { if (screen.orientation && typeof screen.orientation.lock === 'function') return Promise.resolve(screen.orientation.lock('landscape')).catch(function() {}); }).catch(function() {}); prompt.hidden = true; });
         window.addEventListener('resize', update); window.addEventListener('orientationchange', update);
@@ -592,16 +613,19 @@
     function setRoomHudState(state) {
         var hud = getEl('save-hud');
         var badge = getEl('room-conn-badge');
-        if (!hud) return;
         var savesButton = getEl('saves-open-btn');
         var lobbyLink = getEl('lobby-return-link');
         if (state === null) {
+            var roomSaveSection = getEl('room-save-section'); if (roomSaveSection) roomSaveSection.hidden = true;
+            activeRoomContext = null;
+            if (!hud) return;
             if (hud.removeAttribute) hud.removeAttribute('data-room-mode');
             else if (hud.dataset) delete hud.dataset.roomMode;
             if (badge) badge.hidden = true;
             if (savesButton) savesButton.textContent = 'Saves';
             return;
         }
+        if (!hud) return;
         if (state !== 'connecting' && state !== 'connected' && state !== 'disconnected') return;
         if (hud.dataset) hud.dataset.roomMode = 'true';
         if (badge) {
@@ -621,57 +645,31 @@
         if (!fetcher) throw new Error('Browser networking service is unavailable.');
         var safeBase = safeRoomApiBase(ctx.apiBase);
         if (safeBase === null) throw new Error('Invalid room service address. Return to the server list to open a valid invite.');
-        if (!ctx.authToken) {
-            var authResponse = await fetcher(safeBase + '/api/auth/session', {
-                method: 'POST',
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ display_name: ctx.playerName || 'WebPlayer' }),
-            });
-            var authData = authResponse && authResponse.ok ? await readRoomResponseJson(authResponse) : null;
-            if (!authResponse || !authResponse.ok || !authData || typeof authData.token !== 'string' || !authData.token) {
-                throw new Error(authData && typeof authData.error === 'string' ? authData.error : 'Failed to create player session.');
+        var sessionPayload = { expected_build_id: manifest.build_id, expected_world_generation: manifest.world_generation };
+        if (ctx.rolePreference === 'spectator' || ctx.rolePreference === 'player') sessionPayload.role_preference = ctx.rolePreference;
+        var sessionUrl = safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/sessions';
+        var sessionOptions = { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: roomApiHeaders(ctx), body: JSON.stringify(sessionPayload) };
+        var response = await fetcher(sessionUrl, sessionOptions);
+        if (response && response.status === 401) {
+            if (authConfig.require_account) { openAuthGate('Sign in required to join a multiplayer server.'); throw new Error('Sign in required to join a multiplayer server.'); }
+            if (!ctx.authToken) {
+                var authResponse = await fetcher(safeBase + '/api/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ display_name: ctx.playerName || 'WebPlayer' }) });
+                var authData = authResponse && authResponse.ok ? await readRoomResponseJson(authResponse) : null;
+                if (!authResponse || !authResponse.ok || !authData || typeof authData.token !== 'string' || !authData.token) throw new Error(authData && typeof authData.error === 'string' ? authData.error : 'Failed to create player session.');
+                ctx.authToken = authData.token;
+                try { if (window.sessionStorage) window.sessionStorage.setItem('openttd.lobby.session', JSON.stringify({ token: authData.token, user: authData.user })); } catch (_storageErr) {}
+                response = await fetcher(sessionUrl, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: roomApiHeaders(ctx), body: JSON.stringify(sessionPayload) });
             }
-            ctx.authToken = authData.token;
-            try {
-                if (typeof window !== 'undefined' && window && window.sessionStorage) {
-                    window.sessionStorage.setItem('openttd.lobby.session', JSON.stringify({ token: authData.token, user: authData.user }));
-                }
-            } catch (_storageErr) {}
         }
-        var sessionPayload = {
-            expected_build_id: manifest.build_id,
-            expected_world_generation: manifest.world_generation,
-        };
-        if (ctx.rolePreference === 'spectator' || ctx.rolePreference === 'player') {
-            sessionPayload.role_preference = ctx.rolePreference;
-        }
-        var response = await fetcher(safeBase + '/api/rooms/' + encodeURIComponent(ctx.roomId) + '/sessions', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            headers: roomApiHeaders(ctx),
-            body: JSON.stringify(sessionPayload),
-        });
         var data = response && response.ok ? await readRoomResponseJson(response) : null;
         if (response && response.status === 503) throw new Error('Server is starting or waking up. Please try again shortly.');
         if (!response || !response.ok || !data) {
             var errorData = data || (response ? await readRoomResponseJson(response) : null);
             throw new Error(errorData && typeof errorData.error === 'string' ? errorData.error : 'Failed to request a server session ticket.');
         }
-        if (!window.openttdRoomSession || typeof window.openttdRoomSession.setSession !== 'function') {
-            throw new Error('Room connection router is unavailable.');
-        }
-        var connectionString = '127.0.0.1:3979';
-        window.openttdRoomSession.setSession({
-            roomId: ctx.roomId,
-            gatewayBaseUrl: data.gateway_ws_url,
-            queryTicket: data.query_ticket,
-            joinTicket: data.join_ticket,
-            logicalServer: '127.0.0.1:3979',
-        });
-        return { connectionString: connectionString, clientName: ctx.playerName || '', role: data.role };
+        if (!window.openttdRoomSession || typeof window.openttdRoomSession.setSession !== 'function') throw new Error('Room connection router is unavailable.');
+        window.openttdRoomSession.setSession({ roomId: ctx.roomId, gatewayBaseUrl: data.gateway_ws_url, queryTicket: data.query_ticket, joinTicket: data.join_ticket, logicalServer: '127.0.0.1:3979' });
+        return { connectionString: '127.0.0.1:3979', clientName: ctx.playerName || '', role: data.role };
     }
 
     function showRoomDisconnectBanner(message) {
@@ -774,6 +772,8 @@
         stopRoomDisconnectMonitor();
         setRoomHudState('connecting');
         activeRoomCtx = ctx;
+        activeRoomContext = { roomId: ctx.roomId, roomName: ctx.roomName || '', apiBase: validatedBase, inviteToken: ctx.inviteToken || '' };
+        if (getEl('room-save-section')) getEl('room-save-section').hidden = false;
         activeRoomManifest = null;
         try {
             await waitForNewGrfBridge(options.bridgeWaitTimeoutMs);
@@ -1244,6 +1244,7 @@
 
     function readCloudSession() {
         var session = readLobbySession();
+        if (currentAuthUser && currentAuthUser.account_type === 'registered') return { token: '', user: currentAuthUser, cookie: true };
         return isRegisteredCloudSession(session) ? session : null;
     }
 
@@ -1549,7 +1550,8 @@
         try {
             var response = await fetch('/api/cloud-saves', {
                 method: 'GET',
-                headers: { Authorization: 'Bearer ' + session.token },
+                credentials: 'same-origin',
+                headers: session.token ? { Authorization: 'Bearer ' + session.token } : {},
                 cache: 'no-store',
             });
             if (myGen !== cloudState.refreshGeneration) return null;
@@ -1591,10 +1593,14 @@
     async function handleCloudAuthSubmit(mode, event) {
         if (event && typeof event.preventDefault === 'function') event.preventDefault();
         if (mode !== 'register') mode = 'login';
+        if (authConfig.turnstile_enabled) { if (getEl('saves-dialog') && getEl('saves-dialog').open) getEl('saves-dialog').close(); setAuthGateMode(mode); openAuthGate(); return null; }
+        if (authConfig.require_account) { if (mode === 'register') setAuthGateMode('register'); openAuthGate(); return null; }
+        var confirmInput=getEl('cloud-password-confirm-input'),confirmGroup=getEl('cloud-password-confirm-group');if(mode==='register'&&confirmGroup&&confirmGroup.hidden){confirmGroup.hidden=false;if(confirmInput&&confirmInput.focus)confirmInput.focus();return null;}if(confirmGroup)confirmGroup.hidden=mode!=='register';
         var usernameInput = getEl('cloud-username-input');
         var passwordInput = getEl('cloud-password-input');
         var username = usernameInput ? String(usernameInput.value || '').trim() : '';
         var password = passwordInput ? String(passwordInput.value || '') : '';
+        if(mode==='register'&&confirmInput&&password!==String(confirmInput.value||'')){setFeedback('cloud-saves-feedback','Passwords do not match.','error');return null;}
         if (!username || !password) {
             setFeedback('cloud-saves-feedback', 'Enter a username and password.', 'error');
             return null;
@@ -1607,17 +1613,18 @@
         try {
             var response = await fetch(mode === 'register' ? '/api/auth/register' : '/api/auth/login', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(mode === 'register'
-                    ? { username: username, password: password, display_name: username }
+                    ? { username: username, password: password, password_confirm: String(confirmInput&&confirmInput.value||''), display_name: username }
                     : { username: username, password: password }),
             });
             var data = await cloudReadJson(response);
-            if (!response || !response.ok || !data || typeof data.token !== 'string' || !data.token) {
+            if (!response || !response.ok || !data || (!data.user && (!data.token || typeof data.token !== 'string'))) {
                 throw new Error(cloudErrorText(data, response, 'Sign in failed.'));
             }
-            var session = { token: data.token, user: data.user || null };
-            if (!writeLobbySession(session)) throw new Error('Browser session storage is unavailable.');
+            var session = { token: data.token || '', user: data.user || null };
+            if(data.user){currentAuthUser=data.user;saveAuthProfile(data.user);updateAuthHud(data.user);}else if(session.token&&!writeLobbySession(session))throw new Error('Browser session storage is unavailable.');
             if (passwordInput) passwordInput.value = '';
             await refreshCloudSaves({ silent: true });
             setFeedback('cloud-saves-feedback', 'Signed in to cloud saves.', 'ok');
@@ -1637,10 +1644,14 @@
     function handleCloudAuthExpired(message) {
         cloudState.refreshGeneration++;
         clearRegisteredCloudSession();
+        currentAuthUser = null;
+        updateAuthHud(null);
+        try { localStorage.removeItem('openttd.auth.profile'); } catch (_e) {}
         resetCloudState();
         setCloudPanels('signed-out');
         setCloudSyncState('idle');
         setFeedback('cloud-saves-feedback', message || 'Session expired. Sign in to access cloud saves.', 'error');
+        if (authConfig.require_account === true) openAuthGate(message || 'Session expired. Sign in again.');
     }
 
     function resetCloudState() {
@@ -1649,31 +1660,7 @@
         var list=getEl('cloud-slots-list'); if(list) clearChildren(list);
     }
 
-    async function handleCloudSignOut() {
-        cloudState.refreshGeneration++;
-        var session = readCloudSession();
-        if (session && typeof fetch === 'function') {
-            try {
-                await fetch('/api/auth/logout', {
-                    method: 'POST',
-                    headers: { Authorization: 'Bearer ' + session.token },
-                });
-            } catch (_err) {
-                /* Clear the local browser session even when logout cannot reach the server. */
-            }
-        }
-        clearRegisteredCloudSession();
-        resetCloudState();
-        setCloudPanels('signed-out');
-        var quotaText = getEl('cloud-quota-text');
-        if (quotaText) quotaText.textContent = CLOUD_DEFAULT_QUOTA_TEXT;
-        var list = getEl('cloud-slots-list');
-        if (list) clearChildren(list);
-        var passwordInput = getEl('cloud-password-input');
-        if (passwordInput) passwordInput.value = '';
-        setCloudSyncState('idle');
-        setFeedback('cloud-saves-feedback', 'Signed out of cloud saves.', 'ok');
-    }
+    async function handleCloudSignOut() { return handleGlobalSignOut(); }
 
     async function handleCloudUploadSubmit(event) {
         if (event && typeof event.preventDefault === 'function') event.preventDefault();
@@ -1708,7 +1695,6 @@
             var encodedMeta = base64UrlEncodeUtf8(JSON.stringify(metaObj));
             while (encodedMeta.length > 4096 && metaObj.newgrfs.length) { metaObj.newgrfs.pop(); metaObj.newgrfs_truncated = true; metaObj.newgrf_count = totalNewgrfCount; encodedMeta = base64UrlEncodeUtf8(JSON.stringify(metaObj)); }
             var headers = {
-                Authorization: 'Bearer ' + session.token,
                 'Content-Type': 'application/octet-stream',
                 'X-Save-Name': encodeURIComponent(filename),
                 'X-Save-Build-Id': metadata.build_id || 'dev',
@@ -1716,8 +1702,9 @@
                 'X-Save-Sha256': metadata.sha256 || '',
                 'X-Save-Meta': encodedMeta,
             };
+            if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
             var response = await fetch('/api/cloud-saves/slots/' + slot, {
-                method: 'PUT', headers: headers, body: bytes,
+                method: 'PUT', credentials: 'same-origin', headers: headers, body: bytes,
             });
             var data = await cloudReadJson(response);
             if (response && (response.status === 200 || response.status === 201)) {
@@ -1776,7 +1763,8 @@
         try {
             var response = await fetch('/api/cloud-saves/slots/' + slot + '/revisions/' + encodeURIComponent(revisionId) + '/download', {
                 method: 'GET',
-                headers: { Authorization: 'Bearer ' + session.token },
+                credentials: 'same-origin',
+                headers: session && session.token ? { Authorization: 'Bearer ' + session.token } : {},
                 cache: 'no-store',
             });
             if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
@@ -1848,7 +1836,8 @@
         try {
             var response = await fetch('/api/cloud-saves/slots/' + slot + '/conflicts/' + encodeURIComponent(revisionId) + '/resolve', {
                 method: 'POST',
-                headers: { Authorization: 'Bearer ' + session.token, 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                headers: Object.assign({ 'Content-Type': 'application/json' }, session && session.token ? { Authorization: 'Bearer ' + session.token } : {}),
                 body: JSON.stringify({ action: action }),
             });
             var data = await cloudReadJson(response);
@@ -1886,7 +1875,7 @@
         cloudState.busy = true;
         try {
             var response = await fetch('/api/cloud-saves/slots/' + slot, {
-                method: 'DELETE', headers: { Authorization: 'Bearer ' + session.token },
+                method: 'DELETE', credentials: 'same-origin', headers: session && session.token ? { Authorization: 'Bearer ' + session.token } : {},
             });
             var data = await cloudReadJson(response);
             if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
@@ -1917,7 +1906,7 @@
         cloudState.busy = true;
         try {
             var response = await fetch('/api/cloud-saves/slots/' + slot + '/revisions/' + encodeURIComponent(revisionId), {
-                method: 'DELETE', headers: { Authorization: 'Bearer ' + session.token },
+                method: 'DELETE', credentials: 'same-origin', headers: session && session.token ? { Authorization: 'Bearer ' + session.token } : {},
             });
             var data = await cloudReadJson(response);
             if (response && response.status === 401) { handleCloudAuthExpired(); return null; }
@@ -3272,6 +3261,14 @@
                 cloudTogglePasswordBtn.textContent = showPassword ? 'Hide' : 'Show';
             });
         }
+        var authDialog=getEl('auth-gate-dialog');if(authDialog){['keydown','keyup','keypress','mousedown','mouseup','wheel'].forEach(function(name){authDialog.addEventListener(name,function(e){if(authDialog.open&&e&&e.stopPropagation)e.stopPropagation();});});authDialog.addEventListener('cancel',function(e){if(authGateLocked&&e&&e.preventDefault)e.preventDefault();});authDialog.addEventListener('close',function(){if(authGateLocked){if(authDialog.showModal)authDialog.showModal();else authDialog.open=true;}});}
+        var authClose=getEl('btn-auth-gate-close');if(authClose)authClose.addEventListener('click',closeAuthGate);
+        var authForm=getEl('auth-gate-form');if(authForm)authForm.addEventListener('submit',handleAuthGateSubmit);
+        var loginTab=getEl('btn-auth-tab-login'),registerTab=getEl('btn-auth-tab-register');if(loginTab)loginTab.addEventListener('click',function(){setAuthGateMode('login');});if(registerTab)registerTab.addEventListener('click',function(){setAuthGateMode('register');});
+        var authToggle=getEl('btn-auth-gate-toggle-password');if(authToggle)authToggle.addEventListener('click',function(){var i=getEl('auth-gate-password');i.type=i.type==='password'?'text':'password';authToggle.textContent=i.type==='password'?'Show':'Hide';});
+        var hudSignout=getEl('btn-hud-signout');if(hudSignout)hudSignout.addEventListener('click',handleGlobalSignOut);var roomSaveButton=getEl('btn-download-room-save');if(roomSaveButton)roomSaveButton.addEventListener('click',downloadCurrentRoomSave);
+        var retryAuth=getEl('btn-auth-retry-online');if(retryAuth)retryAuth.addEventListener('click',initAuthGate);var soloAuth=getEl('btn-auth-offline-solo');if(soloAuth)soloAuth.addEventListener('click',function(){offlineSolo=true;closeAuthGate();});
+        window.addEventListener('storage',function(e){if(!e||e.key!=='openttd.auth.profile')return;if(!e.newValue){currentAuthUser=null;updateAuthHud(null);if(authConfig.require_account)openAuthGate();}else{var next=null;try{next=JSON.parse(e.newValue);}catch(_err){}if(currentAuthUser&&next&&next.user_id===currentAuthUser.user_id&&!offlineSolo)return;initAuthGate();}});
         var cloudUploadForm = getEl('cloud-upload-form');
         if (cloudUploadForm && typeof cloudUploadForm.addEventListener === 'function') {
             cloudUploadForm.addEventListener('submit', handleCloudUploadSubmit);
@@ -3311,6 +3308,8 @@
         var canvas = getEl('canvas');
         if (canvas && typeof canvas.addEventListener === 'function') {
             canvas.addEventListener('click', function() {
+                var authDlg = getEl('auth-gate-dialog');
+                if (authDlg && authDlg.open) return;
                 var dlg = getEl('saves-dialog');
                 if (dlg && dlg.open) return;
                 var bookmarksDlg = getEl('bookmarks-dialog');
@@ -3322,9 +3321,25 @@
                     canvas.focus();
                 }
             });
+            canvas.addEventListener('pointerdown', function() {
+                var authDlg = getEl('auth-gate-dialog');
+                if (authDlg && authDlg.open) return;
+                var dlg = getEl('saves-dialog');
+                if (dlg && dlg.open) return;
+                var bookmarksDlg = getEl('bookmarks-dialog');
+                if (bookmarksDlg && bookmarksDlg.open) return;
+                var joinDlg = getEl('newgrf-join-dialog');
+                if (joinDlg && joinDlg.open) return;
+                if (canvas.style && canvas.style.display === 'none') return;
+                if (typeof canvas.focus === 'function') canvas.focus();
+            });
         }
     }
 
+    /* Same rules as tools/stage-web-bundle.mjs: a source archive naming the exact commit. */
+    async function downloadCurrentRoomSave() {
+        var f=getEl('room-save-feedback');try{if(!activeRoomContext)throw new Error('No multiplayer room is active.');var h={};if(activeRoomContext.inviteToken)h['X-Room-Invite']=activeRoomContext.inviteToken;var s=readLobbySession();if(s&&s.token)h.Authorization='Bearer '+s.token;var r=await fetch(activeRoomContext.apiBase+'/api/rooms/'+encodeURIComponent(activeRoomContext.roomId)+'/save',{method:'GET',credentials:'same-origin',cache:'no-store',headers:h});if(!r||!r.ok)throw new Error('Could not download the multiplayer server save.');var b=await r.blob(),cd=r.headers&&r.headers.get('Content-Disposition')||'',m=/filename\*?=(?:UTF-8''|\")?([^;\"]+)/i.exec(cd),name=m?decodeURIComponent(m[1]):(activeRoomContext.roomName||activeRoomContext.roomId)+'.sav',u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download=name;if(document.body&&typeof document.body.appendChild==='function')document.body.appendChild(a);if(typeof a.click==='function')a.click();if(typeof a.remove==='function')a.remove();else if(a.parentNode&&typeof a.parentNode.removeChild==='function')a.parentNode.removeChild(a);setTimeout(function(){URL.revokeObjectURL(u);},1000);if(f){f.hidden=false;f.textContent='Server save downloaded.';}return true;}catch(e){if(f){f.hidden=false;f.textContent=e.message||'Server save download failed.';}return false;}
+    }
     /* Same rules as tools/stage-web-bundle.mjs: a source archive naming the exact commit. */
     function parseSourceArchiveUrl(rawUrl, commit) {
         if (typeof rawUrl !== 'string' || typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit)) return null;
@@ -3368,6 +3383,7 @@
         if (typeof window.addEventListener === 'function') window.addEventListener('message', function(event) {
             if (!frame || event.origin !== location.origin || event.source !== frame.contentWindow || !event.data || typeof event.data !== 'object') return;
             if (event.data.type === 'openttd:close-lobby') close();
+            if (event.data.type === 'openttd:auth-changed') { if (event.data.signedIn === false) { currentAuthUser=null; offlineSolo=false; try { localStorage.removeItem('openttd.auth.profile'); } catch (_e) {} updateAuthHud(null); openAuthGate(); } else if (event.data.signedIn === true) initAuthGate(); }
             if (event.data.type === 'openttd:join-room' && typeof event.data.url === 'string' && /^\/builds\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/openttd\.html#room=[A-Za-z0-9_-]{4,64}$/.test(event.data.url)) {
                 var target = new URL(event.data.url, location.origin);
                 if (target.pathname === location.pathname && target.search === location.search) { location.assign(target.href); location.reload(); }
@@ -3416,6 +3432,7 @@
         bindMobileControls();
         installModuleHooks();
         bindEvents();
+        initAuthGate();
         registerServiceWorker();
         refresh();
         var currentLocation = typeof location !== 'undefined' && location ? location : null;
@@ -3441,12 +3458,17 @@
             closeNewGrfJoinDialog: cancelNewGrfJoin,
             getNewGrfJoinState: function() { var dialog = getEl('newgrf-join-dialog'); return { open: !!(dialog && dialog.open), phase: joinState.phase, plan: joinState.plan, progress: joinState.progress, result: joinState.result }; },
             init: init,
+            setRoomHudState: setRoomHudState,
             refresh: refresh,
             openDialog: openDialog,
             closeDialog: closeDialog,
             handleStatus: handleStatus,
             refreshCloudSaves: refreshCloudSaves,
+            initAuthGate: initAuthGate, openAuthGate: openAuthGate, closeAuthGate: closeAuthGate,
+            setAuthGateMode: setAuthGateMode, handleAuthGateSubmit: handleAuthGateSubmit,
+            handleGlobalSignOut: handleGlobalSignOut, downloadCurrentRoomSave: downloadCurrentRoomSave, getAuthState: getAuthState,
             handleCloudAuthSubmit: handleCloudAuthSubmit,
+            handleCloudAuthExpired: handleCloudAuthExpired,
             handleCloudSignOut: handleCloudSignOut,
             handleCloudUploadSubmit: handleCloudUploadSubmit,
             handleCloudRestore: handleCloudRestore,

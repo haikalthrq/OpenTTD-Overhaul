@@ -193,12 +193,20 @@ async function main() {
         report.screenshots.push(filename);
     };
     const observePage = (page) => {
+        let unauthenticatedAuthMe401Pending = false;
+        page.on('response', (response) => {
+            if (response.status() === 401 && new URL(response.url()).pathname === '/api/auth/me') {
+                unauthenticatedAuthMe401Pending = true;
+            }
+        });
         page.on('pageerror', (error) => {
             currentCaseSignals?.push({ type: 'pageerror', message: error?.stack || String(error) });
         });
         page.on('console', (message) => {
             const text = message.text();
-            if (message.type() === 'error' && !text.includes('dbg: [net:0] Setting reuse-port mode failed: Protocol not available')) {
+            const expectedUnauthenticatedAuthCheck = text === 'Failed to load resource: the server responded with a status of 401 (Unauthorized)' && unauthenticatedAuthMe401Pending;
+            if (expectedUnauthenticatedAuthCheck) unauthenticatedAuthMe401Pending = false;
+            if (message.type() === 'error' && !text.includes('dbg: [net:0] Setting reuse-port mode failed: Protocol not available') && !expectedUnauthenticatedAuthCheck) {
                 currentCaseSignals?.push({ type: 'console.error', message: text });
             }
         });
@@ -291,17 +299,19 @@ async function main() {
         await runCase(0, async () => {
             await pageA.waitForFunction((expectedHref) => document.querySelector('#btn-solo-offline')?.getAttribute('href') === expectedHref, `/builds/${buildId}/openttd.html`);
             assert.equal(await pageA.locator('#btn-solo-offline').getAttribute('href'), `/builds/${buildId}/openttd.html`);
-            await pageA.locator('#player-name-input').fill('Kondektur Alpha');
-            await pageA.locator('#btn-save-session').click();
-            await pageA.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('Kondektur Alpha'));
+            await pageA.locator('#btn-lobby-tab-register').click();
+            await pageA.locator('#lobby-auth-username').fill('KondekturAlpha');
+            await pageA.locator('#lobby-auth-password').fill('RailwayPass2026!');
+            await pageA.locator('#lobby-auth-password-confirm').fill('RailwayPass2026!');
+            await pageA.locator('#btn-lobby-auth-submit').click();
+            await pageA.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('KondekturAlpha'));
             const sessionChip = await pageA.locator('#session-status-chip').evaluate((element) => ({
                 text: element.textContent.trim(),
                 clipped: element.scrollWidth > element.clientWidth,
             }));
-            assert.match(sessionChip.text, /Kondektur Alpha/);
+            assert.match(sessionChip.text, /KondekturAlpha/);
             assert.equal(sessionChip.clipped, false, 'Signed-in name is clipped in the session chip.');
-            await pageA.locator('#btn-edit-name').waitFor({ state: 'visible' });
-            assert.equal(await pageA.locator('#btn-edit-name').innerText(), 'Edit');
+            await pageA.locator('#btn-sign-out').waitFor({ state: 'visible' });
             await screenshot(pageA, '01_lobby_home.png');
             return { soloHref: await pageA.locator('#btn-solo-offline').getAttribute('href') };
         });
@@ -324,17 +334,19 @@ async function main() {
             assert.match(preview, /GPL-2\.0-only/);
             assert.match(preview, /108\.2 KiB/);
             await screenshot(pageA, '02_create_room_modal.png');
-            const ownerToken = await pageA.evaluate(() => JSON.parse(sessionStorage.getItem('openttd.lobby.session')).token);
+            const cookies = await contextA.cookies(baseUrl);
             const unavailablePresetResponse = await fetch(`${baseUrl}/api/rooms`, {
                 method: 'POST',
                 headers: {
-                    Authorization: `Bearer ${ownerToken}`,
                     'Content-Type': 'application/json',
                     'Idempotency-Key': 'phase-e-p1-unavailable-probe',
+                    Origin: baseUrl,
+                    Cookie: cookies.map(({ name, value }) => `${name}=${value}`).join('; '),
                 },
                 body: JSON.stringify({ name: 'Unavailable P1 Probe', preset_id: 'p1-ogfx-rv' }),
             });
-            assert.equal(unavailablePresetResponse.status, 422, 'Unavailable p1-ogfx-rv preset was not rejected with HTTP 422.');
+            const unavailablePresetStatus = unavailablePresetResponse.status;
+            assert.equal(unavailablePresetStatus, 422, 'Unavailable p1-ogfx-rv preset was not rejected with HTTP 422.');
             await pageA.locator('#room-preset-select').selectOption('p0-vanilla');
             assert.equal(await pageA.locator('#btn-submit-create-room').isEnabled(), true, 'Available preset must enable server creation.');
             await pageA.locator('#btn-submit-create-room').click();
@@ -408,9 +420,12 @@ async function main() {
             pageB.setDefaultTimeout(20000);
             observePage(pageB);
             await pageB.goto(`${baseUrl}/lobby`, { waitUntil: 'domcontentloaded' });
-            await pageB.locator('#player-name-input').fill('Engineer Beta');
-            await pageB.locator('#btn-save-session').click();
-            await pageB.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('Engineer Beta'));
+            await pageB.locator('#btn-lobby-tab-register').click();
+            await pageB.locator('#lobby-auth-username').fill('EngineerBeta');
+            await pageB.locator('#lobby-auth-password').fill('RailwayPass2026!');
+            await pageB.locator('#lobby-auth-password-confirm').fill('RailwayPass2026!');
+            await pageB.locator('#btn-lobby-auth-submit').click();
+            await pageB.waitForFunction(() => document.querySelector('#session-status-chip')?.textContent.includes('EngineerBeta'));
             await roomRowFor(pageB, 'Central Express Public').waitFor({ state: 'visible' });
             assert.equal(await roomRowFor(pageB, 'Night Freight Private').count(), 0);
 

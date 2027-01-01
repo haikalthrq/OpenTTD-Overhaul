@@ -167,6 +167,7 @@ test('unified presets report NewGRF availability and reject an unavailable prese
         store: fixture.store,
         orchestrator: fixture.orchestrator,
         newgrfCacheDir: null,
+        allowGuestSessions: true,
     });
     t.after(async () => { await platform.close(); fixture.store.close(); });
     const address = await platform.listen();
@@ -217,6 +218,7 @@ test('maxTotalRooms and server admin bootstrap options reach the unified API', a
         orchestrator,
         maxTotalRooms: 1,
         allowServerAdminBootstrap: true,
+        allowGuestSessions: true,
         adminBootstrapSecret: 'test-bootstrap-secret',
     });
     t.after(() => platform.close());
@@ -288,6 +290,7 @@ test('gateway rejects resolver targets outside the loopback allowlist before con
     const gateway = createGatewayServer({
         wsPathPrefix: '/ws/rooms/',
         allowedOrigins: ['https://lobby.example'],
+        allowGuestSessions: true,
         resolveTarget: async () => ({ ok: true, host: '169.254.169.254', port: 80, meta: { roomId: 'room_1234', ticket: 'never-log-this' } }),
         log: (entry) => logs.push(entry),
     });
@@ -459,6 +462,7 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
         defaultBuildId: 'phase-d-clean',
         buildsMap: { 'phase-d-clean': stagedWeb },
         allowedOrigins: ['https://lobby.example'],
+        allowGuestSessions: true,
         allowSmallMapForTest: true,
         idleTimeoutMs: 10 * 60 * 1000,
         autosaveIntervalMs: 5 * 60 * 1000,
@@ -513,6 +517,7 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
             default_build_id: 'phase-d-clean',
             build_launch_path: '/builds/phase-d-clean/openttd.html',
             ws_path_prefix: '/ws/rooms/',
+            auth: { require_account: false, turnstile_enabled: false, turnstile_site_key: null },
             cloud_saves: {
                 enabled: true,
                 max_slots: 3,

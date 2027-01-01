@@ -224,6 +224,7 @@ html.embed-mode, body.embed-mode { width: 100%; height: 100%; min-width: 0; min-
 .mp-player-bar > label { flex: 0 0 auto; font-weight: 700; }
 .session-chip { min-width: 0; flex: 1; padding: 4px 6px; border: 1px solid #445d72; background: #223242; color: #edf4fa; overflow-wrap: anywhere; }
 .session-chip.is-active { color: #fcd878; }
+.mp-player-bar [hidden], .auth-tabs [hidden] { display: none; }
 .session-form { display: flex; min-width: 0; flex: 1; gap: 4px; }
 .session-form[hidden], #btn-edit-name[hidden] { display: none; }
 .session-form input { min-width: 65px; flex: 1; height: 27px; }
@@ -242,6 +243,8 @@ html.embed-mode, body.embed-mode { width: 100%; height: 100%; min-width: 0; min-
 .game-info-grid dd { min-width: 0; overflow-wrap: anywhere; margin: 0; color: #edf4fa; }
 .inline-error { margin: 9px 0 0; color: #ffb5aa; font-size: 12px; }
 .mp-detail-actions { display: grid; gap: 7px; }
+#btn-download-room-save { width: 100%; border-color: #3a4d60; border-top-color: #b8c8d8; border-left-color: #b8c8d8; background: #68543c; color: #fcfcfc; }
+#btn-download-room-save:disabled { opacity: .58; cursor: not-allowed; }
 .primary-detail-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .admin-panel { padding: 6px; border: 1px solid #445d72; background: #7c9ab2; }
 .admin-panel h3 { margin: 0 0 5px; color: #101010; font-size: 12px; }
@@ -352,6 +355,22 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .preset-unavailable { margin-bottom: 3px !important; color: #fcd878; font-weight: 700; }
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
 .form-error-banner { padding: 6px 8px; border: 1px solid #680808; background: #b82020; color: #fcfcfc; font-weight: 700; }
+.auth-gate-dialog { width: min(430px, calc(100vw - 24px)); max-width: none; max-height: min(620px, calc(100dvh - 24px)); overflow: auto; padding: 0; border: 1px solid #101010; border-radius: 0; background: #a48a66; color: #101010; box-shadow: 3px 4px 0 rgba(0, 0, 0, .5); }
+.auth-gate-dialog[open] { display: flex; flex-direction: column; }
+.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 0; padding: 8px 10px 0; background: #a48a66; }
+.auth-tabs .ottd-btn { border-color: #3a4d60; background: #68543c; color: #eee2ce; }
+.auth-tabs .ottd-btn.is-selected { background: #3a4d60; color: #fff; font-weight: 700; }
+.auth-tabs [role="tab"][aria-selected="true"] { border-color: #202830 #6c7a88 #6c7a88 #202830; box-shadow: inset 2px 2px 0 #202830, inset -1px -1px 0 #a48a66; }
+#lobby-auth-form { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.auth-dialog-body { display: grid; align-content: start; gap: 9px; padding: 9px 12px; }
+.auth-password-row { display: flex; gap: 5px; }
+.auth-password-row input { min-width: 0; flex: 1; }
+#lobby-turnstile-wrap { min-height: 65px; overflow: auto; background: #1b242c; border: 2px solid; border-color: #202830 #6c7a88 #6c7a88 #202830; padding: 6px; }
+#lobby-turnstile-widget { min-width: 0; }
+#lobby-auth-username-hint { color: #f5d67a; font-size: 13px; }
+#btn-lobby-auth-submit { margin-top: 5px; }
+.auth-cookie-note { margin-right: auto; color: #1a1208; font-size: 11px; }
+.auth-gate-dialog input:focus-visible, .auth-gate-dialog button:focus-visible, #btn-download-room-save:focus-visible { outline: 2px solid #fff3a4; outline-offset: 2px; }
 .dialog-footer { display: flex; min-height: 43px; flex: 0 0 auto; align-items: center; justify-content: flex-end; gap: 7px; padding: 6px 12px; border-top: 1px solid var(--border); background: #a48a66; }
 .visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
 
@@ -360,8 +379,10 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .mp-left { min-height: 160px; flex: 1 1 auto; }
   .mp-right { min-height: 0; }
   .game-info-panel { min-height: 250px; }
-  .table-wrapper { min-height: 310px; }
+  .table-wrapper { min-height: 110px; max-height: 190px; }
+  .mp-split { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
   .lobby-footer { align-items: flex-start; flex-direction: column; }
+  .auth-cookie-note { max-width: 190px; }
 }
 @media (max-height: 500px) and (min-width: 600px) {
   .ottd-titlebar, .mp-top-bar, .mp-bottom-bar, .mp-panel, .game-info-panel, .mp-filter-bar, .mp-player-bar {
@@ -378,6 +399,8 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   #detail-content:not([hidden]) { display: flex; min-height: 0; flex: 1 1 auto; flex-direction: column; overflow-y: auto; }
   #detail-empty { min-height: 0; flex: 1 1 auto; overflow-y: auto; }
   .mp-detail-actions { flex-shrink: 0; }
+  .auth-gate-dialog { max-height: calc(100dvh - 12px); }
+  .auth-dialog-body { gap: 5px; padding-block: 6px; }
 }
 @media (max-width: 720px), (max-height: 520px) {
   .embed-mode .mp-split { overflow-y: auto; -webkit-overflow-scrolling: touch; }
@@ -389,7 +412,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .ottd-window, .lobby-footer { width: calc(100% - 12px); }
   .ottd-window { margin-top: 6px; }
   .ottd-titlebar { gap: 5px; padding-inline: 5px; }
-  .ottd-titlebar h1 { font-size: 13px; }
+  .ottd-titlebar h1 { min-width: 0; font-size: 13px; }
   .version-badge { font-size: 11px; }
   .mp-split { padding: 5px; }
   .mp-filter-bar { flex-wrap: wrap; }
@@ -397,7 +420,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .filter-group { order: 3; flex: 1; }
   .filter-button { flex: 1; padding-inline: 4px; }
   .count-pill { order: 4; }
-  .table-wrapper { min-height: 280px; }
+  .table-wrapper { min-height: 110px; max-height: 190px; }
   .server-list-table { min-width: 0; width: 100%; table-layout: fixed; }
   .server-list-table th:nth-child(4), .server-list-table td:nth-child(4) { display: none; }
   .empty-state .ottd-btn { display: none; }
@@ -411,8 +434,21 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .dialog-footer { padding-inline: 8px; }
 }
 
+@media (max-width: 520px) {
+  .title-suffix { display: none; }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .filter-button, #btn-sign-out, #btn-open-auth-gate, #btn-join-selected,
+  #btn-refresh-selected, #btn-download-room-save, .mp-bottom-bar .ottd-btn,
+  #lobby-auth-dialog [role="tab"], #btn-lobby-toggle-password,
+  #btn-lobby-auth-submit, #lobby-auth-dialog input, .mp-filter-bar input,
+  .server-list-table th button { min-height: 44px; }
+  #btn-lobby-auth-submit { width: 100%; margin-top: 8px; }
+}
+
 @media (pointer: coarse) {
-  button, .ottd-btn, .filter-button, .server-list-table th button { min-height: 36px; }
+  button, .ottd-btn, .filter-button, .server-list-table th button { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

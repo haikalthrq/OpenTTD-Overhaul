@@ -24,6 +24,7 @@ async function setup({ maxBytesPerSlot = 25 * 1024 * 1024, maxConflictsPerSlot =
     const server = createRoomApiServer({
         store,
         cloudSaves,
+        allowGuestSessions: true,
         allowServerAdminBootstrap: true,
         adminBootstrapSecret: ADMIN_SECRET,
         authRateLimitPerMin,
@@ -60,6 +61,7 @@ async function register(baseUrl, username, password = 'very-secret-pass-1', disp
     const response = await postJson(baseUrl, '/api/auth/register', {
         username,
         password,
+        password_confirm: password,
         ...(displayName === undefined ? {} : { display_name: displayName }),
         ...(admin ? { admin_secret: ADMIN_SECRET } : {}),
     });
@@ -99,7 +101,7 @@ test('registered accounts log in on multiple devices, revoke one session, and pr
     const account = await register(ctx.baseUrl, 'RailUser_1', 'correct-horse-123', 'Rail User');
     assert.equal(account.user.username, 'RailUser_1');
     assert.equal(account.user.account_type, 'registered');
-    const firstLoginResponse = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'railuser_1', password: 'correct-horse-123' });
+    const firstLoginResponse = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'railuser_1', password: 'correct-horse-123', password_confirm: 'correct-horse-123' });
     const firstLogin = await firstLoginResponse.json();
     assert.equal(firstLoginResponse.status, 200);
     const secondLoginResponse = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'RailUser_1', password: 'correct-horse-123' });
@@ -109,7 +111,7 @@ test('registered accounts log in on multiple devices, revoke one session, and pr
     assert.equal(secondLogin.user.user_id, account.user.user_id);
     assert.notEqual(firstLogin.token, secondLogin.token);
 
-    const duplicate = await postJson(ctx.baseUrl, '/api/auth/register', { username: 'railuser_1', password: 'correct-horse-123' });
+    const duplicate = await postJson(ctx.baseUrl, '/api/auth/register', { username: 'railuser_1', password: 'correct-horse-123', password_confirm: 'correct-horse-123' });
     assert.equal(duplicate.status, 409);
     assert.equal((await duplicate.json()).code, 'USERNAME_TAKEN');
     const wrongPassword = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'RailUser_1', password: 'wrong-password' });

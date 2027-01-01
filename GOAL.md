@@ -336,6 +336,9 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 | **J. Title Screen Asli & Musik OpenMSX** | Root `/` langsung memuat Main Menu OpenTTD asli (`opntitle.dat`) dengan tombol *Multiplayer* membuka overlay Server List, plus driver musik Emscripten + OpenMSX 0.4.2 (GPLv2) on-demand streaming | +2–4 |
 | **K. Audio Original & Kompatibilitas Mobile (Android/iOS)** | Musik loop/auto-next/shuffle default, OpenSFX `On`, unlock audio sinkron, touch, keyboard, auto GUI-scale, HUD/modal responsif | +3–6 |
 | **L. Startup/CDN & Hybrid Compact Mobile HUD** | Cache immutable + sidecars lossless, SW single-flight, SFX deferred, progress nyata, HUD ringkas dan panduan landscape | +4–8 |
+| **M. Web Audio Music Engine & Startup Musik Instan** | Migrasi OpenMSX ke Web Audio API murni (nol kartu media OS), unlock gesture dini, prefetch paralel title track, penundaan cold OpenSFX, dan cache MP3 terverifikasi di SW | +2–3 |
+| **N. Kontrol Mobile Natural & Perbaikan Input** | Dropdown mobile tanpa auto-keyboard, konfirmasi build ghost preview, scroll daftar UI, 2-finger pan di mode Build, batas zoom-out dinamis, dan perbaikan Backspace/Delete IME | +2–4 |
+| **O. Akun Wajib, Cookie 30 Hari, Turnstile & Unduh Save Room** | Gerbang akun wajib (Username + Password + Confirm Password), cookie HttpOnly 30 hari + CSRF, Cloudflare Turnstile pada Register/Login, fallback Solo Offline via profil lokal ter-cache, dan unduh `.sav` room untuk Host & seluruh pemain room | +2–4 |
 | **I. Jalur v2 (Opsional)** | Paket Self-Host (Docker + konektor keluar) / Dual-client eksternal | +8–20 |
 
 > **Gerbang Keputusan Utama:** Fase **A–B (7–17 hari kerja)** menentukan kelayakan seluruh investasi proyek. Jangan melompat ke Fase E atau H sebelum Fase B terverifikasi hijau.
@@ -385,6 +388,13 @@ Perkiraan perencanaan untuk 1 developer penuh waktu (C++, Linux, web) dengan ket
 - **Scrolling daftar UI, 2-Finger Pan & Smart Build Mode (`pre.js` + `em_openttd_get_touch_context`):** Geseran satu jari di atas jendela UI yang memiliki scrollbar diubah menjadi scroll daftar (`wheel`) tanpa menggeser peta; 2 jari mendukung **pan + pinch-zoom** serentak di mode `Pan` maupun `Build`; di mode `Build` saat tidak ada tool konstruksi aktif, geser satu jari otomatis menggeser peta.
 - **Batas zoom-out dinamis sesuai ukuran peta (`src/viewport.cpp`, `src/main_gui.cpp`):** `GetEffectiveMaxZoom()` membatasi zoom-out maksimum secara dinamis berdasarkan dimensi peta vs viewport (berhenti begitu seluruh peta muat dengan margin ~15%, minimal `Out2x`) dan langsung melakukan `ClampViewportToMap()` saat zoom-out agar kamera tidak terlempar ke area hitam.
 
+### 9.2.6 Spesifikasi Fase O: Akun Wajib (Opsi 1), Cookie HttpOnly 30 Hari, Turnstile & Unduh Save Room
+
+- **Gerbang akun wajib (Opsi 1):** Pengunjung yang belum masuk pada `/` dan `/lobby` melihat jendela bevel OpenTTD klasik `Sign In` / `Register` dengan `Username`, `Password`, dan `Confirm Password`. Sesi anonim/guest (`/api/auth/session`) dinonaktifkan secara default di produksi (`allowGuestSessions: false`, mengembalikan `403 GUEST_SESSIONS_DISABLED`).
+- **Sesi terpadu Cookie `HttpOnly` 30 hari + CSRF:** Login dan registrasi menerbitkan cookie `openttd_session` berumur 30 hari (`HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`, ditambah `; Secure` di HTTPS/produksi), tersimpan sebagai hash di SQLite `user_sessions` dan dicabut saat `Sign out`. Permintaan mutasi berautentikasi cookie wajib lolos proteksi CSRF (`Origin`/`Referer` same-origin dan menolak `Sec-Fetch-Site: cross-site`). Frontend tidak menyimpan token mentah di `localStorage`/`sessionStorage`; hanya profil non-rahasia (`localStorage['openttd.auth.profile']`) yang di-cache agar pemain yang pernah masuk tetap dapat bermain **Solo Offline** saat tanpa koneksi.
+- **Cloudflare Turnstile (Register & Login saja):** Mode `managed`, render eksplisit, dan reset token sekali-pakai setiap submit/error/pindah tab. Verifikasi kanonis server-side `siteverify` (`success === true`, `action === 'register' | 'login'`, `hostname` di allowlist `TURNSTILE_HOSTNAMES`, timeout 10 detik, *fail-closed*). Tanpa bypass berbasis username di produksi; pengujian CI/lokal menggunakan mock `turnstileVerifyUrl` atau konfigurasi tanpa secret di lingkungan uji lokal.
+- **Unduh `.sav` Room untuk Host & Pemain Room (`GET /api/rooms/:id/save`):** Otorisasi melalui `resolveRoomAccess` (pemilik room, admin, anggota room, pemain room publik, dan pemegang tautan undangan privat; `404` untuk pihak tidak berwenang pada room privat). Saat room `ready`, snapshot segar diambil (coalescing + jendela pakai ulang 15 detik) atau menyajikan snapshot terverifikasi terbaru dengan validasi containment & non-symlink serta `Content-Disposition: attachment`. Tombol **Download save (.sav)** tersedia di panel info server `/lobby` dan modal `Saves` saat berada di dalam room.
+
 ### 9.3 Mengukur Kapasitas VPS & Biaya Secara Empiris
 
 Jangan menebak jumlah room per VPS hanya dari besar RAM. Simulasi CPU single-core, lonjakan kompresi saat join/save, I/O disk snapshot, dan bandwidth keluar dapat menjadi bottleneck lebih awal.
@@ -430,6 +440,7 @@ Jangan menebak jumlah room per VPS hanya dari besar RAM. Simulasi CPU single-cor
 | Pemutar musik OpenMSX bermigrasi ke Web Audio API murni (tanpa HTMLAudioElement / OS MediaSession card) dengan prefetch paralel title track, penundaan cold OpenSFX, dan cache MP3 terverifikasi di SW | **Ditetapkan (Fase M)** | Jika ada batasan RAM perangkat sangat rendah yang menuntut streaming terkompresi |
 | Kontrol mobile natural (dropdown tanpa auto-keyboard, konfirmasi build ghost preview, scroll daftar UI, 2-finger pan di mode Build, batas zoom-out dinamis, dan perbaikan Backspace/Delete IME) | **Ditetapkan (Fase N)** | Berdasarkan umpan balik uji perangkat HP pasca-deploy |
 | Dukungan mobile Android & iOS aktif (touch pan/pinch/mode Build, keyboard virtual C++↔JS, auto GUI-scale, HUD/modal responsif) | **Ditetapkan (Fase K)** | Saat riset ulang batas memori WebAssembly iOS Safari untuk peta besar |
+| Akun terdaftar wajib untuk semua pemain (Opsi 1), sesi cookie HttpOnly 30 hari + CSRF, Cloudflare Turnstile pada Register & Login, fallback Solo Offline, dan unduh .sav room untuk Host & pemain | **Ditetapkan (Fase O)** | Jika kelak dibutuhkan mode guest terbatas atau OAuth pihak ketiga |
 
 ---
 

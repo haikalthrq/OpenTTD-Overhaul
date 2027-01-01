@@ -119,6 +119,7 @@ function loadWebShell({
     webkitFullscreen = false,
     mobileApi = null,
     musicApi = null,
+    turnstileApi = null,
     musicDisabled = false,
     innerWidth = 1024,
     innerHeight = 768,
@@ -146,6 +147,7 @@ function loadWebShell({
         ['button', 'btn-mobile-menu'],
         ['button', 'btn-close-mobile-menu'],
         ['div', 'mobile-menu-drawer'],
+        ['span', 'hud-account-badge'], ['button', 'btn-hud-signout'],
         ['div', 'mobile-menu-backdrop'],
         ['div', 'mobile-drawer-storage-note'],
         ['div', 'filesystem'],
@@ -170,6 +172,11 @@ function loadWebShell({
         ['a', 'btn-room-back-lobby'],
         ['div', 'sr-status'],
         ['dialog', 'saves-dialog'],
+        ['dialog', 'auth-gate-dialog'], ['button', 'btn-auth-gate-close'], ['form', 'auth-gate-form'], ['button', 'btn-auth-tab-login'], ['button', 'btn-auth-tab-register'],
+        ['input', 'auth-gate-username'], ['input', 'auth-gate-password'], ['input', 'auth-gate-password-confirm'], ['div', 'auth-gate-confirm-group'],
+        ['p', 'auth-gate-username-hint'], ['p', 'auth-gate-feedback'], ['button', 'btn-auth-gate-submit'], ['button', 'btn-auth-gate-toggle-password'],
+        ['div', 'auth-gate-offline-bar'], ['p', 'auth-gate-offline-text'], ['button', 'btn-auth-offline-solo'], ['button', 'btn-auth-retry-online'],
+        ['div', 'auth-gate-turnstile-wrap'], ['div', 'auth-gate-turnstile-widget'], ['section', 'room-save-section'], ['button', 'btn-download-room-save'], ['p', 'room-save-feedback'],
         ['div', 'dialog-sr-status'],
         ['button', 'saves-close-btn'],
         ['dialog', 'bookmarks-dialog'],
@@ -213,6 +220,7 @@ function loadWebShell({
         ['form', 'cloud-auth-form'],
         ['input', 'cloud-username-input'],
         ['input', 'cloud-password-input'],
+        ['input', 'cloud-password-confirm-input'], ['div', 'cloud-password-confirm-group'],
         ['button', 'btn-cloud-toggle-password'],
         ['button', 'btn-cloud-signin'],
         ['button', 'btn-cloud-register'],
@@ -407,6 +415,7 @@ function loadWebShell({
     };
     if (mobileApi) sandbox.openttdMobile = mobileApi;
     if (musicApi) sandbox.openttdMusic = musicApi;
+    if (turnstileApi) sandbox.turnstile = turnstileApi;
     if (storageApi) sandbox.openttdStorage = storageApi;
     if (fetchImpl) {
         sandbox.fetch = fetchImpl;
@@ -497,7 +506,7 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         const prefetched = [];
         let manifestFetches = 0;
         const api = { prefetchOpenMSX: ({ manifest }) => prefetched.push(manifest) };
-        const env = loadWebShell({ musicApi: api, fetchImpl: async () => { manifestFetches++; return { status: 200, json: async () => ({ build_id: 'prefetch-test' }) }; } });
+        const env = loadWebShell({ musicApi: api, fetchImpl: async (url) => { if (!String(url).includes('build-manifest.json')) return { status: 404, ok: false, json: async () => ({}) }; manifestFetches++; return { status: 200, ok: true, json: async () => ({ build_id: 'prefetch-test' }) }; } });
         await new Promise((resolve) => setTimeout(resolve, 0));
         assert.equal(prefetched.length, 1);
         assert.equal(prefetched[0].build_id, 'prefetch-test');
@@ -902,7 +911,8 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
 
     test('retries a failed build manifest fetch on the next Sound click', async () => {
         let fetchCount = 0;
-        const env = loadWebShell({ fetchImpl: async () => {
+        const env = loadWebShell({ fetchImpl: async (url) => {
+            if (!String(url).includes('build-manifest.json')) return { status: 404, ok: false, json: async () => ({}) };
             fetchCount += 1;
             if (fetchCount === 1) throw new Error('temporary manifest failure');
             return { status: 200, json: async () => ({ optional_assets: { opensfx: {} } }) };
@@ -1192,6 +1202,183 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
         assert.ok(bodyRule);
         assert.doesNotMatch(bodyRule[1], /overflow\s*:\s*hidden|position\s*:\s*fixed/);
         assert.doesNotMatch(SHELL_HTML_SOURCE, /html\s*\{[^}]*(overflow\s*:\s*hidden|position\s*:\s*fixed)/);
+    });
+});
+
+describe('Phase O authentication gate', () => {
+    const response = (data, status = 200) => ({ status, ok: status >= 200 && status < 300, json: async () => data });
+    test('requires account and opens a locked gate when cookie session is unauthorized', async () => {
+        const env = loadWebShell({ fetchImpl: async (url) => url === '/api/config'
+            ? response({ auth: { require_account: true } }) : response({}, 401) });
+        await env.window.openttdWebShell.initAuthGate();
+        assert.equal(env.get('auth-gate-dialog').open, true);
+        assert.equal(env.window.openttdWebShell.getAuthState().locked, true);
+        let prevented = false;
+        env.get('auth-gate-dialog').dispatch('cancel', { preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+    });
+
+    test('guest auth gate can close without reopening', () => {
+        const env = loadWebShell({ fetchImpl: async () => response({ auth: { require_account: false } }) });
+        env.window.openttdWebShell.initAuthGate();
+        env.window.openttdWebShell.openAuthGate();
+        const dialog = env.get('auth-gate-dialog');
+        assert.equal(env.window.openttdWebShell.getAuthState().locked, false);
+        assert.equal(env.get('btn-auth-gate-close').hidden, false);
+        dialog.close();
+        assert.equal(dialog.open, false);
+    });
+
+    test('guest mode restores cookie profile and leaves gate closed when unauthorized', async () => {
+        const user = { user_id: 'u-guest', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        const signedIn = loadWebShell({ fetchImpl: async (url) => url === '/api/config' ? response({ auth: { require_account: false } }) : response({ user }) });
+        await signedIn.window.openttdWebShell.initAuthGate();
+        assert.equal(signedIn.window.openttdWebShell.getAuthState().user.username, 'Mira');
+        assert.equal(signedIn.get('auth-gate-dialog').open, false);
+        const signedOut = loadWebShell({ fetchImpl: async (url) => url === '/api/config' ? response({ auth: { require_account: false } }) : response({}, 401) });
+        await signedOut.window.openttdWebShell.initAuthGate();
+        assert.equal(signedOut.window.openttdWebShell.getAuthState().user, null);
+        assert.equal(signedOut.get('auth-gate-dialog').open, false);
+    });
+
+    test('expired cloud auth clears cached signed-in profile', () => {
+        const env = loadWebShell({ fetchImpl: async () => response({ auth: { require_account: false } }) });
+        const user = { user_id: 'u-expired', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        env.localStorage.setItem('openttd.auth.profile', JSON.stringify(user));
+        env.window.openttdWebShell.handleCloudAuthExpired('expired');
+        assert.equal(env.window.openttdWebShell.getAuthState().user, null);
+        assert.equal(env.get('hud-account-badge').hidden, true);
+        assert.equal(env.localStorage.getItem('openttd.auth.profile'), null);
+    });
+
+    test('register validates confirmation and stores only a non-secret profile', async () => {
+        const calls = [];
+        const env = loadWebShell({ fetchImpl: async (url, options = {}) => { if (url === '/api/auth/register' || url === '/api/auth/login') calls.push({ url, options }); return response({ user: { user_id: 'u-1', username: 'Mira', display_name: 'Mira', account_type: 'registered' } }, 201); } });
+        env.window.openttdWebShell.setAuthGateMode('register');
+        env.get('auth-gate-username').value = 'Mira'; env.get('auth-gate-password').value = 'correct horse'; env.get('auth-gate-password-confirm').value = 'no match';
+        await env.window.openttdWebShell.handleAuthGateSubmit({ preventDefault() {} });
+        assert.equal(calls.length, 0);
+        assert.equal(env.get('auth-gate-feedback').textContent, 'Passwords do not match.');
+        env.get('auth-gate-password-confirm').value = 'correct horse';
+        await env.window.openttdWebShell.handleAuthGateSubmit({ preventDefault() {} });
+        assert.equal(JSON.parse(calls[0].options.body).password_confirm, 'correct horse');
+        assert.equal(calls[0].options.credentials, 'same-origin');
+        const profile = JSON.parse(env.localStorage.getItem('openttd.auth.profile'));
+        assert.deepEqual(profile, { user_id: 'u-1', username: 'Mira', display_name: 'Mira', account_type: 'registered', cached_at: profile.cached_at });
+        assert.equal(JSON.stringify(profile).includes('correct horse'), false);
+        assert.equal(env.sessionStorage.getItem('openttd.lobby.session'), null);
+    });
+
+    test('renders Turnstile explicitly, resets after submit, and rerenders after tab switch', async () => {
+        const renders = [], resets = [], removes = [], calls = [];
+        const turnstile = { render(_target, options) { renders.push(options); return `widget-${renders.length}`; }, reset(id) { resets.push(id); }, remove(id) { removes.push(id); } };
+        const user = { user_id: 'u-ts', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        const env = loadWebShell({ turnstileApi: turnstile, fetchImpl: async (url, options = {}) => {
+            if (url === '/api/config') return response({ auth: { require_account: true, turnstile_enabled: true, turnstile_site_key: 'site-key' } });
+            if (url === '/api/auth/me') return response({}, 401);
+            if (url === '/api/auth/register' || url === '/api/auth/login') calls.push({ url, options });
+            return response({ user }, 201);
+        } });
+        await env.window.openttdWebShell.initAuthGate();
+        assert.equal(renders.length, 1);
+        assert.equal(renders[0].action, 'login');
+        assert.equal(renders[0].sitekey, 'site-key');
+        env.get('btn-auth-tab-register').dispatch('click');
+        assert.ok(removes.includes('widget-1'));
+        assert.equal(renders.length, 2);
+        assert.equal(renders[1].action, 'register');
+        env.get('auth-gate-username').value = 'Mira';
+        env.get('auth-gate-password').value = 'correct horse';
+        env.get('auth-gate-password-confirm').value = 'correct horse';
+        renders[1].callback('challenge-token');
+        await env.window.openttdWebShell.handleAuthGateSubmit({ preventDefault() {} });
+        assert.equal(JSON.parse(calls[0].options.body).turnstile_token, 'challenge-token');
+        assert.deepEqual(resets, ['widget-2']);
+    });
+
+    test('uses a cached profile for offline solo and shows the sign-in notice without one', async () => {
+        const cached = { user_id: 'u-cache', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        const withProfile = loadWebShell({ onLine: false });
+        withProfile.localStorage.setItem('openttd.auth.profile', JSON.stringify(cached));
+        await withProfile.window.openttdWebShell.initAuthGate();
+        assert.equal(withProfile.window.openttdWebShell.getAuthState().offlineSolo, true);
+        assert.equal(withProfile.get('hud-account-badge').textContent, 'Offline: Mira');
+        const withoutProfile = loadWebShell({ onLine: false });
+        await withoutProfile.window.openttdWebShell.initAuthGate();
+        assert.match(withoutProfile.get('auth-gate-offline-text').textContent, /sign in once while online/i);
+        assert.equal(withoutProfile.get('auth-gate-dialog').open, true);
+    });
+
+    test('global sign out clears profile and session storage', async () => {
+        const user = { user_id: 'u-out', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        const env = loadWebShell({ fetchImpl: async (url) => url === '/api/config' ? response({ auth: { require_account: true } }) : response({ user }) });
+        env.localStorage.setItem('openttd.auth.profile', JSON.stringify(user));
+        env.sessionStorage.setItem('openttd.lobby.session', JSON.stringify({ token: 'secret', user }));
+        await env.window.openttdWebShell.handleGlobalSignOut();
+        assert.equal(env.localStorage.getItem('openttd.auth.profile'), null);
+        assert.equal(env.sessionStorage.getItem('openttd.lobby.session'), null);
+        assert.equal(env.window.openttdWebShell.getAuthState().user, null);
+    });
+
+    test('auth gate blocks SDL events, reopens while locked, and shell IDs are unique', async () => {
+        const env = loadWebShell({ fetchImpl: async (url) => url === '/api/config' ? response({ auth: { require_account: true } }) : response({}, 401) });
+        await env.window.openttdWebShell.initAuthGate();
+        env.window.openttdWebShell.openAuthGate();
+        const dialog = env.get('auth-gate-dialog');
+        for (const type of ['keydown', 'keyup', 'keypress']) { let stopped = false; dialog.dispatch(type, { stopPropagation() { stopped = true; } }); assert.equal(stopped, true); }
+        dialog.close();
+        assert.equal(dialog.open, true);
+        const ids = [...SHELL_HTML_SOURCE.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
+        assert.equal(ids.length, new Set(ids).size, 'shell.html must not contain duplicate IDs');
+    });
+
+    test('sign out preserves signed-in state on network errors and 500, clears on 200 and 401', async () => {
+        const user = { user_id: 'u-out', username: 'Mira', display_name: 'Mira', account_type: 'registered' };
+        for (const failure of ['network', 500]) {
+            const env = loadWebShell({ fetchImpl: async (url) => { if (url === '/api/config') return response({ auth: { require_account: true } }); if (url === '/api/auth/me') return response({ user }); if (url === '/api/auth/logout') { if (failure === 'network') throw new Error('offline'); return response({}, 500); } return response({}); } });
+            await env.window.openttdWebShell.initAuthGate();
+            await env.window.openttdWebShell.handleGlobalSignOut();
+            assert.equal(env.window.openttdWebShell.getAuthState().user.username, 'Mira');
+            assert.ok(env.localStorage.getItem('openttd.auth.profile'));
+        }
+        for (const status of [200, 401]) {
+            const env = loadWebShell({ fetchImpl: async (url) => url === '/api/config' ? response({ auth: { require_account: true } }) : url === '/api/auth/me' ? response({ user }) : response({}, status) });
+            await env.window.openttdWebShell.initAuthGate();
+            await env.window.openttdWebShell.handleGlobalSignOut();
+            assert.equal(env.window.openttdWebShell.getAuthState().user, null);
+            assert.equal(env.localStorage.getItem('openttd.auth.profile'), null);
+        }
+    });
+
+    test('room save download sends invite header and delays URL revocation; title state hides room save section', async () => {
+        async function waitFor(predicate, timeoutMs = 1000) {
+            const deadline = Date.now() + timeoutMs;
+            while (!predicate()) {
+                if (Date.now() >= deadline) throw new Error('Timed out waiting for condition');
+                await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+        }
+        const calls = [], timers = [];
+        const env = loadWebShell({ setTimeoutImpl: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, fetchImpl: async (url, options = {}) => {
+            calls.push({ url, options });
+            if (url.endsWith('/manifest')) return response({ room_id: 'room_a', build_id: 'build-a', world_generation: 1, preset_revision: 1 });
+            if (url.endsWith('/save')) return { ok: true, status: 200, headers: { get: () => '' }, blob: async () => new Blob(['save']) };
+            return response({});
+        } });
+        env.window.openttdNewGRF = { prepareRoomJoin: async () => ({ canProceed: true, phase: 'consent', items: [], dependencies: [], totalDownloadCount: 0, totalDownloadBytes: 0, quota: { status: 'available' } }) };
+        env.window.openttdRoomManifest = { buildJoinPlan: async () => ({ room_id: 'room_a', build_id: 'build-a', world_generation: 1, preset_revision: 1 }) };
+        const join = env.window.openttdWebShell.startLobbyRoomJoin('room_a', { apiBase: '', inviteToken: 'invite-test' });
+        await waitFor(() => env.window.openttdWebShell.getNewGrfJoinState().phase === 'consent');
+        assert.equal(await env.window.openttdWebShell.downloadCurrentRoomSave(), true);
+        const saveCall = calls.find((call) => call.url.endsWith('/save'));
+        assert.equal(saveCall.options.credentials, 'same-origin');
+        assert.deepEqual({ ...saveCall.options.headers }, { 'X-Room-Invite': 'invite-test' });
+        assert.equal(timers.some((timer) => timer.ms === 1000), true);
+        assert.equal(env.revokedUrls.length, 0);
+        env.window.openttdWebShell.setRoomHudState(null);
+        assert.equal(env.get('room-save-section').hidden, true);
+        env.window.openttdWebShell.cancelNewGrfJoin();
+        await join;
     });
 });
 
@@ -2053,7 +2240,10 @@ describe('os/emscripten/web_shell.js Cloud Saves UI (Phase H)', () => {
         env.get('cloud-username-input').value = 'railfan';
         env.get('cloud-password-input').value = 'strong-password';
         await env.window.openttdWebShell.handleCloudAuthSubmit('login', { preventDefault() {} });
-        assert.deepEqual(JSON.parse(env.sessionStorage.getItem(sessionKey)), session);
+        assert.equal(env.sessionStorage.getItem(sessionKey), null);
+        const profile = JSON.parse(env.localStorage.getItem('openttd.auth.profile'));
+        assert.deepEqual({ user_id: profile.user_id, username: profile.username, display_name: profile.display_name, account_type: profile.account_type }, { user_id: session.user.user_id, username: session.user.username, display_name: session.user.display_name, account_type: session.user.account_type });
+        assert.equal(Object.hasOwn(profile, 'token'), false);
         assert.equal(env.get('cloud-password-input').value, '');
         assert.equal(env.get('cloud-slots-list').children.length, 3);
         assert.equal(env.get('cloud-quota-text').textContent, '1/3 slots · 1.2 KiB / 75.0 MiB · 2 revisions/slot');
@@ -2061,6 +2251,7 @@ describe('os/emscripten/web_shell.js Cloud Saves UI (Phase H)', () => {
         await env.window.openttdWebShell.handleCloudSignOut();
         assert.equal(calls.some((call) => call.url === '/api/auth/logout' && call.init.method === 'POST'), true);
         assert.equal(env.sessionStorage.getItem(sessionKey), null);
+        assert.equal(env.localStorage.getItem('openttd.auth.profile'), null);
         assert.equal(env.get('cloud-auth-form').hidden, false);
     });
 

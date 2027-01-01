@@ -50,7 +50,7 @@ export function createRoomStore(options = {}) {
         maxRoomsPerOwner = 5,
         maxTotalRooms = 16,
         ticketTtlMs = 60000,
-        sessionTtlMs = 24 * 60 * 60 * 1000,
+        sessionTtlMs = 30 * 24 * 60 * 60 * 1000,
         defaultBuildId = 'phase-e-dev',
     } = options;
     const db = new DatabaseSync(dbPath);
@@ -138,7 +138,7 @@ export function createRoomStore(options = {}) {
             rel_path TEXT NOT NULL,
             sha256 TEXT NOT NULL,
             size_bytes INTEGER NOT NULL,
-            trigger TEXT NOT NULL CHECK(trigger IN ('autosave','pre_sleep','manual','pre_migration')),
+            trigger TEXT NOT NULL CHECK(trigger IN ('autosave','pre_sleep','manual','pre_migration','download')),
             verified INTEGER NOT NULL DEFAULT 0,
             manifest_json TEXT NOT NULL,
             created_at INTEGER NOT NULL
@@ -150,6 +150,38 @@ export function createRoomStore(options = {}) {
             expires_at INTEGER NOT NULL
         );
     `);
+
+    const snapMeta = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'snapshots'").get();
+    if (snapMeta && typeof snapMeta.sql === 'string' && !snapMeta.sql.includes("'download'")) {
+        db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+            withTransaction(db, () => {
+                db.exec(`
+                    CREATE TABLE snapshots_migrated (
+                        snapshot_id TEXT PRIMARY KEY,
+                        room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+                        world_id TEXT NOT NULL,
+                        world_generation INTEGER NOT NULL,
+                        filename TEXT NOT NULL,
+                        rel_path TEXT NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        trigger TEXT NOT NULL CHECK(trigger IN ('autosave', 'pre_sleep', 'manual', 'pre_migration', 'download')),
+                        verified INTEGER NOT NULL DEFAULT 0,
+                        manifest_json TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );
+                    INSERT INTO snapshots_migrated (snapshot_id, room_id, world_id, world_generation, filename, rel_path, sha256, size_bytes, trigger, verified, manifest_json, created_at)
+                    SELECT snapshot_id, room_id, world_id, world_generation, filename, rel_path, sha256, size_bytes, trigger, verified, manifest_json, created_at FROM snapshots;
+                    DROP TABLE snapshots;
+                    ALTER TABLE snapshots_migrated RENAME TO snapshots;
+                    CREATE INDEX IF NOT EXISTS idx_snapshots_room_created ON snapshots(room_id, created_at DESC);
+                `);
+            });
+        } finally {
+            db.exec('PRAGMA foreign_keys = ON;');
+        }
+    }
 
     function ensureColumn(tableName, columnName, definition) {
         const columns = db.prepare(`PRAGMA table_info(${tableName})`).all();
@@ -660,6 +692,7 @@ export function createRoomStore(options = {}) {
 
     return {
         db,
+        getSessionTtlMs: () => sessionTtlMs,
         getMetricsSnapshot,
         close: () => db.close(),
         createUserSession,

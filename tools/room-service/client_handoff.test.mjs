@@ -293,13 +293,13 @@ describe('lobby handoff and room rejoin', () => {
         assert.equal(result.action, 'completed');
         const sessionCalls = calls.filter((call) => call.url.endsWith('/sessions'));
         const authCalls = calls.filter((call) => call.url.endsWith('/api/auth/session'));
-        assert.equal(authCalls.length, 1);
-        assert.equal(JSON.parse(authCalls[0].options.body).display_name, 'Mira');
-        assert.deepEqual(JSON.parse(env.sessionValues['openttd.lobby.session']), { token: 'auth-generated', user: { display_name: 'Mira' } });
+        assert.equal(authCalls.length, 0);
+        assert.equal(env.sessionValues['openttd.lobby.session'], undefined);
         assert.equal(sessionCalls.length, 1);
         assert.equal(sessionCalls[0].options.method, 'POST');
         assert.equal(sessionCalls[0].options.cache, 'no-store');
-        assert.equal(sessionCalls[0].options.headers.Authorization, 'Bearer auth-generated');
+        assert.equal(sessionCalls[0].options.credentials, 'same-origin');
+        assert.equal(sessionCalls[0].options.headers.Authorization, undefined);
         assert.equal(sessionCalls[0].options.headers['X-Room-Invite'], 'invite-secret');
         assert.deepEqual(JSON.parse(JSON.stringify(env.sessionSets[0])), {
             roomId,
@@ -375,6 +375,7 @@ describe('lobby handoff and room rejoin', () => {
         const calls = [];
         let initialSyncComplete = false;
         const fetchImpl = async (url, options = {}) => {
+            if (url === '/api/config' || url === '/api/auth/me') return makeResponse(404, { error: 'not part of room handoff' });
             calls.push({ url, options });
             if (url.endsWith('/manifest')) {
                 assert.equal(initialSyncComplete, true, 'manifest fetch started before initial NewGRF sync completed');
@@ -418,9 +419,11 @@ describe('lobby handoff and room rejoin', () => {
         assert.equal(env.connectCalls.length, 1);
     });
 
-    test('spectator session connects with the spectator client ID', async () => {
+    test('spectator session connects with the spectator client ID and sends role preference cookie-first', async () => {
         const roomId = 'rm_0123456789abcdef';
-        const fetchImpl = async (url) => {
+        const calls = [];
+        const fetchImpl = async (url, options = {}) => {
+            calls.push({ url, options });
             if (url.endsWith('/manifest')) return makeResponse(200, { room_id: roomId, build_id: 'build-a', world_generation: 7, preset_revision: 2 });
             if (url.endsWith('/api/auth/session')) return makeResponse(201, { token: 'auth-spectator', user: { display_name: 'Mira' } });
             if (url.endsWith('/sessions')) {
@@ -434,7 +437,7 @@ describe('lobby handoff and room rejoin', () => {
             return makeResponse(404, { error: 'unknown endpoint' });
         };
         const env = loadWebShell({ fetchImpl, sessionValues: {
-            'openttd.lobby.handoff': JSON.stringify({ roomId, apiBase: '', playerName: 'Mira' }),
+            'openttd.lobby.handoff': JSON.stringify({ roomId, apiBase: '', playerName: 'Mira', rolePreference: 'spectator' }),
         } });
         const launchPromise = env.window.openttdWebShell.startLobbyRoomJoin(roomId);
         await waitFor(() => env.window.openttdWebShell.getNewGrfJoinState().phase === 'consent');
@@ -444,6 +447,9 @@ describe('lobby handoff and room rejoin', () => {
         assert.equal(env.connectCalls.length, 1);
         assert.equal(env.connectCalls[0].connectionString, '127.0.0.1:3979');
         assert.equal(env.connectCalls[0].options.role, 'spectator');
+        const sessionCall = calls.find((call) => call.url.endsWith('/sessions'));
+        assert.equal(JSON.parse(sessionCall.options.body).role_preference, 'spectator');
+        assert.equal(sessionCall.options.credentials, 'same-origin');
     });
 
     test('rejoin asks for a fresh ticket and a changed world generation returns to consent', async () => {

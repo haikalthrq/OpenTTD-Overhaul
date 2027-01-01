@@ -775,6 +775,7 @@
       }
       #browser-topbar { box-sizing: border-box; height: calc(var(--hud-height) + env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
       #btn-touch-mode[hidden], #btn-mobile-kbd[hidden] { display: none; }
+      #web-hud [hidden], .hud-btn[hidden], #hud-account-badge[hidden], #btn-hud-signout[hidden] { display: none !important; }
       .hud-btn {
         align-items: center; background: #c8ccd0; border: 1px solid #101010;
         box-shadow: inset 1px 1px #f0f2f4, inset -1px -1px #686c70;
@@ -1280,6 +1281,32 @@
         outline-offset: 1px;
         box-shadow: 0 0 0 4px #101010;
       }
+      .auth-gate-dialog { width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 0; border: 3px ridge #a8a090; background: #565a56; color: #fcfcfc; box-shadow: 4px 5px 0 #101010; }
+      .auth-gate-dialog::backdrop { background: rgb(12 14 16 / 78%); }
+      .auth-gate-titlebar { background: linear-gradient(90deg, #243f68, #755329); border-bottom: 2px ridge #b4a884; padding: 9px 12px; }
+      .auth-gate-titlebar h1 { color: #fcf880; font-size: 15px; margin: 0; text-shadow: 1px 1px #101010; }
+      .auth-gate-body { padding: 14px; }
+      .auth-gate-body > p { color: #fcfcfc; margin: 0 0 12px; }
+      .auth-gate-tabs { display: flex; gap: 4px; margin: 0 0 12px; }
+      .auth-gate-dialog button { border: 2px outset #d0c8b0; background: #727872; color: #fcf880; padding: 7px 11px; font-weight: 700; }
+      .auth-gate-dialog button[aria-selected="true"] { border-color: #182330 #7ea0c4 #7ea0c4 #182330; background: #2f547a; color: #fcfcfc; }
+      #auth-gate-dialog [role="tab"]:focus-visible { outline: 2px solid #fcf880; outline-offset: 2px; }
+      #btn-auth-gate-submit { min-width: 140px; margin-top: 8px; background: #4e8c3d; border: 2px solid; border-color: #7cc468 #264d1c #264d1c #7cc468; color: #fcfcfc; text-shadow: 1px 1px 0 #101010; }
+      #auth-gate-turnstile-wrap { background: #1b242c; border: 2px solid; border-color: #202830 #6c7a88 #6c7a88 #202830; padding: 6px; }
+      body.auth-gate-active #landscape-prompt, body.auth-gate-active #filesystem { display: none !important; }
+      .auth-gate-dialog label { display: block; color: #fcfcfc; margin: 8px 0 4px; }
+      .auth-gate-dialog input { box-sizing: border-box; width: 100%; min-height: 36px; border: 2px inset #9a9c96; background: #202420; color: #fcfcfc; padding: 6px 8px; }
+      .auth-password-row { display: flex; gap: 6px; }
+      .auth-password-row input { flex: 1; min-width: 0; }
+      .auth-gate-dialog [hidden] { display: none !important; }
+      #auth-gate-username-hint, #auth-gate-offline-bar p { color: #fcf880; }
+      #auth-gate-username-hint { margin: 4px 0; font-size: 13px; color: #f2e6a0; }
+      #auth-gate-username-hint[hidden] { display: none !important; }
+      #auth-gate-offline-bar { margin-top: 12px; padding: 10px; border: 1px inset #a8a090; }
+      @media (max-width: 720px) { #btn-auth-gate-submit { width: 100%; } }
+      @media (max-width: 720px), (pointer: coarse) { #auth-gate-dialog [role="tab"], #btn-auth-gate-toggle-password, #btn-auth-gate-submit, #auth-gate-dialog input, #auth-gate-offline-bar button { min-height: 44px; } }
+      @media (max-height: 460px) { .auth-gate-body { padding: 8px 12px; } .auth-gate-body form { display: flex; flex-direction: column; gap: 6px; } .auth-gate-dialog input, .auth-gate-dialog button { min-height: 36px; } .auth-gate-dialog label { margin: 2px 0; } }
+      @media (max-width: 420px) { .auth-gate-body { padding: 10px; } }
     </style>
   </head>
   <body>
@@ -1297,6 +1324,7 @@
           <div id="mobile-menu-backdrop" class="mobile-menu-backdrop" hidden></div>
           <div id="mobile-menu-drawer" class="hud-secondary-group" aria-label="Game menu">
             <div class="mobile-drawer-header mobile-only"><span class="mobile-drawer-title">OpenTTD Menu</span><button id="btn-close-mobile-menu" type="button" class="hud-btn" aria-label="Close menu">×</button></div>
+          <span id="hud-account-badge" class="hud-account-badge" hidden></span><button type="button" id="btn-hud-signout" class="hud-btn" hidden title="Sign out of your account">Sign Out</button>
           <span id="save-hud-dot" data-state="loading" aria-hidden="true"></span>
           <span id="save-hud-label">Loading&hellip;</span>
           <span id="offline-hud-badge" class="offline-hud-badge" data-state="unknown" hidden></span>
@@ -1358,6 +1386,7 @@
         <h1 id="saves-dialog-title">Local Saves &amp; Storage</h1>
       </div>
       <div class="dialog-body">
+        <section class="dialog-section" id="room-save-section" aria-labelledby="section-room-save-heading" hidden><h2 id="section-room-save-heading">Current multiplayer server save</h2><p>Download the latest verified server savegame (.sav) from this multiplayer room.</p><button type="button" id="btn-download-room-save" class="btn-primary btn-small">Download server save (.sav)</button><p id="room-save-feedback" class="feedback" role="status" aria-live="polite" hidden></p></section>
         <section class="dialog-section" aria-labelledby="section-storage-heading">
           <h2 id="section-storage-heading">Storage status</h2>
           <dl class="kv-grid">
@@ -1429,6 +1458,7 @@
                 </div>
               </div>
             </div>
+            <div class="cloud-field" id="cloud-password-confirm-group" hidden><label for="cloud-password-confirm-input">Confirm Password</label><input type="password" id="cloud-password-confirm-input" autocomplete="new-password" minlength="8" maxlength="128"></div>
             <div class="button-row">
               <button type="submit" id="btn-cloud-signin" class="btn-primary btn-small">Sign in</button>
               <button type="button" id="btn-cloud-register" class="btn-secondary btn-small">Register account</button>
@@ -1503,6 +1533,15 @@
       <div class="dialog-footer">
         OpenTTD &amp; JGR&rsquo;s Patch Pack &mdash; independent community fork licensed under the GNU General Public License v2 (GPLv2). Base graphics: OpenGFX 7.1 (GPLv2). <a id="source-code-link" href="https://github.com/haikalthrq/OpenTTD-Overhaul" target="_blank" rel="noopener noreferrer">Source Code (GPLv2)</a> &middot; <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener noreferrer">Third-Party Notices</a>.
       </div>
+    </dialog>
+    <dialog id="auth-gate-dialog" class="auth-gate-dialog" aria-labelledby="auth-gate-title" closedby="none">
+      <div class="auth-gate-titlebar"><h1 id="auth-gate-title">OpenTTD Overhaul — Sign In</h1><button type="button" id="btn-auth-gate-close" class="btn-secondary btn-small" aria-label="Close" hidden>×</button></div><div class="auth-gate-body"><p>Sign in or create an account to play online and sync saves. Stay signed in for 30 days.</p>
+        <div class="auth-gate-tabs" role="tablist" aria-label="Account access"><button type="button" id="btn-auth-tab-login" role="tab" aria-selected="true">Sign In</button><button type="button" id="btn-auth-tab-register" role="tab" aria-selected="false">Register</button></div>
+        <form id="auth-gate-form" novalidate><label for="auth-gate-username">Username</label><input type="text" id="auth-gate-username" minlength="3" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false"><p id="auth-gate-username-hint" hidden>3–24 characters: letters, digits, underscore (_), dot (.), or hyphen (-)</p>
+          <label for="auth-gate-password">Password</label><div class="auth-password-row"><input type="password" id="auth-gate-password" minlength="8" maxlength="128" autocomplete="current-password"><button type="button" id="btn-auth-gate-toggle-password" class="btn-secondary">Show</button></div>
+          <div id="auth-gate-confirm-group" hidden><label for="auth-gate-password-confirm">Confirm Password</label><input type="password" id="auth-gate-password-confirm" minlength="8" maxlength="128" autocomplete="new-password"></div><div id="auth-gate-turnstile-wrap" hidden><div id="auth-gate-turnstile-widget"></div></div>
+          <p id="auth-gate-feedback" class="feedback" role="alert" hidden></p><button type="submit" id="btn-auth-gate-submit" class="btn-primary">Sign In</button></form>
+        <div id="auth-gate-offline-bar" hidden><p id="auth-gate-offline-text"></p><button type="button" id="btn-auth-offline-solo" class="btn-secondary" hidden>Continue Solo Offline</button><button type="button" id="btn-auth-retry-online" class="btn-secondary">Retry Connection</button></div></div>
     </dialog>
     <dialog id="lobby-overlay-dialog" aria-labelledby="lobby-overlay-heading">
       <div id="lobby-overlay-titlebar"><span id="lobby-overlay-heading">Multiplayer — Server List</span><button id="btn-close-lobby-overlay" type="button" class="hud-btn" aria-label="Close multiplayer server list">×</button></div>

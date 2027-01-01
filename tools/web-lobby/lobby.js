@@ -105,6 +105,8 @@ function initLobby() {
   const sessionChip = byId('session-status-chip');
   const editNameButton = byId('btn-edit-name');
   const sessionSaveButton = byId('btn-save-session');
+  const authDialog = byId('lobby-auth-dialog');
+  const authForm = byId('lobby-auth-form');
   const createDialog = byId('create-room-dialog');
   const createForm = byId('create-room-form');
   const submitCreateButton = byId('btn-submit-create-room');
@@ -135,6 +137,11 @@ function initLobby() {
 
   let currentUser = null;
   let sessionToken = null;
+  let authConfig = { require_account: false, turnstile_enabled: false, turnstile_site_key: null };
+  let authMode = 'login';
+  let turnstileToken = null;
+  let turnstileWidgetId = null;
+  let turnstileScriptPromise = null;
   let config = { default_build_id: 'phase-e-clean', build_launch_path: '/builds/phase-e-clean/openttd.html', ws_path_prefix: '' };
   let presets = [];
   let allRooms = [];
@@ -172,60 +179,84 @@ function initLobby() {
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     if (options.auth !== false && sessionToken && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${sessionToken}`);
-    const response = await fetch(path, { ...options, headers });
+    const response = await fetch(path, { ...options, credentials: 'same-origin', headers });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const message = typeof data.error === 'string' ? data.error : (data.error?.message || data.message || `Request failed (${response.status}).`);
       const error = new Error(message);
       error.status = response.status;
       error.details = data.error?.details || data.details;
+      if (response.status === 401 && authConfig.require_account === true && !/^\/api\/auth\/(?:login|register)(?:\?|$)/.test(path)) {
+        clearSession();
+        openAuthGate();
+        const authError = byId('lobby-auth-error');
+        authError.textContent = 'Your session expired. Please sign in again.';
+        authError.hidden = false;
+      }
       throw error;
     }
     return data;
   }
 
   function updateSessionUi() {
+    const playerBarLabel = byId('player-bar-label');
     if (currentUser) {
       sessionChip.textContent = `Signed in: ${currentUser.display_name}`;
       sessionChip.hidden = false;
       sessionChip.classList.add('is-active');
       playerNameInput.value = currentUser.display_name;
       sessionForm.hidden = true;
-      editNameButton.hidden = false;
+      editNameButton.hidden = Boolean(authConfig.require_account);
+      if (authConfig.require_account) playerBarLabel.textContent = 'Account:';
+      byId('btn-sign-out').hidden = false;
+      byId('btn-open-auth-gate').hidden = true;
       sessionSaveButton.textContent = 'Save';
     } else {
       sessionChip.hidden = true;
       sessionChip.classList.remove('is-active');
-      sessionForm.hidden = false;
+      sessionForm.hidden = Boolean(authConfig.require_account);
+      playerBarLabel.textContent = authConfig.require_account ? 'Account:' : 'Player name:';
       editNameButton.hidden = true;
+      byId('btn-sign-out').hidden = true;
+      byId('btn-open-auth-gate').hidden = Boolean(authConfig.require_account);
       sessionSaveButton.textContent = 'Save';
     }
   }
   function saveSession(user, token) {
     currentUser = user;
-    sessionToken = token;
-    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ user, token }));
+    sessionToken = authConfig.require_account ? null : token;
+    if (user && user.account_type === 'registered' || authConfig.require_account) {
+      const existing = safeJsonParse(localStorage.getItem('openttd.auth.profile'));
+      if (!(existing && existing.user_id === user.user_id && existing.username === user.username && existing.display_name === user.display_name && existing.account_type === (user.account_type || 'registered'))) {
+        localStorage.setItem('openttd.auth.profile', JSON.stringify({ user_id: user.user_id, username: user.username, display_name: user.display_name, account_type: user.account_type || 'registered', cached_at: Date.now() }));
+      }
+    } else sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ user, token }));
     updateSessionUi();
   }
   function clearSession() {
     currentUser = null;
     sessionToken = null;
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    localStorage.removeItem('openttd.auth.profile');
     updateSessionUi();
   }
   async function restoreSession() {
     const saved = safeJsonParse(sessionStorage.getItem(SESSION_STORAGE_KEY));
-    if (!saved || typeof saved.token !== 'string') {
-      updateSessionUi();
-      return;
-    }
-    sessionToken = saved.token;
+    sessionToken = saved && typeof saved.token === 'string' ? saved.token : null;
     try {
       const result = await api('/api/auth/me');
-      saveSession(result.user, saved.token);
+      saveSession(result.user, sessionToken);
+      if (authDialog.open) authDialog.close();
+      return true;
     } catch (error) {
-      clearSession();
-      if (error.status !== 401) showFeedback(`Could not check session: ${error.message}`, 'error');
+      if (error.status === 401) {
+        clearSession();
+        if (authConfig.require_account) openAuthGate();
+      } else {
+        updateSessionUi();
+        showFeedback(`Could not check session: ${error.message}`, 'error');
+      }
+      return false;
     }
   }
   async function createSession(displayName) {
@@ -247,9 +278,135 @@ function initLobby() {
     }
   }
   async function ensureSession() {
-    if (currentUser && sessionToken) return true;
+    if (currentUser) return true;
+    if (authConfig.require_account) { openAuthGate(); return false; }
     return createSession(playerNameInput.value);
   }
+
+  function renderTurnstile() {
+    const wrap = byId('lobby-turnstile-wrap');
+    if (!authConfig.turnstile_enabled) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    if (!authConfig.turnstile_site_key) return;
+    const render = () => {
+      if (!window.turnstile || !authDialog.open) return;
+      if (turnstileWidgetId !== null) window.turnstile.remove(turnstileWidgetId);
+      turnstileToken = null;
+      turnstileWidgetId = window.turnstile.render('#lobby-turnstile-widget', {
+        sitekey: authConfig.turnstile_site_key,
+        action: authMode === 'register' ? 'register' : 'login',
+        theme: 'dark',
+        callback: (token) => { turnstileToken = token; },
+        'expired-callback': () => { turnstileToken = null; },
+        'error-callback': () => { turnstileToken = null; },
+      });
+    };
+    if (window.turnstile) { render(); return; }
+    if (!turnstileScriptPromise) turnstileScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.onload = resolve;
+      script.onerror = () => {
+        turnstileScriptPromise = null;
+        byId('lobby-auth-error').textContent = 'Could not load Cloudflare security verification. Check your connection and try again.';
+        byId('lobby-auth-error').hidden = false;
+        reject(new Error('Turnstile script failed to load.'));
+      };
+      document.head.append(script);
+    });
+    turnstileScriptPromise.then(render).catch(() => {});
+  }
+  function setAuthMode(mode) {
+    authMode = mode;
+    const registering = mode === 'register';
+    byId('btn-lobby-tab-login').classList.toggle('is-selected', !registering);
+    byId('btn-lobby-tab-register').classList.toggle('is-selected', registering);
+    byId('btn-lobby-tab-login').setAttribute('aria-selected', String(!registering));
+    byId('btn-lobby-tab-register').setAttribute('aria-selected', String(registering));
+    byId('lobby-auth-title').textContent = registering ? 'Create Account' : 'Account Sign In';
+    byId('btn-lobby-auth-submit').textContent = registering ? 'Register' : 'Sign In';
+    byId('lobby-auth-confirm-group').hidden = !registering;
+    byId('lobby-auth-password-confirm').required = registering;
+    byId('lobby-auth-password').autocomplete = registering ? 'new-password' : 'current-password';
+    byId('lobby-auth-username-hint').hidden = !registering;
+    byId('lobby-auth-error').hidden = true;
+    renderTurnstile();
+  }
+  function openAuthGate() {
+    if (!authDialog.open) authDialog.showModal();
+    setAuthMode('login');
+  }
+  authDialog.addEventListener('cancel', (event) => { if (authConfig.require_account && !currentUser) event.preventDefault(); });
+  authDialog.addEventListener('close', () => {
+    if (authConfig.require_account && !currentUser) authDialog.showModal();
+  });
+  byId('btn-open-auth-gate').addEventListener('click', openAuthGate);
+  byId('btn-lobby-tab-login').addEventListener('click', () => setAuthMode('login'));
+  byId('btn-lobby-tab-register').addEventListener('click', () => setAuthMode('register'));
+  byId('btn-lobby-toggle-password').addEventListener('click', (event) => {
+    const input = byId('lobby-auth-password');
+    input.type = input.type === 'password' ? 'text' : 'password';
+    event.currentTarget.textContent = input.type === 'password' ? 'Show' : 'Hide';
+    event.currentTarget.setAttribute('aria-pressed', String(input.type === 'text'));
+  });
+  authForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const errorNode = byId('lobby-auth-error');
+    const username = byId('lobby-auth-username').value.trim();
+    const password = byId('lobby-auth-password').value;
+    const passwordConfirm = byId('lobby-auth-password-confirm').value;
+    errorNode.hidden = true;
+    if (authMode === 'register' && password !== passwordConfirm) { errorNode.textContent = 'Passwords do not match.'; errorNode.hidden = false; return; }
+    const body = authMode === 'register'
+      ? { username, password, password_confirm: passwordConfirm, display_name: username }
+      : { username, password };
+    if (authConfig.turnstile_enabled) body.turnstile_token = turnstileToken;
+    try {
+      const result = await api(`/api/auth/${authMode === 'register' ? 'register' : 'login'}`, { method: 'POST', auth: false, body: JSON.stringify(body) });
+      saveSession(result.user, result.token);
+      authDialog.close();
+      if (isEmbedded) window.parent.postMessage({ type: 'openttd:auth-changed', signedIn: true, user: currentUser }, location.origin);
+      await loadConfigAndPresets();
+      await loadRooms();
+      const pending = safeJsonParse(sessionStorage.getItem(INVITE_STORAGE_KEY));
+      if (pending) await loadInvite(pending);
+    } catch (error) {
+      errorNode.textContent = error.message;
+      errorNode.hidden = false;
+    } finally {
+      turnstileToken = null;
+      if (turnstileWidgetId !== null && window.turnstile) window.turnstile.reset(turnstileWidgetId);
+    }
+  });
+  byId('btn-sign-out').addEventListener('click', async () => {
+    try { await api('/api/auth/logout', { method: 'POST', auth: false, headers: authHeaders(), credentials: 'same-origin' }); }
+    catch (error) {
+      if (error.status !== 401) { showFeedback(`Could not sign out: ${error.message}`, 'error'); return; }
+    }
+    clearSession();
+    if (isEmbedded) window.parent.postMessage({ type: 'openttd:auth-changed', signedIn: false }, location.origin);
+    if (authConfig.require_account) openAuthGate();
+    await loadRooms();
+  });
+  window.addEventListener('storage', async (event) => {
+    if (event.key !== 'openttd.auth.profile') return;
+    if (!event.newValue) {
+      currentUser = null;
+      sessionToken = null;
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      updateSessionUi();
+      if (authConfig.require_account) openAuthGate();
+      return;
+    }
+    const nextUser = safeJsonParse(event.newValue);
+    if (currentUser && nextUser && nextUser.user_id === currentUser.user_id) return;
+    const restored = await restoreSession();
+    if (restored && currentUser) {
+      if (authDialog.open) authDialog.close();
+      await loadRooms();
+    }
+  });
 
   function setErrorState(control, visible) {
     if (!control) return;
@@ -470,6 +627,10 @@ function initLobby() {
     if (createdInvite?.roomId === room.room_id) return createdInvite.inviteToken;
     return null;
   }
+  function inviteHeadersForRoom(room) {
+    const token = selectedInviteToken(room);
+    return token ? { 'X-Room-Invite': token } : {};
+  }
   function renderDetail() {
     const room = selectedRoom();
     const empty = byId('detail-empty');
@@ -478,6 +639,7 @@ function initLobby() {
     const joinButton = byId('btn-join-selected');
     const refreshButton = byId('btn-refresh-selected');
     const adminPanel = byId('detail-admin-panel');
+    const downloadButton = byId('btn-download-room-save');
     if (!room) {
       empty.hidden = false;
       content.hidden = true;
@@ -486,6 +648,7 @@ function initLobby() {
       joinButton.textContent = 'Join game';
       refreshButton.disabled = true;
       adminPanel.hidden = true;
+      downloadButton.disabled = true;
       byId('btn-dismiss-invite').hidden = true;
       return;
     }
@@ -513,6 +676,7 @@ function initLobby() {
     joinButton.textContent = room.status === 'sleeping' ? 'Wake server' : 'Join game';
     joinButton.disabled = !['ready', 'sleeping'].includes(room.status);
     refreshButton.disabled = false;
+    downloadButton.disabled = !currentUser || room.status === 'stopped';
     const canManage = ownsRoom(room);
     adminPanel.hidden = !canManage;
     byId('btn-sleep-selected').hidden = room.status === 'sleeping';
@@ -787,6 +951,50 @@ function initLobby() {
       renderRows();
     } catch (error) { showFeedback(`Could not refresh server: ${error.message}`, 'error'); }
   });
+  byId('btn-download-room-save').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    const room = selectedRoom();
+    if (!room || !currentUser || room.status === 'stopped') return;
+    button.disabled = true;
+    button.textContent = 'Downloading…';
+    try {
+      const token = selectedInviteToken(room);
+      const response = await fetch(`/api/rooms/${encodeURIComponent(room.room_id)}/save`, {
+        method: 'GET', credentials: 'same-origin', cache: 'no-store',
+        headers: { ...authHeaders(), ...inviteHeadersForRoom(room) },
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        const code = data.error?.code || data.code;
+        const message = response.status === 404 && code === 'SNAPSHOT_NOT_FOUND'
+          ? 'No verified save is available for this server yet.'
+          : (data.error?.message || data.message || `Could not download server save (${response.status}).`);
+        byId('detail-error').textContent = message;
+        byId('detail-error').hidden = false;
+        showFeedback(message, 'error');
+        return;
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const filenameMatch = /filename\*?=(?:UTF-8''|"?)([^";]+)/i.exec(disposition);
+      const safeRoomName = String(room.name || 'server').replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '') || 'server';
+      const filename = filenameMatch ? decodeURIComponent(filenameMatch[1].replace(/"$/g, '')) : `${safeRoomName}.sav`;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showFeedback('Downloaded server save (.sav).', 'success');
+    } catch (error) {
+      showFeedback(`Could not download server save: ${error.message}`, 'error');
+    } finally {
+      button.textContent = 'Download save (.sav)';
+      renderDetail();
+    }
+  });
   byId('btn-sleep-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('sleep', selectedRoom().room_id); });
   byId('btn-rotate-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('rotate', selectedRoom().room_id); });
   byId('btn-revoke-selected').addEventListener('click', () => { if (selectedRoom()) void performRoomAction('revoke', selectedRoom().room_id); });
@@ -962,11 +1170,26 @@ function initLobby() {
       storeInvite(inviteFromHash);
       stripInviteHash();
     }
-    await Promise.all([restoreSession(), loadConfigAndPresets()]);
+    try {
+      const configResult = await api('/api/config', { auth: false });
+      config = configResult;
+      authConfig = config.auth || { require_account: false, turnstile_enabled: false, turnstile_site_key: null };
+      byId('btn-solo-offline').href = config.build_launch_path || `/builds/${encodeURIComponent(config.default_build_id)}/openttd.html`;
+      byId('third-party-notices-link').href = `/builds/${encodeURIComponent(config.default_build_id)}/THIRD_PARTY_NOTICES.txt`;
+    } catch (error) { showFeedback(`Could not load configuration: ${error.message}`, 'error'); }
+    sessionForm.hidden = Boolean(authConfig.require_account);
+    playerNameInput.hidden = Boolean(authConfig.require_account);
+    editNameButton.hidden = Boolean(authConfig.require_account);
+    sessionSaveButton.hidden = Boolean(authConfig.require_account);
+    updateSessionUi();
+    const authenticated = await restoreSession();
+    await loadConfigAndPresets();
     const savedInvite = safeJsonParse(sessionStorage.getItem(INVITE_STORAGE_KEY));
     const invite = inviteFromHash || (savedInvite && parseInviteHash(`#invite=${encodeURIComponent(savedInvite.roomId)}.${encodeURIComponent(savedInvite.inviteToken)}`));
-    await loadRooms();
-    if (invite) await loadInvite(invite);
+    if (!authConfig.require_account || authenticated) {
+      await loadRooms();
+      if (invite) await loadInvite(invite);
+    }
   }
   void start();
 }

@@ -15,7 +15,7 @@
     <main class="ottd-window ottd-window-lightblue" aria-labelledby="lobby-window-title">
       <header class="ottd-titlebar">
         <span class="brand-mark" aria-hidden="true">OT</span>
-        <h1 id="lobby-window-title">Multiplayer — OpenTTD Overhaul</h1>
+        <h1 id="lobby-window-title">Multiplayer<span class="title-suffix"> — OpenTTD Overhaul</span></h1>
         <span class="version-badge">JGRPP 0.74.0 · Web Beta</span>
       </header>
 
@@ -78,8 +78,10 @@
 
         <aside class="mp-right" aria-label="Selected server information">
           <section class="mp-player-bar" aria-label="Player name">
-            <label for="player-name-input">Player name:</label>
+            <label id="player-bar-label" for="player-name-input">Player name:</label>
             <span id="session-status-chip" class="session-chip" hidden></span>
+            <button type="button" id="btn-sign-out" class="ottd-btn ottd-btn-compact" hidden>Sign out</button>
+            <button type="button" id="btn-open-auth-gate" class="ottd-btn ottd-btn-compact" hidden>Sign in</button>
             <button type="button" id="btn-edit-name" class="ottd-btn ottd-btn-compact" hidden>Edit</button>
             <form id="session-form" class="session-form">
               <input id="player-name-input" name="display_name" type="text" minlength="2" maxlength="32" autocomplete="nickname" placeholder="Enter player name" aria-invalid="false">
@@ -120,6 +122,7 @@
               <button type="button" id="btn-join-selected" class="ottd-btn ottd-btn-green" disabled>Join game</button>
               <button type="button" id="btn-refresh-selected" class="ottd-btn" disabled>Refresh server</button>
             </div>
+            <button type="button" id="btn-download-room-save" class="ottd-btn" disabled title="Download the latest verified server savegame (.sav)">Download save (.sav)</button>
             <section id="detail-admin-panel" class="admin-panel" hidden>
               <h3>Server management</h3>
               <div class="admin-actions">
@@ -217,6 +220,23 @@
           <button type="button" id="btn-cancel-create-room" class="ottd-btn">Cancel</button>
           <button type="submit" id="btn-submit-create-room" class="ottd-btn ottd-btn-green">Start game</button>
         </footer>
+      </form>
+    </dialog>
+    <dialog id="lobby-auth-dialog" class="ottd-dialog ottd-window-brown auth-gate-dialog" aria-labelledby="lobby-auth-title" closedby="none">
+      <header class="dialog-header"><h1 id="lobby-auth-title">Account Sign In</h1></header>
+      <div class="auth-tabs" role="tablist" aria-label="Account access">
+        <button type="button" id="btn-lobby-tab-login" class="ottd-btn is-selected" role="tab" aria-selected="true">Sign In</button>
+        <button type="button" id="btn-lobby-tab-register" class="ottd-btn" role="tab" aria-selected="false">Register</button>
+      </div>
+      <form id="lobby-auth-form" novalidate>
+        <div class="auth-dialog-body">
+          <div class="field-group"><label for="lobby-auth-username">Username:</label><input id="lobby-auth-username" type="text" minlength="3" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false" required><span id="lobby-auth-username-hint" class="field-hint" hidden>3–24 characters: letters, digits, underscore (_), dot (.), or hyphen (-)</span></div>
+          <div class="field-group"><label for="lobby-auth-password">Password:</label><div class="auth-password-row"><input id="lobby-auth-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required><button type="button" id="btn-lobby-toggle-password" class="ottd-btn ottd-btn-compact" aria-pressed="false">Show</button></div></div>
+          <div id="lobby-auth-confirm-group" class="field-group" hidden><label for="lobby-auth-password-confirm">Confirm password:</label><input id="lobby-auth-password-confirm" type="password" minlength="8" maxlength="128" autocomplete="new-password"></div>
+          <div id="lobby-turnstile-wrap" hidden><div id="lobby-turnstile-widget"></div></div>
+          <div id="lobby-auth-error" class="form-error-banner" role="alert" hidden></div>
+        </div>
+        <footer class="dialog-footer"><span class="auth-cookie-note">Stays signed in for 30 days via secure HttpOnly cookie.</span><button type="submit" id="btn-lobby-auth-submit" class="ottd-btn ottd-btn-green">Sign In</button></footer>
       </form>
     </dialog>
   </body>

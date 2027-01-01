@@ -320,6 +320,12 @@ export function createUnifiedPlatformServer(options = {}) {
         cloudSaveOrphanGraceMs = 15 * 60 * 1000,
         trustProxy = false,
         metricsToken = null,
+        allowGuestSessions = false,
+        turnstileSiteKey = null,
+        turnstileSecret = null,
+        turnstileHostnames = [],
+        turnstileVerifyUrl = undefined,
+        cookieSecure = null,
     } = options;
 
     if ((tlsCert === null) !== (tlsKey === null)) throw new TypeError('Both tlsCert and tlsKey must be provided together.');
@@ -392,6 +398,12 @@ export function createUnifiedPlatformServer(options = {}) {
         allowedOrigins,
         allowServerAdminBootstrap,
         adminBootstrapSecret,
+        allowGuestSessions,
+        turnstileSiteKey,
+        turnstileSecret,
+        turnstileHostnames,
+        ...(turnstileVerifyUrl === undefined ? {} : { turnstileVerifyUrl }),
+        cookieSecure,
         isPresetAvailable: (preset) => {
             if (!preset?.newgrfs?.length) return true;
             if (typeof newgrfCacheDir !== 'string' || newgrfCacheDir.length === 0) return false;
@@ -698,6 +710,11 @@ function formatHelp() {
         '  --tls-key <file>',
         '  --allow-admin-bootstrap',
         '  --trust-proxy',
+        '  --allow-guest-sessions',
+        '  --turnstile-site-key <key>',
+        '  --turnstile-hostnames <comma-list>',
+        '  TURNSTILE_SECRET is read from the environment only.',
+        '  TURNSTILE_SITE_KEY, TURNSTILE_HOSTNAMES, and ALLOW_GUEST_SESSIONS also provide defaults.',
         '  --admin-bootstrap-secret <secret>',
         '  --metrics-token <secret>',
         '  OPENTTD_METRICS_TOKEN can provide the metrics bearer token.',
@@ -720,6 +737,7 @@ function parseCliArgs(argv) {
         ['--max-running-rooms', 'maxRunningRooms'], ['--max-total-rooms', 'maxTotalRooms'],
         ['--build-id', 'buildId'], ['--build-dir', 'buildDir'], ['--allowed-origins', 'allowedOrigins'],
         ['--tls-cert', 'tlsCertPath'], ['--tls-key', 'tlsKeyPath'], ['--admin-bootstrap-secret', 'adminBootstrapSecret'], ['--metrics-token', 'metricsToken'],
+        ['--turnstile-site-key', 'turnstileSiteKey'], ['--turnstile-hostnames', 'turnstileHostnames'],
     ]);
     for (let index = 0; index < argv.length; index++) {
         const arg = argv[index];
@@ -730,6 +748,10 @@ function parseCliArgs(argv) {
         }
         if (arg === '--trust-proxy') {
             values.trustProxy = true;
+            continue;
+        }
+        if (arg === '--allow-guest-sessions') {
+            values.allowGuestSessions = true;
             continue;
         }
         const equalAt = arg.indexOf('=');
@@ -751,6 +773,8 @@ async function runCli(argv) {
     const buildId = args.buildId ?? 'phase-d-clean';
     const buildsMap = args.buildDir ? { [buildId]: path.resolve(args.buildDir) } : {};
     const allowedOrigins = args.allowedOrigins ? args.allowedOrigins.split(',').map((item) => item.trim()).filter(Boolean) : [];
+    const envGuest = ['1', 'true'].includes(String(process.env.ALLOW_GUEST_SESSIONS || '').trim().toLowerCase());
+    const turnstileHostnames = (args.turnstileHostnames ?? process.env.TURNSTILE_HOSTNAMES ?? '').split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
     const tlsCert = args.tlsCertPath ? fs.readFileSync(args.tlsCertPath) : null;
     const tlsKey = args.tlsKeyPath ? fs.readFileSync(args.tlsKeyPath) : null;
     if ((tlsCert === null) !== (tlsKey === null)) throw new Error('Both --tls-cert and --tls-key must be provided together.');
@@ -768,6 +792,10 @@ async function runCli(argv) {
         defaultBuildId: buildId,
         buildsMap,
         allowedOrigins,
+        allowGuestSessions: args.allowGuestSessions ?? envGuest,
+        turnstileSiteKey: args.turnstileSiteKey ?? process.env.TURNSTILE_SITE_KEY ?? null,
+        turnstileSecret: process.env.TURNSTILE_SECRET ?? null,
+        turnstileHostnames,
     });
     const address = await platform.listen();
     process.stdout.write(`Room platform listening on ${address.address}:${address.port}\n`);

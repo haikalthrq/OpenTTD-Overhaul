@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import fs from 'node:fs';
 import { copyFile, chmod, chown, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -122,6 +123,25 @@ export function createRoomOrchestrator(options = {}) {
             runtimes.set(roomId, runtime);
         }
         return runtime;
+    }
+
+    function worldDirFor(room) {
+        return path.join(dataRoot, 'worlds', room.world_id);
+    }
+
+    function resolveSnapshotPath(room, snapshot) {
+        try {
+            const worldDir = worldDirFor(room);
+            const candidate = snapshotPathFor(worldDir, snapshot);
+            if (!candidate) return null;
+            const stat = fs.lstatSync(candidate);
+            if (stat.isSymbolicLink() || !stat.isFile()) return null;
+            const realWorldDir = fs.realpathSync(worldDir);
+            const realFile = fs.realpathSync(candidate);
+            const relative = path.relative(realWorldDir, realFile);
+            if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+            return { filePath: realFile, size: stat.size };
+        } catch { return null; }
     }
 
     function emitLog(level, message, details = undefined) {
@@ -334,10 +354,11 @@ export function createRoomOrchestrator(options = {}) {
         }
         for (const snapshot of [...newestByDay.values()].slice(0, snapshotRetentionDaily)) keep.add(snapshot.snapshot_id);
         for (const snapshot of snapshots) {
-            if (snapshot.trigger !== 'autosave') keep.add(snapshot.snapshot_id);
+            if (snapshot.trigger !== 'autosave' && snapshot.trigger !== 'download') keep.add(snapshot.snapshot_id);
         }
+        for (const snapshot of snapshots.filter((entry) => entry.trigger === 'download').slice(0, 3)) keep.add(snapshot.snapshot_id);
         const roomRuntime = runtimeFor(room.room_id);
-        for (const snapshot of autosaves) {
+        for (const snapshot of snapshots.filter((entry) => entry.trigger === 'autosave' || entry.trigger === 'download')) {
             if (keep.has(snapshot.snapshot_id)) continue;
             const absolute = snapshotPathFor(roomRuntime.worldDir ?? path.join(dataRoot, 'worlds', room.world_id), snapshot);
             if (!absolute) continue;
@@ -348,7 +369,7 @@ export function createRoomOrchestrator(options = {}) {
     }
 
     async function saveSnapshot(roomId, trigger = 'manual') {
-        if (!['autosave', 'pre_sleep', 'manual', 'pre_migration'].includes(trigger)) throw new TypeError('Unsupported snapshot trigger.');
+        if (!['autosave', 'pre_sleep', 'manual', 'pre_migration', 'download'].includes(trigger)) throw new TypeError('Unsupported snapshot trigger.');
         const previous = saveOps.get(roomId) ?? Promise.resolve();
         const current = previous.catch(() => {}).then(async () => {
             const room = store.getRoomInternal(roomId);
@@ -956,6 +977,7 @@ export function createRoomOrchestrator(options = {}) {
         markRoomActivity,
         reconcileOnStartup,
         saveSnapshot,
+        resolveSnapshotPath,
         resolveRegisteredTarget,
         getRuntimeState,
         shutdownAll,
