@@ -8,6 +8,7 @@
 /** @file main_gui.cpp Handling of the main viewport. */
 
 #include "stdafx.h"
+#include <chrono>
 #include "currency_type.h"
 #include "spritecache.h"
 #include "window_gui.h"
@@ -517,6 +518,16 @@ struct MainWindow : Window
 			this->SetDirty();
 		} else if (_settings_client.gui.scrollwheel_scrolling != ScrollWheelScrolling::Off) {
 			bool in = wheel < 0;
+#ifdef __EMSCRIPTEN__
+			static std::chrono::steady_clock::time_point last_zoom_time{};
+			static bool last_zoom_in = false;
+			const auto cooldown = std::chrono::milliseconds(90);
+			auto now = std::chrono::steady_clock::now();
+			if (last_zoom_in != in) last_zoom_time = {};
+			if (now - last_zoom_time < cooldown) return;
+			last_zoom_time = now;
+			last_zoom_in = in;
+#endif
 
 			/* When following, only change zoom - otherwise zoom to the cursor. */
 			if (this->viewport->follow_vehicle != VehicleID::Invalid()) {

@@ -13,6 +13,34 @@ import { decodeServerGameInfoPacket, queryGameInfo } from './game_query.mjs';
 import { allocateLoopbackPort, createRoomOrchestrator } from './orchestrator.mjs';
 
 const binaryPath = '/mnt/openttd-build/build-server/openttd';
+function resolveBasesetPath() {
+    const basesetName = 'baseset/opengfx-7.1.tar';
+    const configuredPath = process.env.OPENTTD_BASESET_PATH;
+    if (configuredPath && fs.existsSync(configuredPath)) return configuredPath;
+
+    const configuredDirectory = process.env.OPENTTD_STAGED_WEB_DIR;
+    if (configuredDirectory) {
+        const configuredBaseset = path.join(configuredDirectory, basesetName);
+        if (fs.existsSync(configuredBaseset)) return configuredBaseset;
+    }
+
+    const candidates = [];
+    for (const [root, prefix] of [
+        ['/mnt/openttd-build', 'staged-web-'],
+        ['/mnt/openttd-prod/builds', 'bundle-'],
+    ]) {
+        if (!fs.existsSync(root)) continue;
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+            if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+            const directory = path.join(root, entry.name);
+            const basesetPath = path.join(directory, basesetName);
+            if (fs.existsSync(basesetPath)) candidates.push({ basesetPath, mtimeMs: fs.statSync(directory).mtimeMs });
+        }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return candidates[0]?.basesetPath ?? '/mnt/openttd-build/staged-web-d3/baseset/opengfx-7.1.tar';
+}
+
 const expectedRevision = fs.existsSync(binaryPath)
     ? (/OpenTTD\s+(\S+)/.exec(execFileSync(binaryPath, ['-h'], { encoding: 'utf8' }))?.[1] ?? 'jgrpp-0.74.0-15-g842467569')
     : 'jgrpp-0.74.0-15-g842467569';
@@ -545,7 +573,7 @@ test('real dedicated binary supports query, verified sleep, wake, and crash reco
         store,
         dataRoot: path.join(root, 'data'),
         binaryPath: '/mnt/openttd-build/build-server/openttd',
-        basesetPath: '/mnt/openttd-build/staged-web-d3/baseset/opengfx-7.1.tar',
+        basesetPath: resolveBasesetPath(),
         expectedRevision,
         readyTimeoutMs: 30000,
         readyPollIntervalMs: 150,

@@ -13,6 +13,28 @@ import { createTicketTargetResolver, createUnifiedPlatformServer } from './serve
 import { decodeServerGameInfoPacket } from './game_query.mjs';
 
 const binaryPath = '/mnt/openttd-build/build-server/openttd';
+function resolveStagedWebDir() {
+    const hasRequiredFiles = (directory) => fs.existsSync(path.join(directory, 'openttd.wasm'))
+        && fs.existsSync(path.join(directory, 'baseset/opengfx-7.1.tar'));
+    const configured = process.env.OPENTTD_STAGED_WEB_DIR;
+    if (configured && hasRequiredFiles(configured)) return configured;
+
+    const candidates = [];
+    for (const [root, prefix] of [
+        ['/mnt/openttd-build', 'staged-web-'],
+        ['/mnt/openttd-prod/builds', 'bundle-'],
+    ]) {
+        if (!fs.existsSync(root)) continue;
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+            if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+            const directory = path.join(root, entry.name);
+            if (hasRequiredFiles(directory)) candidates.push({ directory, mtimeMs: fs.statSync(directory).mtimeMs });
+        }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return candidates[0]?.directory ?? '/mnt/openttd-build/staged-web-d3';
+}
+
 let expectedRevision = 'jgrpp-0.74.0-15-g842467569';
 if (fs.existsSync(binaryPath)) {
     try { expectedRevision = /OpenTTD\s+(\S+)/.exec(execFileSync(binaryPath, ['-h'], { encoding: 'utf8' }))?.[1] ?? expectedRevision; }
@@ -445,7 +467,7 @@ async function waitForRoomReady(baseUrl, roomId, token) {
 }
 
 test('unified platform forwards ticketed query and join WebSockets to the real dedicated server', { timeout: 180000 }, async (t) => {
-    const stagedWeb = '/mnt/openttd-build/staged-web-d3';
+    const stagedWeb = resolveStagedWebDir();
     assert.equal(fs.existsSync(binaryPath), true, `Missing dedicated binary: ${binaryPath}`);
     assert.equal(fs.existsSync(path.join(stagedWeb, 'openttd.wasm')), true, `Missing staged WASM: ${stagedWeb}`);
 

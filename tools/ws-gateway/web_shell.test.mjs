@@ -629,16 +629,16 @@ describe('os/emscripten/shell.html and CMakeLists.txt structure (Phase C1)', () 
     });
 
     test('boot graphics progress uses byte totals and ignores status only updates', () => {
-        const bootScript = SHELL_HTML_SOURCE.match(/var bootProgressLastPct = 0;[\s\S]*?\n      var Module =/)[0].replace(/\n      var Module =$/, '');
-        const elements = new Map(['boot-progress', 'title', 'boot-progress-detail'].map((id) => [id, { value: 0, textContent: '' }]));
+        const bootScript = SHELL_HTML_SOURCE.match(/var bootProgressLastPct = 0, bootProgressStage = 1[\s\S]*?\n      var Module =/)[0].replace(/\n      var Module =$/, '');
+        const elements = new Map(['boot-progress', 'title', 'message', 'boot-progress-detail'].map((id) => [id, { value: 0, textContent: '' }]));
         const target = {};
         vm.runInNewContext(bootScript, { window: target, document: { getElementById: (id) => elements.get(id) } });
         target.openttdBootProgress.update({ stage: 'graphics', loadedBytes: 2621440, totalBytes: 5242880 });
-        assert.equal(elements.get('boot-progress').value, 78.5);
-        assert.equal(elements.get('title').textContent, 'Loading graphics…');
+        assert.equal(elements.get('boot-progress').value, 70);
+        assert.match(elements.get('title').textContent, /^Step 2\/3 — Loading graphics/);
         assert.match(elements.get('boot-progress-detail').textContent, /OpenGFX 2\.5 \/ 5\.0 MB \(50%\)/);
         target.openttdBootProgress.update({ status: 'Running...' });
-        assert.equal(elements.get('title').textContent, 'Loading graphics…');
+        assert.match(elements.get('title').textContent, /^Step 2\/3 — Loading graphics/);
         assert.match(elements.get('boot-progress-detail').textContent, /OpenGFX/);
     });
 
@@ -1550,6 +1550,7 @@ describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
             loadFailed: false,
             buildId: 'c1-test',
         };
+        let savePersisted = false;
         const storageApi = {
             getStatus: () => ({ ...statusState }),
             requestPersistence: async () => {
@@ -1564,6 +1565,7 @@ describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
                     sizeBytes: 2048,
                     codec: 'zstd',
                     mtime: Date.UTC(2026, 11, 27, 10, 0, 0),
+                    persisted: savePersisted,
                 },
             ],
             exportSave: async (p) => {
@@ -1595,6 +1597,14 @@ describe('os/emscripten/web_shell.js controller behavior (Phase C1)', () => {
         // The hostile filename remains plain text.
         assert.equal(nameSpan.textContent, '<img src=x>.sav');
         assert.equal(nameSpan.children.length, 0);
+        assert.equal(row.children[0].children.some((el) => /In memory only/.test(el.textContent)), true);
+
+        env.get('saves-dialog').open = true;
+        savePersisted = true;
+        env.window.openttdWebShell.handleStatus({ state: 'saved' });
+        const refreshedRow = env.get('saves-list').children[0];
+        assert.equal(refreshedRow.children[0].children.some((el) => /In memory only/.test(el.textContent)), false);
+        assert.equal(refreshedRow.children[0].children[1].children.some((el) => /Saved locally/.test(el.textContent)), true);
 
         // Export .sav and .meta.json buttons work.
         const actions = row.children[1];

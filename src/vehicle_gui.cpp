@@ -18,6 +18,8 @@
 #include "newgrf_text.h"
 #include "newgrf_debug.h"
 #include "roadveh.h"
+#include "road_func.h"
+#include "road_map.h"
 #include "train.h"
 #include "train_cmd.h"
 #include "aircraft.h"
@@ -4289,6 +4291,19 @@ public:
 			} else { // no train/RV
 				append(STR_VEHICLE_STATUS_STOPPED);
 			}
+		} else if (v->type == VehicleType::Road && !v->vehstatus.Test(VehState::Stopped) &&
+				IsRoadDepotTile(v->tile) && !IsRoadDepotConnected(v->tile)) {
+			append(STR_VEHICLE_STATUS_TRAPPED_IN_DEPOT);
+		} else if (v->type == VehicleType::Road && !v->vehstatus.Test(VehState::Stopped) && IsNormalRoadTile(v->tile) && [&]() {
+				const RoadTramType rtt = GetRoadTramType(RoadVehicle::From(v)->roadtype);
+				const RoadBits bits = GetRoadBits(v->tile, rtt);
+				if (bits.None()) return true;
+				for (DiagDirection dir : { DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW }) {
+					if (bits.Any(DiagDirToRoadBits(dir)) && IsRoadEntranceConnected(v->tile, dir, rtt)) return false;
+				}
+				return true;
+			}()) {
+			append(STR_VEHICLE_STATUS_TRAPPED_DISCONNECTED);
 		} else if (v->IsInDepot() && v->IsWaitingForUnbunching()) {
 			append(STR_VEHICLE_STATUS_WAITING_UNBUNCHING);
 		} else if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::Stuck) && !v->current_order.IsType(OT_LOADING) && !mouse_over_start_stop) {

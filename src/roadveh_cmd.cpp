@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "roadveh.h"
+#include "road_func.h"
 #include "command_func.h"
 #include "error_func.h"
 #include "news_func.h"
@@ -2167,6 +2168,19 @@ static bool RoadVehController(RoadVehicle *v)
 	if (v->current_order.IsType(OT_WAITING)) return true;
 
 	if (v->IsInDepot()) {
+		if (IsRoadDepotTile(v->tile)) {
+			if (!IsRoadDepotConnected(v->tile)) {
+				const bool was_lost = v->vehicle_flags.Test(VehicleFlag::PathfinderLost);
+				v->cur_speed = 0;
+				v->HandlePathfindingResult(false);
+				if (!was_lost) SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
+				v->SetLastSpeed();
+				return true;
+			} else if (v->vehicle_flags.Test(VehicleFlag::PathfinderLost)) {
+				v->HandlePathfindingResult(true);
+				SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
+			}
+		}
 		/* Check if we should wait here for unbunching. */
 		if (v->IsWaitingForUnbunching()) return true;
 		if (RoadVehLeaveDepot(v, true)) return true;

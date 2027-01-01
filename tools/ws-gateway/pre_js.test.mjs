@@ -865,6 +865,58 @@ describe('os/emscripten/pre.js gateway routing and config validation', () => {
     });
 });
 
+describe('os/emscripten/pre.js self-healing storage', () => {
+    test('evicts and reopens cached IDBFS database handles after close and versionchange', async () => {
+        for (const eventName of ['onclose', 'onversionchange']) {
+            const env = loadPreJs();
+            const opened = [];
+            env.window.IDBFS.dbs = {};
+            env.window.IDBFS.getDB = function(name, callback) {
+                if (!this.dbs[name]) {
+                    const db = { closeCalls: 0, close() { this.closeCalls++; } };
+                    this.dbs[name] = db;
+                    opened.push(db);
+                }
+                callback(null, this.dbs[name]);
+            };
+            env.runPreRun();
+            const get = () => new Promise((resolve, reject) => env.window.IDBFS.getDB('save-db', (err, db) => err ? reject(err) : resolve(db)));
+            const first = await get();
+            first[eventName]({ type: eventName.slice(2) });
+            assert.equal(env.window.IDBFS.dbs['save-db'], undefined, eventName);
+            const second = await get();
+            assert.notEqual(second, first, eventName);
+            assert.equal(opened.length, 2, eventName);
+            if (eventName === 'onversionchange') assert.equal(first.closeCalls, 1);
+        }
+    });
+
+    test('classifies quota and connection errors without confusing their UI reason', () => {
+        const env = loadPreJs();
+        env.runPreRun();
+        assert.equal(env.window.openttdStorage.classifyError(Object.assign(new Error('closed'), { name: 'InvalidStateError' })).kind, 'connection');
+        assert.equal(env.window.openttdStorage.classifyError(Object.assign(new Error('full'), { name: 'QuotaExceededError' })).kind, 'quota');
+    });
+
+    test('retries a recoverable write failure after evicting cached IDBFS handles', async () => {
+        const env = loadPreJs();
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        env.window.OPENTTD_IDBFS_RETRY_DELAY_MS = 0;
+        const db = { closeCalls: 0, close() { this.closeCalls++; } };
+        env.window.IDBFS.dbs = { '/x': db };
+        const errors = [];
+        env.window.openttd_syncfs(err => errors.push(err));
+        env.syncfsCalls[1].finish(Object.assign(new Error('The database connection is closing'), { name: 'InvalidStateError' }));
+        await new Promise(resolve => setTimeout(resolve, 5));
+        assert.equal(db.closeCalls, 1);
+        assert.equal(env.window.IDBFS.dbs['/x'], undefined);
+        assert.equal(env.syncfsCalls.length, 3);
+        env.syncfsCalls[2].finish(null);
+        assert.deepEqual(errors, [null]);
+    });
+});
+
 describe('os/emscripten/pre.js FS.syncfs serialization and error protection', () => {
     test('never overwrites IndexedDB after initial FS.syncfs(true) failure', () => {
         const reported = [];
@@ -2186,6 +2238,34 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
         assert.ok(statuses.length >= 2);
     });
 
+    test('sets expected engine bytes from core_assets in build-manifest.json', async () => {
+        const env = loadPreJs({
+            memFs: createMockMemFs(),
+            cryptoImpl: webcrypto,
+            fetchImpl: async (url) => {
+                if (url === './build-manifest.json') {
+                    return makeFetchResponse(JSON.stringify({
+                        build_id: 'manifest-build-core-assets',
+                        core_assets: [{ path: 'openttd.data', size_bytes: 3151248, sha256: 'a'.repeat(64) }],
+                        baseset: {
+                            id: 'opengfx-7.1',
+                            path: 'baseset/opengfx-7.1.tar',
+                            size_bytes: 1,
+                            sha256: 'b'.repeat(64),
+                        },
+                    }), { contentType: 'application/json' });
+                }
+                return makeFetchResponse('nope', { status: 404 });
+            },
+        });
+
+        env.runPreRun();
+        env.syncfsCalls[0].finish(null);
+        await waitForRunDep(env, 'baseset-hydrate', 0);
+
+        assert.equal(env.window.openttdBootExpectedBytes, 3151248);
+    });
+
     test('reports OpenGFX boot progress while streaming and after arrayBuffer fallback', async () => {
         const tarBytes = new TextEncoder().encode('valid-opengfx-tar-payload');
         const tarSha = createHash('sha256').update(tarBytes).digest('hex');
@@ -2220,10 +2300,11 @@ describe('os/emscripten/pre.js offline OpenGFX hydration and hasLocalBaseset (Ph
             env.runPreRun();
             env.syncfsCalls[0].finish(null);
             await waitForRunDep(env, 'baseset-hydrate', 0);
-            assert.ok(progress.length >= 1);
-            assert.ok(progress.every((update) => update.stage === 'graphics'));
-            if (streaming) assert.ok(progress.some((update) => update.loadedBytes === 8));
-            else assert.deepEqual(progress.at(-1), { stage: 'graphics', loadedBytes: tarBytes.byteLength, totalBytes: tarBytes.byteLength });
+            const graphicsProgress = progress.filter((update) => update.stage === 'graphics');
+            assert.ok(graphicsProgress.length >= 1);
+            assert.equal(progress.at(-1).stage, 'starting');
+            if (streaming) assert.ok(graphicsProgress.some((update) => update.loadedBytes === 8));
+            else assert.deepEqual(graphicsProgress.at(-1), { stage: 'graphics', loadedBytes: tarBytes.byteLength, totalBytes: tarBytes.byteLength });
         }
     });
 

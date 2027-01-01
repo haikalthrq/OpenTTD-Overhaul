@@ -22,6 +22,7 @@
 #include "strings_func.h"
 #include "sound_func.h"
 #include "vehicle_func.h"
+#include "road_func.h"
 #include "company_func.h"
 #include "tilehighlight_func.h"
 #include "window_gui.h"
@@ -63,6 +64,11 @@ static constexpr std::initializer_list<NWidgetPart> _nested_train_depot_widgets 
 		NWidget(WWT_SHADEBOX, Colours::Grey),
 		NWidget(WWT_DEFSIZEBOX, Colours::Grey),
 		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+	NWidget(NWID_SELECTION, Colours::Invalid, WID_D_SHOW_ROAD_WARNING),
+		NWidget(WWT_PANEL, Colours::Grey, WID_D_ROAD_WARNING),
+			NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_DEPOT_WARNING_NOT_CONNECTED), SetPadding(WidgetDimensions::unscaled.framerect), SetFill(1, 0), SetResize(1, 0),
+		EndContainer(),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL),
 		NWidget(NWID_VERTICAL),
@@ -293,6 +299,26 @@ struct DepotWindow : Window {
 	VehicleCellSize cell_size{}; ///< Vehicle sprite cell size.
 	bool last_overlay_state = false;
 
+	void UpdateRoadDepotWarning(bool reinit, TileIndex tile_override = INVALID_TILE)
+	{
+		const TileIndex tile = (tile_override != INVALID_TILE) ? tile_override : TileIndex(this->window_number);
+		const bool show_warning = (this->type == VehicleType::Road && IsValidTile(tile) && IsRoadDepotTile(tile) && !IsRoadDepotConnected(tile));
+		NWidgetStacked *sel = this->GetWidget<NWidgetStacked>(WID_D_SHOW_ROAD_WARNING);
+		const int target_plane = show_warning ? 0 : SZSP_NONE;
+		if (sel != nullptr && sel->shown_plane != target_plane) {
+			int delta_y = 0;
+			if (reinit) {
+				const NWidgetBase *panel = this->GetWidget<NWidgetBase>(WID_D_ROAD_WARNING);
+				delta_y = (panel != nullptr && panel->smallest_y > 0)
+					? static_cast<int>(panel->smallest_y)
+					: (GetCharacterHeight(FontSize::Normal) + WidgetDimensions::scaled.framerect.Vertical());
+				if (!show_warning) delta_y = -delta_y;
+			}
+			sel->SetDisplayedPlane(target_plane);
+			if (reinit) this->ReInit(0, delta_y);
+		}
+	}
+
 	DepotWindow(WindowDesc &desc, TileIndex tile, VehicleType type) : Window(desc)
 	{
 		assert(IsCompanyBuildableVehicleType(type)); // ensure that we make the call with a valid type
@@ -309,6 +335,7 @@ struct DepotWindow : Window {
 		this->GetWidget<NWidgetStacked>(WID_D_SHOW_H_SCROLL)->SetDisplayedPlane(type == VehicleType::Train ? 0 : SZSP_HORIZONTAL);
 		this->GetWidget<NWidgetStacked>(WID_D_SHOW_SELL_CHAIN)->SetDisplayedPlane(type == VehicleType::Train ? 0 : SZSP_NONE);
 		this->SetupWidgetData(type);
+		this->UpdateRoadDepotWarning(false, tile);
 		this->FinishInitNested(tile.base());
 
 		this->owner = GetTileOwner(tile);
@@ -473,7 +500,9 @@ struct DepotWindow : Window {
 
 	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
 	{
-		if (widget == WID_D_CAPTION) return GetString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex());
+		if (widget == WID_D_CAPTION) {
+			return GetString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex());
+		}
 
 		return this->Window::GetWidgetString(widget, stringid);
 	}
@@ -752,6 +781,12 @@ struct DepotWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		this->generate_list = true;
+		this->UpdateRoadDepotWarning(true);
+	}
+
+	void OnHundredthTick() override
+	{
+		this->UpdateRoadDepotWarning(true);
 	}
 
 	void RefreshVehicleList()

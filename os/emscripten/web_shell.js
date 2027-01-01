@@ -1046,6 +1046,18 @@
         var prevReleased = lastAnnouncedRelease;
         var status = mergeStatus(next);
         renderStatus(status);
+        var savesDialog = getEl('saves-dialog');
+        if (savesDialog && savesDialog.open && (status.state === 'saved' || status.state === 'error')) {
+            renderSavesList();
+        }
+        if (status.state === 'saved') {
+            var syncError = getEl('syncfs-error');
+            if (syncError && syncError.dataset && syncError.dataset.phase !== 'load') {
+                syncError.textContent = '';
+                syncError.style.display = 'none';
+                delete syncError.dataset.phase;
+            }
+        }
         if (status.state === 'saved' && cloudState.syncState === 'synced') {
             setCloudSyncState('dirty');
         }
@@ -1200,7 +1212,17 @@
                     'save-row-meta',
                     formatBytes(entry.sizeBytes) + ' \u00b7 ' + formatTimestamp(entry.mtime)
                 );
-                main.appendChild(metaRow);
+                if (entry.persisted === false) {
+                    var persistenceWarning = makeEl('div', 'badge save-persistence-warning', 'In memory only — not saved to browser storage!');
+                    persistenceWarning.setAttribute('role', 'status');
+                    main.appendChild(metaRow);
+                    main.appendChild(persistenceWarning);
+                } else if (entry.persisted === true) {
+                    metaRow.appendChild(makeEl('span', 'save-persistence-ok', ' · Saved locally'));
+                    main.appendChild(metaRow);
+                } else {
+                    main.appendChild(metaRow);
+                }
 
                 var actions = makeEl('div', 'save-row-actions');
                 var exportSavBtn = makeEl('button', 'btn-secondary btn-small', 'Export .sav');

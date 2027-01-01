@@ -453,6 +453,51 @@ Module.preRun.push(function() {
 
     /* Because of the "-c" above, all user-data is stored in /user_data. */
     FS.mkdir(personal_dir);
+    function installSelfHealingIdbfs(idbfs) {
+        if (!idbfs || typeof idbfs.getDB !== 'function' || idbfs.__openttdSelfHealing) return;
+        idbfs.__openttdSelfHealing = true;
+        var origGetDB = idbfs.getDB;
+        idbfs.getDB = function(name, callback) {
+            return origGetDB.call(idbfs, name, function(err, db) {
+                if (!err && db && !db.__openttdCloseHooked) {
+                    db.__openttdCloseHooked = true;
+                    var evict = function() {
+                        if (idbfs.dbs && idbfs.dbs[name] === db) delete idbfs.dbs[name];
+                    };
+                    try {
+                        var prevClose = db.onclose;
+                        db.onclose = function(ev) { evict(); if (typeof prevClose === 'function') prevClose.call(db, ev); };
+                        var prevVersion = db.onversionchange;
+                        db.onversionchange = function(ev) { evict(); try { db.close(); } catch (_closeErr) {} if (typeof prevVersion === 'function') prevVersion.call(db, ev); };
+                    } catch (_hookErr) {}
+                }
+                return callback(err, db);
+            });
+        };
+    }
+    function resetIdbfsHandles() {
+        if (typeof IDBFS === 'undefined' || !IDBFS || !IDBFS.dbs) return;
+        Object.keys(IDBFS.dbs).forEach(function(name) {
+            var db = IDBFS.dbs[name];
+            try { if (db && typeof db.close === 'function') db.close(); } catch (_closeErr) {}
+            try { delete IDBFS.dbs[name]; } catch (_deleteErr) {}
+        });
+    }
+    function errorName(err) { return err && typeof err.name === 'string' ? err.name : ''; }
+    function isRecoverableIdbError(err) {
+        var name = errorName(err), message = safeErrorMessage(err);
+        if (name === 'QuotaExceededError' || name === 'SecurityError') return false;
+        return name === 'InvalidStateError' || name === 'AbortError' || name === 'UnknownError' ||
+            /database connection is closing|connection is closed|transaction.*aborted|backing store|internal error/i.test(message + ' ' + String(err));
+    }
+    function classifyStorageError(err) {
+        var name = errorName(err), message = safeErrorMessage(err);
+        if (name === 'QuotaExceededError' || /quota|disk.*full|storage.*full/i.test(message)) return { kind: 'quota', message: 'Browser storage quota is full; export saves or free browser storage.' };
+        if (isRecoverableIdbError(err)) return { kind: 'connection', message: 'Browser storage connection was closed unexpectedly; export your save and reload if saving keeps failing.' };
+        if (name === 'SecurityError' || /permission|denied|not allowed|private/i.test(message)) return { kind: 'permission', message: 'Browser blocked local storage access (private mode or site data permissions); export your save.' };
+        return { kind: 'other', message: 'Failed to persist save to browser storage: ' + message.replace(/[\r\n]+/g, ' ').slice(0, 240) + ' Export your save as a backup.' };
+    }
+    installSelfHealingIdbfs(IDBFS);
     FS.mount(IDBFS, {}, personal_dir);
 
     var LOCK_NAME = 'openttd-overhaul-save-writer';
@@ -523,6 +568,19 @@ Module.preRun.push(function() {
     var storagePersisted = null;
     var storageUsageBytes = null;
     var storageQuotaBytes = null;
+    var lastErrorKind = null;
+    var lastErrorMessage = null;
+    var persistedSaveFingerprints = Object.create(null);
+
+    function captureCurrentSaveFingerprints() {
+        var result = {};
+        [SAVE_DIR, AUTOSAVE_DIR].forEach(function(dirPath) {
+            var items = [];
+            scanSaveFolder(dirPath, '', items);
+            items.forEach(function(item) { result[item.path] = item.sizeBytes + ':' + item.mtime; });
+        });
+        return result;
+    }
 
     function getBuildId() {
         if (typeof window !== 'undefined' && window && typeof window.OPENTTD_BUILD_ID === 'string' && window.OPENTTD_BUILD_ID.trim() !== '') {
@@ -544,6 +602,8 @@ Module.preRun.push(function() {
             loadFailed: Boolean(window.openttd_fs_load_failed),
             lockOwnerReleased: lockOwnerReleased,
             lockReason: window.openttd_fs_tab_locked ? lockReason : null,
+            lastErrorKind: lastErrorKind,
+            lastErrorMessage: lastErrorMessage,
         };
     }
 
@@ -606,6 +666,9 @@ Module.preRun.push(function() {
     }
 
     function reportSyncFsError(err, phase) {
+        var classified = classifyStorageError(err);
+        lastErrorKind = classified.kind;
+        lastErrorMessage = classified.message;
         if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
             console.error('[openttd-fs] FS.syncfs ' + phase + ' failed:', err);
         }
@@ -753,12 +816,23 @@ Module.preRun.push(function() {
         syncfsWriteInFlight = true;
         /* IDBFS enumerates the local tree when the flush starts, so only that state is confirmed. */
         var basesetInThisFlush = getIdbfsBasesetFingerprint();
+        var savesInThisFlush = captureCurrentSaveFingerprints();
         emitStatus('saving', 'save', null);
         var finished = false;
-        function onWriteDone(err) {
+        function onWriteDone(err, attempt) {
+            attempt = attempt || 0;
+            if (err && isRecoverableIdbError(err) && attempt < 2) {
+                resetIdbfsHandles();
+                var delay = window.OPENTTD_IDBFS_RETRY_DELAY_MS === 0 ? 0 : 150 * (attempt + 1);
+                setTimeout(function() { try { FS.syncfs(false, function(nextErr) { onWriteDone(nextErr, attempt + 1); }); } catch (retryErr) { onWriteDone(retryErr, attempt + 1); } }, delay);
+                return;
+            }
             if (finished) return;
             finished = true;
             if (err) {
+                var errorInfo = classifyStorageError(err);
+                lastErrorKind = errorInfo.kind;
+                lastErrorMessage = errorInfo.message;
                 if (!window.openttd_fs_load_failed && !window.openttd_fs_tab_locked && !lockReleasing) {
                     emitStatus('error', 'save', err);
                 } else {
@@ -766,6 +840,9 @@ Module.preRun.push(function() {
                 }
                 reportSyncFsError(err, 'save');
             } else {
+                lastErrorKind = null;
+                lastErrorMessage = null;
+                persistedSaveFingerprints = savesInThisFlush;
                 confirmedPersistentBasesetFingerprint = basesetInThisFlush;
                 lastSavedAt = new Date().toISOString();
                 if (!window.openttd_fs_load_failed && !window.openttd_fs_tab_locked && !lockReleasing) {
@@ -823,11 +900,7 @@ Module.preRun.push(function() {
             }
         }
 
-        try {
-            FS.syncfs(false, onWriteDone);
-        } catch (syncErr) {
-            onWriteDone(syncErr);
-        }
+        try { FS.syncfs(false, function(err) { onWriteDone(err, 0); }); } catch (syncErr) { onWriteDone(syncErr, 0); }
     }
 
     function maybeFlushAfterReady() {
@@ -1446,6 +1519,7 @@ Module.preRun.push(function() {
     function finishBasesetHydration() {
         if (basesetDepRemoved) return;
         basesetDepRemoved = true;
+        reportBootProgress('starting', 1, 1);
         if (typeof Module.removeRunDependency === 'function') {
             Module.removeRunDependency('baseset-hydrate');
         }
@@ -1522,6 +1596,22 @@ Module.preRun.push(function() {
                     manifestBaseset = manifest.baseset;
                 }
             }
+            var expectedEngineBytes = 0;
+            if (manifest && Array.isArray(manifest.core_assets)) {
+                for (var caIdx = 0; caIdx < manifest.core_assets.length; caIdx++) {
+                    var caEntry = manifest.core_assets[caIdx];
+                    if (caEntry && caEntry.path === 'openttd.data' && Number(caEntry.size_bytes) > 0) {
+                        expectedEngineBytes = Number(caEntry.size_bytes);
+                        break;
+                    }
+                }
+            }
+            if (!(expectedEngineBytes > 0) && manifest && manifest.assets && manifest.assets['openttd.data']) {
+                expectedEngineBytes = Number(manifest.assets['openttd.data'].bytes || manifest.assets['openttd.data'].size_bytes || 0);
+            }
+            if (expectedEngineBytes > 0 && typeof window !== 'undefined' && window) {
+                window.openttdBootExpectedBytes = expectedEngineBytes;
+            }
 
             if (hasMemfsBaseset()) {
                 return null;
@@ -1574,7 +1664,8 @@ Module.preRun.push(function() {
                             if (chunk && chunk.byteLength) {
                                 chunks.push(chunk);
                                 loaded += chunk.byteLength;
-                                reportBootProgress('graphics', loaded, Math.max(loaded, expectedSize || PINNED_OPENGFX_SIZE));
+                                var graphicsTotal = Math.max(1, expectedSize || PINNED_OPENGFX_SIZE);
+                                reportBootProgress('graphics', Math.min(loaded, graphicsTotal), graphicsTotal);
                             }
                             return readNextChunk();
                         });
@@ -1585,8 +1676,8 @@ Module.preRun.push(function() {
             }).then(function(buf) {
                 if (timedOut || !buf) return null;
                 var bytes = new Uint8Array(buf);
-                if (!streamedBaseset) reportBootProgress('graphics', bytes.byteLength, bytes.byteLength);
-                else reportBootProgress('graphics', bytes.byteLength, Math.max(bytes.byteLength, expectedSize || PINNED_OPENGFX_SIZE));
+                var graphicsTotal = Math.max(1, expectedSize || bytes.byteLength || PINNED_OPENGFX_SIZE);
+                reportBootProgress('graphics', Math.min(bytes.byteLength, graphicsTotal), graphicsTotal);
                 if (bytes.byteLength === 0) return null;
                 if (bytes.byteLength !== expectedSize) {
                     errorBaseset('Baseset size mismatch (expected ' + expectedSize + ', got ' + bytes.byteLength + '); refusing to write.');
@@ -1652,6 +1743,7 @@ Module.preRun.push(function() {
         initialDone = true;
         syncfsInitialInFlight = false;
         confirmedPersistentBasesetFingerprint = err ? null : getIdbfsBasesetFingerprint();
+        if (!err) { persistedSaveFingerprints = captureCurrentSaveFingerprints(); lastErrorKind = null; lastErrorMessage = null; }
         if (err) {
             window.openttd_fs_load_failed = true;
             syncfsLoadError = err;
@@ -1671,11 +1763,24 @@ Module.preRun.push(function() {
     function startInitialSync() {
         if (initialSyncStarted) return;
         initialSyncStarted = true;
-        try {
-            FS.syncfs(true, onInitialSyncDone);
-        } catch (initErr) {
-            onInitialSyncDone(initErr);
+        function attempt(attemptNo) {
+            try {
+                FS.syncfs(true, function(err) {
+                    if (err && isRecoverableIdbError(err) && attemptNo < 2) {
+                        resetIdbfsHandles();
+                        var delay = window.OPENTTD_IDBFS_RETRY_DELAY_MS === 0 ? 0 : 150 * (attemptNo + 1);
+                        setTimeout(function() { attempt(attemptNo + 1); }, delay);
+                    } else onInitialSyncDone(err);
+                });
+            } catch (initErr) {
+                if (isRecoverableIdbError(initErr) && attemptNo < 2) {
+                    resetIdbfsHandles();
+                    var delay = window.OPENTTD_IDBFS_RETRY_DELAY_MS === 0 ? 0 : 150 * (attemptNo + 1);
+                    setTimeout(function() { attempt(attemptNo + 1); }, delay);
+                } else onInitialSyncDone(initErr);
+            }
         }
+        attempt(0);
     }
 
     window.openttd_syncfs = function(callback) {
@@ -2296,6 +2401,8 @@ Module.preRun.push(function() {
             snap.buildId = getBuildId();
             return snap;
         },
+        classifyError: classifyStorageError,
+        resetIdbfsHandles: resetIdbfsHandles,
 
         hasPersistentBaseset: function() {
             var current = getIdbfsBasesetFingerprint();
@@ -2337,6 +2444,7 @@ Module.preRun.push(function() {
                 if (b.mtime !== a.mtime) return b.mtime - a.mtime;
                 return a.path < b.path ? -1 : (a.path > b.path ? 1 : 0);
             });
+            saves.forEach(function(item) { item.persisted = persistedSaveFingerprints[item.path] === (item.sizeBytes + ':' + item.mtime); });
             return saves;
         },
 

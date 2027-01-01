@@ -691,7 +691,8 @@ struct TooltipsWindow : public Window
 		 * Clamp value to below main toolbar and above statusbar. If tooltip would
 		 * go below window, flip it so it is shown above the cursor */
 		pt.y = SoftClamp(_cursor.pos.y + _cursor.total_size.y + _cursor.total_offs.y + 5, scr_top, scr_bot);
-		if (pt.y + sm_height > scr_bot) pt.y = std::min(_cursor.pos.y + _cursor.total_offs.y - 5, scr_bot) - sm_height;
+		if (pt.y + sm_height > scr_bot) pt.y = std::min(_cursor.pos.y + _cursor.total_offs.y - 12, scr_bot) - sm_height;
+		pt.y = std::max(pt.y, scr_top);
 		pt.x = sm_width >= _screen.width ? 0 : SoftClamp(_cursor.pos.x - (sm_width >> 1), 0, _screen.width - sm_width);
 
 		return pt;
@@ -720,6 +721,10 @@ struct TooltipsWindow : public Window
 
 	void OnMouseLoop() override
 	{
+		if (_left_button_clicked && this->close_cond == TooltipCloseCondition::Hover) {
+			this->Close();
+			return;
+		}
 		/* Always close tooltips when the cursor is not in our window. */
 		if (!_cursor.in_window || this->delete_next_mouse_loop) {
 			this->Close();

@@ -14,6 +14,9 @@
 #include "road.h"
 #include "transparency.h"
 
+bool IsRoadEntranceConnected(TileIndex tile, DiagDirection exit_dir, RoadTramType rtt);
+bool IsRoadDepotConnected(TileIndex depot_tile);
+
 /**
  * Whether the given roadtype is valid.
  * @param r the roadtype to check for validness

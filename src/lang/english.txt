@@ -4582,6 +4582,8 @@ STR_VEHICLE_STATUS_TRAIN_STOPPING_VEL                           :{RED}{VELOCITY}
 STR_VEHICLE_STATUS_TRAIN_NO_POWER                               :{RED}No power
 STR_VEHICLE_STATUS_TRAIN_STUCK                                  :{ORANGE}Waiting for free path
 STR_VEHICLE_STATUS_AIRCRAFT_TOO_FAR                             :{ORANGE}Too far to next destination
+STR_VEHICLE_STATUS_TRAPPED_IN_DEPOT                             :{RED}Trapped — depot is not connected to road
+STR_VEHICLE_STATUS_TRAPPED_DISCONNECTED                         :{RED}Trapped — road is disconnected
 
 STR_VEHICLE_STATUS_HEADING_FOR_STATION_VEL                      :{LTBLUE}{1:VELOCITY} - Heading for {0:STATION}
 STR_VEHICLE_STATUS_NO_ORDERS_VEL                                :{LTBLUE}{VELOCITY} - No orders
@@ -4594,6 +4596,10 @@ STR_VEHICLE_STATUS_CANNOT_REACH_STATION_VEL                     :{LTBLUE}{1:VELO
 STR_VEHICLE_STATUS_CANNOT_REACH_WAYPOINT_VEL                    :{LTBLUE}{1:VELOCITY} - Cannot reach {0:WAYPOINT}
 STR_VEHICLE_STATUS_CANNOT_REACH_DEPOT_VEL                       :{ORANGE}{1:VELOCITY} - Cannot reach {0:DEPOT}
 STR_VEHICLE_STATUS_CANNOT_REACH_DEPOT_SERVICE_VEL               :{LTBLUE}{1:VELOCITY} - Cannot reach {0:DEPOT}
+
+STR_WARNING_ROAD_DEPOT_NOT_CONNECTED                            :{WHITE}Warning: Depot entrance is not connected to a road yet.
+STR_WARNING_ROAD_STOP_NOT_CONNECTED                             :{WHITE}Warning: Station entrance is not connected to a road yet.
+STR_DEPOT_WARNING_NOT_CONNECTED                                 :{RED}Entrance not connected to road!
 
 # Vehicle stopped/started animations
 STR_VEHICLE_COMMAND_STOPPED                                     :{RED}Stopped

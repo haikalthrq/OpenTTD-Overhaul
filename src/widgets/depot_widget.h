@@ -13,6 +13,8 @@
 /** Widgets of the #DepotWindow class. */
 enum DepotWidgets : WidgetID {
 	WID_D_CAPTION,         ///< Caption of window.
+	WID_D_SHOW_ROAD_WARNING, ///< Show disconnected road depot warning.
+	WID_D_ROAD_WARNING,    ///< Disconnected road depot warning.
 	WID_D_SELL,            ///< Sell button.
 	WID_D_SHOW_SELL_CHAIN, ///< Show sell chain panel.
 	WID_D_SELL_CHAIN,      ///< Sell chain button.

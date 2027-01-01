@@ -56,6 +56,32 @@
 
 #include "safeguards.h"
 
+/** Check whether a structure entrance has a reciprocal compatible road connection. */
+bool IsRoadEntranceConnected(TileIndex tile, DiagDirection exit_dir, RoadTramType rtt)
+{
+	const TileIndexDiffC offset = TileIndexDiffCByDiagDir(exit_dir);
+	const TileIndex neighbor = TileAddWrap(tile, offset.x, offset.y);
+	if (!IsValidTile(neighbor)) return false;
+
+	const RoadBits needed = DiagDirToRoadBits(ReverseDiagDir(exit_dir));
+	if (!GetAnyRoadBits(neighbor, rtt, false).Any(needed)) return false;
+
+	const RoadType src_rt = GetRoadType(tile, rtt);
+	const RoadType dst_rt = GetRoadType(neighbor, rtt);
+	if (src_rt != INVALID_ROADTYPE && dst_rt != INVALID_ROADTYPE) {
+		if (!HasPowerOnRoad(src_rt, dst_rt) && !HasPowerOnRoad(dst_rt, src_rt)) return false;
+	}
+	return true;
+}
+
+/** Check whether a road depot entrance has a compatible road connection. */
+bool IsRoadDepotConnected(TileIndex depot_tile)
+{
+	if (!IsRoadDepotTile(depot_tile)) return false;
+	const RoadTramType rtt = GetRoadTypeRoad(depot_tile) != INVALID_ROADTYPE ? RoadTramType::Road : RoadTramType::Tram;
+	return IsRoadEntranceConnected(depot_tile, GetRoadDepotDirection(depot_tile), rtt);
+}
+
 /** Helper type for lists/vectors of road vehicles */
 typedef std::vector<RoadVehicle *> RoadVehicleList;
 

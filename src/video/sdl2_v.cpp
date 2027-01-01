@@ -748,10 +748,48 @@ bool VideoDriver_SDL_Base::PollEvent()
 		}
 
 		case SDL_MOUSEWHEEL: {
+			bool handle_zoom_wheel = true;
+#ifdef __EMSCRIPTEN__
+			static float wheel_accum = 0.0f;
+			static Uint32 last_wheel_ms = 0;
+			static int last_wheel_dir = 0;
+			Uint32 now_ms = SDL_GetTicks();
+			float delta = ev.wheel.preciseY;
+			if (delta == 0.0f) delta = static_cast<float>(ev.wheel.y);
+			if (delta != 0.0f) {
+				int dir = (delta > 0.0f) ? 1 : -1;
+				bool new_gesture = (last_wheel_ms == 0) || (now_ms - last_wheel_ms > 200) || (dir != last_wheel_dir);
+				last_wheel_ms = now_ms;
+				last_wheel_dir = dir;
+				if (new_gesture) {
+					/* Always emit 1 step immediately on a fresh gesture/notch so low-delta devices and low multipliers never drop input. */
+					wheel_accum = 0.0f;
+					if (dir > 0) {
+						_cursor.wheel--;
+					} else {
+						_cursor.wheel++;
+					}
+				} else {
+					float scale = Clamp(_settings_client.gui.scrollwheel_multiplier / 5.0f, 0.25f, 3.0f);
+					float step_delta = Clamp(delta * scale, -1.0f, 1.0f);
+					wheel_accum += step_delta;
+					if (wheel_accum >= 1.0f) {
+						_cursor.wheel--;
+						wheel_accum = Clamp(wheel_accum - 1.0f, -0.5f, 0.5f);
+					} else if (wheel_accum <= -1.0f) {
+						_cursor.wheel++;
+						wheel_accum = Clamp(wheel_accum + 1.0f, -0.5f, 0.5f);
+					}
+				}
+			}
+			handle_zoom_wheel = false;
+#endif
+			if (handle_zoom_wheel) {
 			if (ev.wheel.y > 0) {
 				_cursor.wheel--;
 			} else if (ev.wheel.y < 0) {
 				_cursor.wheel++;
+			}
 			}
 
 			/* Handle 2D scrolling. */

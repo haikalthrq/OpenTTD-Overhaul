@@ -15,7 +15,9 @@
 #include "terraform_gui.h"
 #include "viewport_func.h"
 #include "command_func.h"
+#include "error.h"
 #include "road_cmd.h"
+#include "road_func.h"
 #include "station_func.h"
 #include "window_func.h"
 #include "vehicle_func.h"
@@ -190,6 +192,13 @@ void CcRoadDepot(const CommandCost &result, TileIndex tile, RoadType rt, DiagDir
 	if (_settings_client.sound.confirm) SndPlayTileFx(SND_1F_CONSTRUCTION_OTHER, tile);
 	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 	ConnectRoadToStructure(tile, dir);
+	const RoadTramType rtt = GetRoadTramType(rt);
+	const TileIndexDiffC offset = TileIndexDiffCByDiagDir(dir);
+	const TileIndex neighbor = TileAddWrap(tile, offset.x, offset.y);
+	const bool auto_connect = IsValidTile(neighbor) && IsNormalRoadTile(neighbor) && GetRoadBits(neighbor, rtt).Any();
+	if (!IsRoadEntranceConnected(tile, dir, rtt) && !auto_connect) {
+		ShowErrorMessage(GetEncodedString(STR_WARNING_ROAD_DEPOT_NOT_CONNECTED), {}, WarningLevel::Info, TileX(tile) * TILE_SIZE, TileY(tile) * TILE_SIZE);
+	}
 }
 
 /**
@@ -218,14 +227,38 @@ void CcRoadStop(const CommandCost &result, TileIndex tile, uint8_t width, uint8_
 		if (roadstopspec != nullptr && roadstopspec->flags.Test(RoadStopSpecFlag::NoAutoRoadConnection)) connect_to_road = false;
 	}
 
-	if (connect_to_road) {
-		TileArea roadstop_area(tile, width, length);
-		for (TileIndex cur_tile : roadstop_area) {
+	TileArea roadstop_area(tile, width, length);
+	bool connected = false;
+	const RoadTramType rtt = GetRoadTramType(rt);
+	for (TileIndex cur_tile : roadstop_area) {
+		if (connect_to_road) {
 			ConnectRoadToStructure(cur_tile, dir);
-			/* For a drive-through road stop build connecting road for other entrance. */
-			if (is_drive_through) ConnectRoadToStructure(cur_tile, ReverseDiagDir(dir));
+		}
+		if (!is_drive_through) {
+			const TileIndexDiffC offset = TileIndexDiffCByDiagDir(dir);
+			const TileIndex neighbor = TileAddWrap(cur_tile, offset.x, offset.y);
+			connected |= IsRoadEntranceConnected(cur_tile, dir, rtt) || (connect_to_road && IsValidTile(neighbor) && IsNormalRoadTile(neighbor) && GetRoadBits(neighbor, rtt).Any());
+		}
+		/* For a drive-through road stop build/check the other entrance. */
+		if (is_drive_through) {
+			const DiagDirection opposite = ReverseDiagDir(dir);
+			if (connect_to_road) ConnectRoadToStructure(cur_tile, opposite);
 		}
 	}
+	if (is_drive_through) {
+		/* Skip adjacent tiles belonging to this same drive-through stop when checking both ends. */
+		for (DiagDirection stop_dir : {dir, ReverseDiagDir(dir)}) {
+			TileIndex end_tile = tile;
+			for (uint i = 0; i < 64; i++) {
+				const TileIndexDiffC offset = TileIndexDiffCByDiagDir(stop_dir);
+				const TileIndex next = TileAddWrap(end_tile, offset.x, offset.y);
+				if (!IsValidTile(next) || !IsDriveThroughStopTile(next) || GetRoadType(next, rtt) == INVALID_ROADTYPE) break;
+				end_tile = next;
+			}
+			connected |= IsRoadEntranceConnected(end_tile, stop_dir, rtt);
+		}
+	}
+	if (!connected) ShowErrorMessage(GetEncodedString(STR_WARNING_ROAD_STOP_NOT_CONNECTED), {}, WarningLevel::Info, TileX(tile) * TILE_SIZE, TileY(tile) * TILE_SIZE);
 }
 
 /**

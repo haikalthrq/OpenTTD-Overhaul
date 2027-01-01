@@ -1689,7 +1689,12 @@ void Window::FindWindowPlacementAndResize(int def_width, int def_height, bool al
 	if (nx + this->width > _screen.width) nx -= (nx + this->width - _screen.width);
 
 	const Window *wt = FindWindowById(WindowClass::MainToolbar, 0);
-	ny = std::max(ny, (wt == nullptr || this == wt || this->top == 0) ? 0 : wt->height);
+	int min_top = (wt == nullptr || this == wt || this->top == 0) ? 0 : wt->height;
+	if (this->window_class != WindowClass::MainWindow && this->window_class != WindowClass::Statusbar && this->window_class != WindowClass::MainToolbar && this->window_class != WindowClass::News) {
+		int max_bottom = GetMainViewBottom();
+		if (ny + this->height > max_bottom) ny = std::max(min_top, max_bottom - this->height);
+	}
+	ny = std::max(ny, min_top);
 	nx = std::max(nx, 0);
 
 	if (this->viewport != nullptr) {
@@ -1723,7 +1728,7 @@ static bool IsGoodAutoPlace1(int left, int top, int width, int height, int toolb
 
 	/* Make sure it is not obscured by any window. */
 	for (const Window *w : Window::IterateFromBack()) {
-		if (w->window_class == WindowClass::MainWindow) continue;
+		if (w->window_class == WindowClass::MainWindow || w->window_class == WindowClass::ToolTips) continue;
 
 		if (right > w->left &&
 				w->left + w->width > left &&
@@ -1768,7 +1773,7 @@ static bool IsGoodAutoPlace2(int left, int top, int width, int height, int toolb
 
 	/* Make sure it is not obscured by any window. */
 	for (const Window *w : Window::IterateFromBack()) {
-		if (w->window_class == WindowClass::MainWindow) continue;
+		if (w->window_class == WindowClass::MainWindow || w->window_class == WindowClass::ToolTips) continue;
 
 		if (left + width > w->left &&
 				w->left + w->width > left &&
@@ -1830,7 +1835,46 @@ static Point GetAutoPlacePosition(int width, int height)
 		if (IsGoodAutoPlace2(w->left,            w->top - height,    width, height, toolbar_y, pt)) return pt;
 	}
 
-	/* Fourth and final attempt, put window at diagonal starting from (0, toolbar_y), try multiples
+	/* Fourth attempt: choose the on-screen position with the least overlap on narrow viewports. */
+	int max_x = _screen.width - width;
+	int max_y = GetMainViewBottom() - height;
+	if (_screen.width < 1024 && max_x >= 0 && max_y >= toolbar_y) {
+		std::vector<Point> candidates;
+		candidates.emplace_back(0, toolbar_y);
+		candidates.emplace_back(max_x, toolbar_y);
+		candidates.emplace_back(0, max_y);
+		candidates.emplace_back(max_x, max_y);
+		for (const Window *w : Window::IterateFromBack()) {
+			if (w->window_class == WindowClass::MainWindow || w->window_class == WindowClass::MainToolbar || w->window_class == WindowClass::Statusbar || w->window_class == WindowClass::ToolTips) continue;
+			candidates.emplace_back(Clamp(w->left + w->width, 0, max_x), Clamp(w->top, toolbar_y, max_y));
+			candidates.emplace_back(Clamp(w->left - width, 0, max_x), Clamp(w->top, toolbar_y, max_y));
+		}
+		int cascade_x = rtl ? _screen.width - width : 0;
+		int cascade_y = toolbar_y;
+		candidates.emplace_back(Clamp(cascade_x, 0, max_x), Clamp(cascade_y, toolbar_y, max_y));
+		int64_t best_score = std::numeric_limits<int64_t>::max();
+		for (const Point &candidate : candidates) {
+			int64_t score = 0;
+			for (const Window *w : Window::IterateFromBack()) {
+				if (w->window_class == WindowClass::MainWindow || w->window_class == WindowClass::MainToolbar || w->window_class == WindowClass::Statusbar || w->window_class == WindowClass::ToolTips) continue;
+				int overlap_width = std::max(0, std::min(candidate.x + width, w->left + w->width) - std::max(candidate.x, w->left));
+				int overlap_height = std::max(0, std::min(candidate.y + height, w->top + w->height) - std::max(candidate.y, w->top));
+				int overlap = overlap_width * overlap_height;
+				score += overlap;
+				int action_top = std::max(w->top, w->top + w->height - ScaleGUITrad(40));
+				int action_height = std::max(0, std::min(candidate.y + height, w->top + w->height) - std::max(candidate.y, action_top));
+				score += static_cast<int64_t>(overlap_width) * action_height * 4;
+				if (candidate.x == w->left && candidate.y == w->top) score += 10000;
+			}
+			if (score < best_score) {
+				best_score = score;
+				pt = candidate;
+			}
+		}
+		return pt;
+	}
+
+	/* Final attempt, put window at diagonal starting from (0, toolbar_y), try multiples
 	 * of the closebox
 	 */
 	int left = rtl ? _screen.width - width : 0, top = toolbar_y;
@@ -2026,6 +2070,7 @@ Window::Window(WindowDesc &desc) : window_token(NextWindowToken()), window_desc(
 Window *FindWindowFromPt(int x, int y)
 {
 	for (Window *w : Window::IterateFromFront()) {
+		if (w->window_class == WindowClass::ToolTips) continue;
 		if (MayBeShown(w) && IsInsideBS(x, w->left, w->width) && IsInsideBS(y, w->top, w->height)) {
 			return w;
 		}
