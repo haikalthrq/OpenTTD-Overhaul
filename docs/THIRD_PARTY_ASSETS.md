@@ -36,11 +36,11 @@ Browser RMB viewport scrolling and cursor visibility follow the reference in [em
 
 ## 3. Pre-Release GPLv2 Checklist (WASM Binary Distribution)
 
-Because downloading `openttd.wasm` and glue `openttd.js` distributes compiled GPLv2 executables to players:
+Because downloading `openttd.wasm` and glue `openttd.js` distributes compiled GPLv2 executables to players, this checklist applies to every published release:
 
 - [ ] Publish an exact tagged source archive matching the live `build_id` (including all local edits, `os/emscripten/*`, `CMakeLists.txt`, `tools/stage-web-bundle.mjs`, and port definitions). A link to a moving branch is insufficient.
 - [ ] Stage with an immutable source link: `tools/stage-web-bundle.mjs --source-commit <40-hex> --source-url <https archive URL>` (default: `git rev-parse HEAD` and the GitHub archive of that commit). The values are recorded as `corresponding_source` in `build-manifest.json`, stamped into the staged `THIRD_PARTY_NOTICES.txt`, and bound to the footer link. Both staging and the web shell only accept an `https` URL without credentials or fragment, whose path ends in `.tar.gz`, `.tgz`, `.tar.xz` or `.zip` and contains the exact 40-hex lowercase commit; tag-only (`/archive/refs/tags/...`) URLs, binary downloads and release assets that do not name that commit are rejected. Commit and push first: staging **fails** (exit 1) when the git working tree has uncommitted or untracked changes. Staging also **fails** unless `<build-dir>/generated/rev.cpp` reports an unmodified tree at that same commit and `openttd.wasm` embeds the commit hash and revision string, so rebuild after committing. `--allow-dirty` is for local development previews only; it sets `corresponding_source.dirty_working_tree` in `build-manifest.json` and stamps a `[DEVELOPMENT BUILD — DIRTY WORKING TREE]` notice, and such a bundle must not be published.
-- [ ] Link **"Source Code (GPLv2)" and OpenGFX 7.1 (GPLv2) attribution visibly in the web UI (see `os/emscripten/shell.html` footer).
+- [ ] Link "Source Code (GPLv2)" and OpenGFX 7.1 (GPLv2) attribution visibly in the web UI (see `os/emscripten/shell.html` footer).
 - [ ] Preserve all copyright headers, `COPYING.md`, `CREDITS.md`, warranty disclaimers, and modification dates.
 - [ ] Clearly identify the deployment as an *independent community fork based on JGR's Patch Pack & OpenTTD* without claiming official endorsement.
 - [ ] Keep separate backend services (room API, auth, WSS gateway) clean of linked/copied GPLv2 engine code.

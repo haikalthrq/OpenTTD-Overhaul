@@ -1,7 +1,7 @@
 # GOAL — OpenTTD Overhaul (Fork Web JGRPP)
 
-**Kajian kelayakan, keputusan arsitektur, dan rencana eksekusi · 27 Desember 2026**  
-**Status:** Layak untuk prototipe (*GO — Prototype First*), belum teruji untuk produksi  
+**Kajian kelayakan, keputusan arsitektur, dan rencana eksekusi · 1 Januari 2027**<br>
+**Status:** Live di produksi (`https://openttd.haikalathaya.cv`) — Fase A–P selesai & terverifikasi<br>
 **Repositori:** [haikalthrq/OpenTTD-Overhaul](https://github.com/haikalthrq/OpenTTD-Overhaul) (fork dari [JGRennison/OpenTTD-patches](https://github.com/JGRennison/OpenTTD-patches))  
 **Baseline terkunci:** Branch `web-main` dari tag [jgrpp-0.74.0](https://github.com/JGRennison/OpenTTD-patches/releases/tag/jgrpp-0.74.0) (commit `025f4755c066816e045b7d53b169b9f35ff430e7`)
 
@@ -30,7 +30,7 @@ Pengalaman yang dituju sederhana dari sisi pemain: seseorang membuka website di 
   - *Kesetaraan penuh ponsel/tablet (touch UI)* dan *layanan 24 jam penuh untuk setiap room gratis*.
 - **Eksperimen penentu (Kill-Test / Spike #1):** Sebelum membangun akun, desain lobby penuh, atau cloud save, buktikan terlebih dahulu bahwa **dua browser berbeda (Chrome & Firefox)** dapat terhubung ke **satu dedicated server Linux** lewat **satu gateway WSS-to-TCP tetap**, bermain 60 menit memakai fitur khas JGRPP, lalu putus-sambung dan reload dari save **tanpa desync**.
 
-> **Status bukti:** Audit kode/rilis dilakukan 26–27 Desember 2026. Pada saat baseline dokumen dibuat, build, multiplayer, benchmark VPS, dan BaNaNaS produksi belum diuji. Angka kapasitas/kuota/durasi adalah target awal yang direvisi setelah eksperimen. Progres historis desktop v1 lalu mobile Fase K/L dicatat di §10.
+> **Status bukti:** Audit baseline kode/rilis dilakukan 26–27 Desember 2026. Fase A–P kini telah diimplementasikan, diuji, dan live di produksi (`https://openttd.haikalathaya.cv`). Progres historis desktop v1 lalu mobile Fase K/L dicatat di §10.
 
 ### Kelayakan ringkas
 
@@ -57,11 +57,11 @@ UI/web, gameplay C++ kecil–menengah, save lokal, cloud save, dan room terkelol
 
 ### 3.1 Alur Git untuk `haikalthrq/OpenTTD-Overhaul`
 
-Repo engine `OpenTTD-Overhaul` adalah fork GitHub dari JGRPP; layanan web dipisah untuk menjaga batas kode dan upgrade upstream. Kebijakan atribusi patch dari `embeddedt/OpenTTD-modded` dicatat pada commit `883e4ea32`: cherry-pick saja, audit, dan pertahankan kredit/rujukan. Rincian operasional:
+Repo engine `OpenTTD-Overhaul` adalah fork GitHub dari JGRPP; kode layanan web dipisah di direktori `tools/` untuk menjaga batas kode dan upgrade upstream. Kebijakan atribusi patch dari `embeddedt/OpenTTD-modded` dicatat pada commit `883e4ea32`: cherry-pick saja, audit, dan pertahankan kredit/rujukan. Rincian operasional:
 
-1. **Pisahkan repo engine dan repo layanan web:**
+1. **Pisahkan kode engine dan layanan web:**
    - `OpenTTD-Overhaul` (repo ini): kode C++ engine, build Emscripten, adaptor JS/WASM tipis, dan patch gameplay.
-   - Repo terpisah (mis. `openttd-overhaul-web`, dibuat setelah Spike #1 lolos): frontend lobby, API room, orchestrator container, gateway WSS, auth, dan cloud save.
+   - Web lobby, room API, WS gateway, dan ops scripts berada di bawah `tools/` dalam repo ini, terpisah rapi dari biner engine C++ GPLv2 dan build tree agar rilis berpasangan tetap sinkron.
 2. **Konvensi branch:**
    - `jgrpp`: cermin upstream murni — **jangan pernah di-commit manual**.
    - `web-main`: branch utama produk yang dimulai dari tag `jgrpp-0.74.0` (`025f4755c066816e045b7d53b169b9f35ff430e7`).
@@ -283,7 +283,7 @@ Pilih mekanisme perubahan yang paling kecil risikonya terhadap kompatibilitas da
 
 | Jenis Fitur | Lokasi Perubahan | Uji Wajib |
 |---|---|---|
-| Lobby, daftar room, preset, statistik web, cloud save | Website & Backend (repo terpisah) | Hak akses, privasi, perpindahan build |
+| Lobby, daftar room, preset, statistik web, cloud save | Website & Backend (`tools/` di repo ini) | Hak akses, privasi, perpindahan build |
 | Shortcut, panel favorit stasiun, overlay HUD | UI Klien (JS/C++ non-simulasi) | Tidak menyentuh state simulasi atau checksum jaringan |
 | Kendaraan, industri, kargo, objek baru | NewGRF / GameScript (jika cukup) | Kompatibilitas manifest 1 klik |
 | Aturan ekonomi, infrastruktur, pathfinding, sinyal baru | Engine C++ (`DoCommand`) | Determinisme penuh (tanpa jam browser/random JS/urutan HTTP), konsisten di semua klien |
@@ -438,9 +438,9 @@ Jangan menebak jumlah room per VPS hanya dari besar RAM. Simulasi CPU single-cor
 | Arsitektur v1: WASM lokal + Managed Linux Dedicated Server (Create Room) + Solo Offline | **Ditetapkan** | Jika Spike #1 membuktikan WASM–native tidak dapat disinkronkan |
 | Tunda *Host dari Tab Browser*, *External Public Proxy*, dan *Self-Host* ke v2+; mobile/touch berkembang pada K–L | **Rekomendasi** | Setelah Beta v1 stabil dan terukur kapasitas/permintaannya |
 | NewGRF 1 klik dijamin untuk preset terverifikasi; impor manual untuk file lokal/privat host | **Rekomendasi** | Jika muncul skema distribusi legal baru untuk paket non-BaNaNaS |
-| Uji fallback BaNaNaS WSS (`http_none.cpp`) dulu sebelum menulis `http_emscripten.cpp` | **Hipotesis Teknis** | Jika benchmark menunjukkan fallback WSS terlalu lambat / sering timeout |
-| Samakan codec save (`lzma` atau tambah port `zstd` ke Emscripten) | **Wajib Diputuskan di Fase C** | Setelah benchmark kecepatan save server & ukuran port `zstd` di WASM |
-| Kuota cloud solo (3 slot × 15–25 MiB × 2 revisi), target performa & kapasitas VPS | **Asumsi Awal** | Setelah data ukuran save nyata dan benchmark VPS tersedia |
+| Uji fallback BaNaNaS WSS (`http_none.cpp`) dulu sebelum menulis `http_emscripten.cpp` | **Terverifikasi (Fase D)** | Jika benchmark menunjukkan fallback WSS terlalu lambat / sering timeout |
+| Samakan codec save (`lzma` atau tambah port `zstd` ke Emscripten) | **Ditetapkan (Fase C — port zstd aktif)** | Setelah benchmark kecepatan save server & ukuran port `zstd` di WASM |
+| Kuota cloud solo (3 slot × 15–25 MiB × 2 revisi), target performa & kapasitas VPS | **Ditetapkan (Fase G–H — 3 slot × 25 MiB × 2 revisi)** | Setelah data ukuran save nyata dan benchmark VPS tersedia |
 | Root `/` menyajikan Main Menu OpenTTD asli + tombol *Multiplayer* membuka overlay `/lobby?embed=1` (`X-Frame-Options: SAMEORIGIN`) | **Ditetapkan (Fase J)** | Jika perlu landing page pemasaran terpisah di atas game |
 | Musik browser memakai OpenMSX 0.4.2 (GPLv2) via `MusicDriver_Emscripten` + streaming MP3 on-demand hasil render FluidR3 GM (MIT) | **Ditetapkan (Fase J)** | Jika synth MIDI WebAudio native lebih ringan & setara lintas Safari/iOS |
 | Musik OpenMSX (loop/auto-next/shuffle), OpenSFX `On`, dan unlock sinkron fase capture | **Ditetapkan (Fase K)** | Jika butuh tuning audio lintas browser |

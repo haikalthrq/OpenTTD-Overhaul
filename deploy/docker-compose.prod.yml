@@ -13,6 +13,9 @@ services:
     mem_limit: 4g
     environment:
       OPENTTD_METRICS_TOKEN: "${OPENTTD_METRICS_TOKEN:?Set OPENTTD_METRICS_TOKEN}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      TURNSTILE_SECRET: "${TURNSTILE_SECRET:-}"
+      TURNSTILE_HOSTNAMES: "${TURNSTILE_HOSTNAMES:-}"
     command:
       - --listen-host
       - 0.0.0.0

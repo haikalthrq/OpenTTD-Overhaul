@@ -1,3 +1,28 @@
+# OpenTTD Overhaul
+
+OpenTTD Overhaul is an independent community fork based on JGR's Patch Pack 0.74.0 (`jgrpp-0.74.0`) and OpenTTD. It runs directly in desktop and mobile browsers using WebAssembly (Emscripten and SDL2).
+
+Live site: [openttd.haikalathaya.cv](https://openttd.haikalathaya.cv)
+
+Main features:
+
+- Managed multiplayer rooms with Create Room, public and private invite links, sleep/wake snapshots, and room `.sav` downloads.
+- One-click NewGRF downloads for supported presets, plus manual local `.grf` and `.tar` import.
+- Local browser saves in IndexedDB with `.sav` and `.meta.json` export/import, offline solo support, and three cloud save slots per account.
+- Original OpenTTD title screen, OpenGFX 7.1 graphics, OpenSFX 1.0.3 sound effects, and OpenMSX 0.4.2 music played through the Web Audio API.
+- Android and iOS Safari support with touch pan/pinch, a build confirmation bar, compact HUD, and virtual keyboard bridge.
+- Account login and registration with 30-day HttpOnly session cookies and Cloudflare Turnstile verification.
+
+Project links:
+
+- [Building the WebAssembly client](os/emscripten/README.md)
+- [Unified platform and production setup](docs/DEPLOYMENT.md)
+- [GPLv2 compliance and third-party assets](docs/THIRD_PARTY_ASSETS.md)
+- [Architecture notes and phase history (Indonesian)](GOAL.md)
+- [GNU General Public License v2.0](COPYING.md)
+
+---
+
 ## JGR's Patchpack version 0.74.0
 
 This is a collection of features and other modifications applied to [OpenTTD](http://www.openttd.org/).  

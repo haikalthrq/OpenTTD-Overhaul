@@ -21,11 +21,13 @@ node tools/stage-web-bundle.mjs \
 
 Omit `--opensfx` when not staging optional sound assets. Do not use `--allow-dirty` for production. Confirm the staged `build-manifest.json` identifies the expected commit and source archive. The OpenMSX archive and track directory are optional. The site root `/` serves the original OpenTTD Title Screen, while `/lobby` opens the standalone Multiplayer Server List and can also be embedded by the game shell. Place the full matching Linux dedicated server directory at `/srv/openttd/server` (or the configured `OPENTTD_SERVER_DIR`).
 
+The staging tool also creates precompressed `.br` and `.gz` sidecars for compressible `.wasm`, `.data`, `.js`, `.html`, `.json`, `.txt`, and `.tar` assets. The server serves these automatically with `Content-Encoding` and `Vary: Accept-Encoding` when the client supports them.
+
 The root `/` is outside the `/builds/<id>/` Service Worker scope. Online visitors therefore enter the original Title Screen at `/`; full offline PWA launch and caching operate under `/builds/<id>/openttd.html`.
 
 ### Mobile Browser Support (Android & iOS Safari)
 
-The lobby supports touch pan and pinch zoom, a Build-mode toggle, a virtual keyboard bridge, and automatic GUI scaling. iOS audio unlocks synchronously from the user's first touch, and `#btn-fullscreen` hides automatically on iPhone Safari. Phones are best suited to `256²` or `512²` maps; `1024²` maps can exceed mobile browser memory and trigger a reload.
+The lobby supports touch pan and pinch zoom, a Build-mode toggle, a virtual keyboard bridge, and automatic GUI scaling. Mobile build tools show a preview and confirmation bar before placing buildings. OpenMSX music plays through the Web Audio API and does not show an OS media notification card. iOS audio unlocks synchronously from the user's first touch, and `#btn-fullscreen` hides automatically on iPhone Safari. Phones are best suited to `256²` or `512²` maps; `1024²` maps can exceed mobile browser memory and trigger a reload.
 
 To render an OpenMSX 0.4.2 MIDI track to MP3 with FluidSynth and FFmpeg, using the matching `FluidR3_GM.sf2` soundfont:
 
@@ -64,6 +66,16 @@ docker compose --env-file /etc/openttd/openttd.env -f deploy/docker-compose.prod
 ```
 
 The platform listens only on the internal Docker network. Caddy terminates HTTPS and proxies HTTP and WebSocket traffic to it. The Caddy example sets `X-Frame-Options: SAMEORIGIN` so the same-origin embedded lobby works while cross-origin framing remains blocked. Check `https://${OPENTTD_DOMAIN}/api/health` after startup.
+
+### Accounts, sessions, and Cloudflare Turnstile
+
+Production requires registered accounts. `allowGuestSessions` is `false` by default. Login and registration set a 30-day `openttd_session` cookie with `HttpOnly` and `SameSite=Lax`, plus `Secure` on HTTPS. Cookie-authenticated mutations use same-origin CSRF checks.
+
+Set `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET`, and `TURNSTILE_HOSTNAMES` in `/etc/openttd/openttd.env` to enable server-side Cloudflare Turnstile checks on registration and login.
+
+Static `/builds/<build_id>/*` assets use `Cache-Control: public, max-age=31536000, immutable`, which works well with a Cloudflare Cache Rule for `/builds/*`. `/`, `openttd.html`, `sw.js`, and `build-manifest.json` remain `no-cache`.
+
+Besides `deploy/docker-compose.prod.yml`, `tools/room-service/server.mjs` can run directly under `systemd` behind an existing Caddy reverse proxy. `EnvironmentFile=/etc/openttd/openttd.env` passes the secret and Turnstile environment variables (`OPENTTD_METRICS_TOKEN`, `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET`, and `TURNSTILE_HOSTNAMES`). `ExecStart` must pass the CLI flags `--listen-host`, `--listen-port`, `--trust-proxy`, `--db-path`, `--data-root`, `--cloud-saves-dir`, `--binary-path`, `--baseset-path`, `--newgrf-cache-dir`, `--build-id`, `--build-dir`, `--allowed-origins`, and the room and cloud limits, because `server.mjs` reads those settings from CLI flags rather than environment variables.
 
 ## 4. Observability and alerting
 
