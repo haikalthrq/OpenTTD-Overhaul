@@ -321,6 +321,7 @@ export function createUnifiedPlatformServer(options = {}) {
         trustProxy = false,
         metricsToken = null,
         allowGuestSessions = false,
+        disableRegistration = false,
         turnstileSiteKey = null,
         turnstileSecret = null,
         turnstileHostnames = [],
@@ -399,6 +400,7 @@ export function createUnifiedPlatformServer(options = {}) {
         allowServerAdminBootstrap,
         adminBootstrapSecret,
         allowGuestSessions,
+        disableRegistration,
         turnstileSiteKey,
         turnstileSecret,
         turnstileHostnames,
@@ -711,6 +713,7 @@ function formatHelp() {
         '  --allow-admin-bootstrap',
         '  --trust-proxy',
         '  --allow-guest-sessions',
+        '  --disable-registration',
         '  --turnstile-site-key <key>',
         '  --turnstile-hostnames <comma-list>',
         '  TURNSTILE_SECRET is read from the environment only.',
@@ -754,6 +757,10 @@ function parseCliArgs(argv) {
             values.allowGuestSessions = true;
             continue;
         }
+        if (arg === '--disable-registration') {
+            values.disableRegistration = true;
+            continue;
+        }
         const equalAt = arg.indexOf('=');
         const flag = equalAt === -1 ? arg : arg.slice(0, equalAt);
         if (!flags.has(flag)) throw new Error(`Unknown flag: ${flag}`);
@@ -774,6 +781,7 @@ async function runCli(argv) {
     const buildsMap = args.buildDir ? { [buildId]: path.resolve(args.buildDir) } : {};
     const allowedOrigins = args.allowedOrigins ? args.allowedOrigins.split(',').map((item) => item.trim()).filter(Boolean) : [];
     const envGuest = ['1', 'true'].includes(String(process.env.ALLOW_GUEST_SESSIONS || '').trim().toLowerCase());
+    const envDisableRegistration = process.env.OPENTTD_DISABLE_REGISTRATION === '1' || process.env.OPENTTD_DISABLE_REGISTRATION === 'true';
     const turnstileHostnames = (args.turnstileHostnames ?? process.env.TURNSTILE_HOSTNAMES ?? '').split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
     const tlsCert = args.tlsCertPath ? fs.readFileSync(args.tlsCertPath) : null;
     const tlsKey = args.tlsKeyPath ? fs.readFileSync(args.tlsKeyPath) : null;
@@ -793,6 +801,7 @@ async function runCli(argv) {
         buildsMap,
         allowedOrigins,
         allowGuestSessions: args.allowGuestSessions ?? envGuest,
+        disableRegistration: args.disableRegistration ?? envDisableRegistration,
         turnstileSiteKey: args.turnstileSiteKey ?? process.env.TURNSTILE_SITE_KEY ?? null,
         turnstileSecret: process.env.TURNSTILE_SECRET ?? null,
         turnstileHostnames,

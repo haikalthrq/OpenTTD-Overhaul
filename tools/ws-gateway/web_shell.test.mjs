@@ -1218,6 +1218,17 @@ describe('Phase O authentication gate', () => {
         assert.equal(prevented, true);
     });
 
+    test('hides registration controls and keeps the auth gate in login mode when registration is disabled', async () => {
+        const env = loadWebShell({ fetchImpl: async (url) => url === '/api/config'
+            ? response({ auth: { require_account: true, registration_enabled: false } }) : response({}, 401) });
+        await env.window.openttdWebShell.initAuthGate();
+        assert.equal(env.get('btn-auth-tab-register').hidden, true);
+        assert.equal(env.get('btn-cloud-register').hidden, true);
+        env.get('btn-auth-tab-register').dispatch('click');
+        assert.equal(env.get('auth-gate-confirm-group').hidden, true);
+        assert.equal(env.get('btn-auth-gate-submit').textContent, 'Sign In');
+    });
+
     test('guest auth gate can close without reopening', () => {
         const env = loadWebShell({ fetchImpl: async () => response({ auth: { require_account: false } }) });
         env.window.openttdWebShell.initAuthGate();

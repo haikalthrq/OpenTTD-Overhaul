@@ -539,7 +539,7 @@ test('unified platform forwards ticketed query and join WebSockets to the real d
             default_build_id: 'phase-d-clean',
             build_launch_path: '/builds/phase-d-clean/openttd.html',
             ws_path_prefix: '/ws/rooms/',
-            auth: { require_account: false, turnstile_enabled: false, turnstile_site_key: null },
+            auth: { require_account: false, registration_enabled: true, turnstile_enabled: false, turnstile_site_key: null },
             cloud_saves: {
                 enabled: true,
                 max_slots: 3,
