@@ -75,6 +75,7 @@ test('account sessions use secure 30-day cookies and cookie mutations require sa
     t.after(() => ctx.close());
     const config = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
     assert.equal(config.auth.require_account, true);
+    assert.equal(config.auth.registration_enabled, true);
     const guest = await postJson(ctx.baseUrl, '/api/auth/session', { display_name: 'Guest Blocked' });
     assert.equal(guest.status, 403);
     assert.equal((await guest.json()).code, 'GUEST_SESSIONS_DISABLED');
@@ -109,6 +110,24 @@ test('account sessions use secure 30-day cookies and cookie mutations require sa
     assert.equal(logout.status, 200);
     assert.match(logout.headers.get('set-cookie'), /Max-Age=0; Secure/);
     assert.equal(ctx.store.authenticateToken(account.token), null);
+});
+
+test('disabled registration blocks new accounts while seeded accounts can log in', async (t) => {
+    const ctx = await setup({ apiOptions: { disableRegistration: true } });
+    t.after(() => ctx.close());
+    const seeded = await ctx.store.registerAccount({ username: 'atmint', password: 'staging-password', displayName: 'Atmint' });
+    const config = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
+    assert.equal(config.auth.registration_enabled, false);
+
+    const registration = await postJson(ctx.baseUrl, '/api/auth/register', {
+        username: 'new-account', password: 'password-one', password_confirm: 'password-one', display_name: 'New Account',
+    });
+    assert.equal(registration.status, 403);
+    assert.equal((await registration.json()).code, 'REGISTRATION_DISABLED');
+
+    const login = await postJson(ctx.baseUrl, '/api/auth/login', { username: 'atmint', password: 'staging-password' });
+    assert.equal(login.status, 200);
+    assert.equal((await login.json()).user.user_id, seeded.user.user_id);
 });
 
 test('login returns a session cookie and Turnstile rejects missing verification tokens', async (t) => {

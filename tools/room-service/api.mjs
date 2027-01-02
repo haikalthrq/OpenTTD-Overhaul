@@ -128,6 +128,7 @@ export function createRoomApiServer(options = {}) {
         healthDetailsProvider = null,
         onResponse = null,
         allowGuestSessions = false,
+        disableRegistration = false,
         turnstileSiteKey = null,
         turnstileSecret = null,
         turnstileHostnames = [],
@@ -137,6 +138,7 @@ export function createRoomApiServer(options = {}) {
         roomSaveCaptureRateLimitPerMin = 2,
     } = options;
     if (!store) throw new TypeError('createRoomApiServer requires a room store.');
+    if (typeof disableRegistration !== 'boolean') throw new TypeError('disableRegistration must be a boolean.');
     if (isPresetAvailable !== null && typeof isPresetAvailable !== 'function') throw new TypeError('isPresetAvailable must be a function or null.');
     if (!Number.isInteger(authRateLimitPerMin) || authRateLimitPerMin < 0) throw new TypeError('authRateLimitPerMin must be a non-negative integer.');
     if (!Number.isInteger(loginUsernameRateLimitPerMin) || loginUsernameRateLimitPerMin < 0) throw new TypeError('loginUsernameRateLimitPerMin must be a non-negative integer.');
@@ -364,7 +366,7 @@ export function createRoomApiServer(options = {}) {
                     build_launch_path: buildLaunchPath || `/builds/${defaultBuildId}/openttd.html`,
                     ws_path_prefix: wsPathPrefix,
                     cloud_saves: activeCloudSaves ? activeCloudSaves.getQuotaConfig() : { enabled: false },
-                    auth: { require_account: !allowGuestSessions, turnstile_enabled: Boolean(turnstileEnabled), turnstile_site_key: turnstileEnabled ? turnstileSiteKey : null },
+                    auth: { require_account: !allowGuestSessions, registration_enabled: !disableRegistration, turnstile_enabled: Boolean(turnstileEnabled), turnstile_site_key: turnstileEnabled ? turnstileSiteKey : null },
                 }, extraHeaders);
             } else if (method === 'GET' && pathname === '/api/health') {
                 json(res, 200, { ok: true, service: 'openttd-room-api', ...(healthDetailsProvider ? healthDetailsProvider(req) : {}) }, extraHeaders);
@@ -378,6 +380,10 @@ export function createRoomApiServer(options = {}) {
                     min_starting_year: MIN_STARTING_YEAR, max_starting_year: MAX_STARTING_YEAR,
                 } }, extraHeaders);
             } else if (method === 'POST' && pathname === '/api/auth/register') {
+                if (disableRegistration) {
+                    json(res, 403, { code: 'REGISTRATION_DISABLED', error: 'Account registration is disabled on this server.' }, extraHeaders);
+                    return;
+                }
                 if (!rateLimitAuthRequest(req, res, pathname, extraHeaders, 'auth:register')) return;
                 const body = await readJsonBody(req);
                 if (typeof body.password_confirm !== 'string' || body.password_confirm !== body.password) {
